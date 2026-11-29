@@ -27,25 +27,31 @@ On Windows, run the setup program from the
 It installs for your user alone, brings everything it needs, and the
 shortcut that saves a clip is set in the app's settings.
 
-On Linux, unpack the `.tar.gz` from the
-[latest release](https://github.com/Draysh/zenith-releases/releases/latest)
-and run the `install.sh` in it. It installs for your user alone and keeps
-itself up to date. It brings its own Qt, so it does not matter which one
-your system has (or whether it can be changed, as on Bazzite); it needs
-`gpu-screen-recorder`, `ffmpeg`, `mpv` (its library, `libmpv`) and PipeWire
-from your system, on a distribution about as new as the release.
-
-Or build it from this repository, which needs those and Qt 6
-(`qt6-declarative`), and Rust.
-
-On Arch and its relatives:
+On Arch and its relatives, build the package from this repository. It
+uses the system's Qt and is updated like any other package:
 
 ```sh
 cd dist/arch && makepkg -si
 systemctl --user enable --now zenithd
 ```
 
-Anywhere else, for your own user:
+On any other Linux distribution, unpack the `.tar.gz` from the
+[latest release](https://github.com/Draysh/zenith-releases/releases/latest)
+and run the `install.sh` in it:
+
+```sh
+tar -xzf zenith-*-linux-x86_64.tar.gz
+./zenith-*-linux-x86_64/install.sh
+```
+
+It installs for your user alone and keeps itself up to date. It brings its
+own Qt, so it does not matter which one your system has (or whether it can
+be changed, as on Bazzite); it needs `gpu-screen-recorder`, `ffmpeg`, `mpv`
+(its library, `libmpv`) and PipeWire from your system, on a distribution
+about as new as the release.
+
+Or build it yourself anywhere, for your own user, which needs those and
+Qt 6 (`qt6-declarative`), and Rust:
 
 ```sh
 ./dist/install.sh

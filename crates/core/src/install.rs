@@ -9,6 +9,13 @@
 //! come back and that version is not installed by itself again. A start
 //! that is still running has not failed: opening the app a second time in
 //! its first seconds is not a reason to go back.
+//!
+//! A release also brings the Qt its app was built against, so that it runs
+//! where the system's Qt is older. Those libraries are not switched: each
+//! version has its own folder of them, `lib/zenith/<version>` beside the
+//! programs' folder, and its app looks only there. So the new app is tried
+//! with its own libraries while the old one still has its own to go back
+//! to, and a version's folder goes when the version does.
 
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -85,6 +92,97 @@ pub fn unpack(archive: &[u8]) -> std::io::Result<Vec<(String, Vec<u8>)>> {
         return Err(std::io::Error::other("the download does not hold the app"));
     }
     Ok(found)
+}
+
+/// Where the libraries each version brings are kept, for programs in
+/// `dir`: `~/.local/lib/zenith` for programs in `~/.local/bin`.
+fn libs_root(dir: &Path) -> Option<PathBuf> {
+    Some(dir.parent()?.join("lib").join("zenith"))
+}
+
+/// Whether `name` is a version, and so a folder of libraries of ours.
+fn is_version(name: &str) -> bool {
+    semver::Version::parse(name).is_ok()
+}
+
+/// Put the libraries a release brings for `version` where its app looks
+/// for them, and say how many files that was (none, for a release that
+/// brings no libraries). Only what the release holds under
+/// `lib/zenith/<version>/` is taken, and it is written nowhere else.
+pub fn put_libs(dir: &Path, archive: &[u8], version: &str) -> std::io::Result<usize> {
+    use std::path::Component;
+    let other = |why: String| std::io::Error::other(why);
+    if !is_version(version) {
+        return Err(other(format!("{version} is not a version")));
+    }
+    let root = libs_root(dir).ok_or_else(|| other("the programs' folder is in no folder".into()))?;
+    let fresh = root.join(format!(".{version}.new"));
+    let _ = std::fs::remove_dir_all(&fresh);
+    let written = (|| -> std::io::Result<usize> {
+        let mut written = 0;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?.into_owned();
+            let mut parts = Vec::new();
+            for part in path.components() {
+                match part {
+                    Component::Normal(name) => parts.push(name.to_owned()),
+                    Component::CurDir => {}
+                    _ => return Err(other(format!("the download holds a file that is out of place: {}", path.display()))),
+                }
+            }
+            let Some(at) = parts.windows(3).position(|w| w[0] == "lib" && w[1] == "zenith" && w[2] == version) else { continue };
+            let inside: PathBuf = parts[at + 3..].iter().collect();
+            if inside.as_os_str().is_empty() {
+                continue;
+            }
+            let to = fresh.join(inside);
+            if let Some(folder) = to.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            let mut file = std::fs::File::create(&to)?;
+            std::io::copy(&mut entry, &mut file)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let runs = entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
+                file.set_permissions(std::fs::Permissions::from_mode(if runs { 0o755 } else { 0o644 }))?;
+            }
+            written += 1;
+        }
+        if written > 0 {
+            let place = root.join(version);
+            let _ = std::fs::remove_dir_all(&place);
+            std::fs::rename(&fresh, &place)?;
+        }
+        Ok(written)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+    written
+}
+
+/// Take away the libraries `version` brought: it is not installed after all.
+pub fn drop_libs(dir: &Path, version: &str) {
+    if let Some(root) = libs_root(dir).filter(|_| is_version(version)) {
+        let _ = std::fs::remove_dir_all(root.join(version));
+    }
+}
+
+/// Take away the libraries of every version but `version`, the one that stays.
+fn keep_only_libs_of(dir: &Path, version: &str) {
+    let Some(root) = libs_root(dir) else { return };
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != version && is_version(&name) && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn staged(dir: &Path, name: &str) -> PathBuf {
@@ -246,6 +344,7 @@ fn on_start_as(dir: &Path, current: &str, me: u32, runs: impl Fn(u32) -> bool) -
 fn go_back(dir: &Path, trial: &Trial) {
     let names: Vec<&str> = trial.programs.iter().map(String::as_str).collect();
     put_back(dir, &names);
+    drop_libs(dir, &trial.to);
     let _ = std::fs::remove_file(dir.join(TRIAL));
     let _ = std::fs::write(dir.join(ROLLED_BACK), &trial.to);
 }
@@ -258,6 +357,7 @@ pub fn started_well(dir: &Path) {
         for name in &trial.programs {
             let _ = std::fs::remove_file(kept(dir, name));
         }
+        keep_only_libs_of(dir, &trial.to);
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -284,6 +384,19 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
+    /// An archive with a file whose name `tar` itself would not write.
+    #[cfg(unix)]
+    fn archive_with_raw_name(name: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append(&header, bytes).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
     #[cfg(unix)]
     fn read(dir: &Path, name: &str) -> String {
         std::fs::read_to_string(dir.join(name)).unwrap()
@@ -307,6 +420,75 @@ mod tests {
         assert_eq!(found, [("zenith-clips".to_string(), b"app".to_vec()), ("zenithd".to_string(), b"daemon".to_vec())]);
         assert!(unpack(&archive(&[("zenithd", b"daemon")])).is_err(), "a release without the app is no release");
         assert!(unpack(b"not an archive").is_err());
+    }
+
+    // Only a release for Linux brings libraries this way.
+    #[cfg(unix)]
+    #[test]
+    fn a_releases_libraries_go_in_its_versions_own_folder_and_nowhere_else() {
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path().join("bin");
+        std::fs::create_dir(&d).unwrap();
+        let tar = archive(&[
+            ("zenith-0.2.0/bin/zenith-clips", b"app"),
+            ("zenith-0.2.0/lib/zenith/0.2.0/lib/libQt6Core.so.6", b"core"),
+            ("zenith-0.2.0/lib/zenith/0.2.0/lib/qt6/plugins/platforms/libqxcb.so", b"xcb"),
+            ("zenith-0.2.0/lib/zenith/0.1.0/lib/libQt6Core.so.6", b"another version's"),
+            ("zenith-0.2.0/lib/other/0.2.0/x", b"not ours"),
+            ("zenith-0.2.0/install.sh", b"for a first install"),
+        ]);
+        let libs = home.path().join("lib/zenith");
+        // What a try that failed left of this version is replaced, not added to.
+        std::fs::create_dir_all(libs.join("0.2.0/lib")).unwrap();
+        std::fs::write(libs.join("0.2.0/lib/stale"), "").unwrap();
+        assert_eq!(put_libs(&d, &tar, "0.2.0").unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(libs.join("0.2.0/lib/libQt6Core.so.6")).unwrap(), "core");
+        assert_eq!(std::fs::read_to_string(libs.join("0.2.0/lib/qt6/plugins/platforms/libqxcb.so")).unwrap(), "xcb");
+        assert!(!libs.join("0.2.0/lib/stale").exists());
+        assert_eq!(std::fs::read_dir(&libs).unwrap().count(), 1, "only this version's folder is there");
+        assert_eq!(std::fs::read_dir(home.path().join("lib")).unwrap().count(), 1);
+
+        // A release that brings none is still a release.
+        assert_eq!(put_libs(&d, &archive(&[("zenith-clips", b"app")]), "0.3.0").unwrap(), 0);
+        assert!(!libs.join("0.3.0").exists());
+        // Nothing is written for a name that would lead out of the folder.
+        assert!(put_libs(&d, &tar, "..").is_err());
+        assert!(put_libs(&d, &archive_with_raw_name("lib/zenith/0.4.0/../../../out", b"x"), "0.4.0").is_err());
+        assert!(!home.path().join("out").exists() && !libs.join("0.4.0").exists());
+        assert_eq!(std::fs::read_dir(&libs).unwrap().count(), 1, "nothing is left lying about");
+    }
+
+    // Only a release for Linux brings libraries this way.
+    #[cfg(unix)]
+    #[test]
+    fn a_versions_libraries_go_when_the_version_does() {
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path().join("bin");
+        std::fs::create_dir(&d).unwrap();
+        let libs = home.path().join("lib/zenith");
+        let release = |version: &str| archive(&[(&format!("lib/zenith/{version}/lib/libQt6Core.so.6"), version.as_bytes())]);
+        std::fs::write(d.join(APP), "old app").unwrap();
+        let new = [(APP.to_string(), b"new app".to_vec())];
+        put_libs(&d, &release("0.1.0"), "0.1.0").unwrap();
+        std::fs::create_dir(libs.join("not-a-version")).unwrap();
+
+        // On trial, both versions have theirs; going back takes the new one's.
+        put_libs(&d, &release("0.2.0"), "0.2.0").unwrap();
+        put_in_place(&d, &new, "0.1.0", "0.2.0", |_| Ok("zenith-clips 0.2.0".into())).unwrap();
+        assert_eq!(on_start(&d, "0.2.0"), Start::Trying);
+        assert!(libs.join("0.1.0").exists() && libs.join("0.2.0").exists());
+        assert_eq!(on_start(&d, "0.2.0"), Start::WentBack { to: "0.1.0".into() });
+        assert!(libs.join("0.1.0").exists() && !libs.join("0.2.0").exists());
+
+        // Running well takes the old one's, and leaves what is not ours.
+        put_libs(&d, &release("0.3.0"), "0.3.0").unwrap();
+        put_in_place(&d, &new, "0.1.0", "0.3.0", |_| Ok("zenith-clips 0.3.0".into())).unwrap();
+        assert_eq!(on_start(&d, "0.3.0"), Start::Trying);
+        started_well(&d);
+        assert!(!libs.join("0.1.0").exists() && libs.join("0.3.0").exists() && libs.join("not-a-version").exists());
+
+        drop_libs(&d, "0.3.0");
+        assert!(!libs.join("0.3.0").exists());
     }
 
     // Switching the programs in place is how Linux updates; Windows runs a setup program.

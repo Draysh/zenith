@@ -47,6 +47,16 @@ fn main() {
     // link (`mpv.lib`), for where it is not (Windows).
     println!("cargo::rerun-if-env-changed=MPV_DIR");
     println!("cargo::rustc-link-lib=mpv");
+    // A release for Linux brings its own Qt (dist/release/bundle-qt.sh), in
+    // a folder named by the version beside the programs' folder: the app is
+    // told to look there first, for Qt and for all Qt needs in turn (which
+    // takes the older kind of search path; the newer one is only for what
+    // the app itself names). Any other build uses the system's Qt.
+    println!("cargo::rerun-if-env-changed=ZENITH_OWN_QT");
+    if std::env::var_os("ZENITH_OWN_QT").is_some() {
+        let version = std::env::var("CARGO_PKG_VERSION").expect("a version");
+        println!("cargo::rustc-link-arg-bins=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib/zenith/{version}/lib");
+    }
     let mut builder = CxxQtBuilder::new_qml_module(module);
     if let Some(dir) = std::env::var_os("MPV_DIR").map(std::path::PathBuf::from) {
         println!("cargo::rustc-link-search=native={}", dir.display());

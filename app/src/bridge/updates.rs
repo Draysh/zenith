@@ -176,11 +176,17 @@ fn signature_file(file: &File) -> std::path::PathBuf {
 }
 
 /// Put a verified download in place of this version. On Linux the
-/// programs in it are switched for the ones in `dir` there and then.
+/// programs in it are switched for the ones in `dir` there and then, and
+/// the libraries it brings are put where the new app looks for them.
 #[cfg(not(windows))]
 fn put_in_place(dir: &std::path::Path, _file: &File, bytes: &[u8], _signature: &str, version: &str) -> Result<(), String> {
     let programs = install::unpack(bytes).map_err(|e| format!("the download does not unpack: {e}"))?;
-    install::put_in_place(dir, &programs, VERSION, version, runs).map_err(|e| e.to_string())
+    // The Qt the new app was built against, which it is then tried with.
+    install::put_libs(dir, bytes, version).map_err(|e| format!("the download does not unpack: {e}"))?;
+    install::put_in_place(dir, &programs, VERSION, version, runs).map_err(|e| {
+        install::drop_libs(dir, version);
+        e.to_string()
+    })
 }
 
 /// Put a verified download in place of this version. On Windows it is a

@@ -1,15 +1,23 @@
 #!/bin/sh
 # Build the Linux release file for the version in Cargo.toml:
 #   out/zenith-<version>-linux-x86_64.tar.gz
-# holding the two programs, the launcher entry and the service.
+# holding one folder: the two programs (bin/), the Qt the app was built
+# against (lib/zenith/<version>/, see bundle-qt.sh), the launcher entry,
+# the icon, the service, and install.sh, which puts them all in place for
+# a first install. An installed copy takes its updates from the same file.
 set -eu
 cd "$(dirname "$0")/../.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-cargo build --release --locked -p zenith-daemon -p zenith
+# ZENITH_OWN_QT: the app looks for Qt in the folder it comes with (app/build.rs).
+ZENITH_OWN_QT=1 cargo build --release --locked -p zenith-daemon -p zenith
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-install -m755 target/release/zenith-clips target/release/zenithd "$stage/"
-install -m644 dist/zenith-clips.desktop dist/zenithd.service "$stage/"
+name="zenith-$version-linux-x86_64"
+to="$stage/$name"
+install -Dm755 target/release/zenith-clips target/release/zenithd -t "$to/bin"
+install -m755 dist/release/install.sh "$to/"
+install -m644 dist/zenith-clips.desktop dist/zenithd.service dist/icons/zenith-clips.svg "$to/"
+./dist/release/bundle-qt.sh "$to/bin/zenith-clips" "$to/lib/zenith/$version"
 mkdir -p out
-tar -czf "out/zenith-$version-linux-x86_64.tar.gz" -C "$stage" zenith-clips zenithd zenith-clips.desktop zenithd.service
-echo "out/zenith-$version-linux-x86_64.tar.gz"
+tar -czf "out/$name.tar.gz" --owner=0 --group=0 -C "$stage" "$name"
+echo "out/$name.tar.gz"

@@ -9,6 +9,15 @@ say it. Short and easy to take in: one line a point where that is
 enough, plain words, and only what someone using Zenith will notice. True
 to what the version does. A release is not built without one.
 
+## 0.12.1
+
+**Zenith for Linux now runs where the system's Qt is older, Bazzite included.**
+
+- **Linux: Zenith brings its own Qt.** It no longer matters which Qt your system has, or whether you can change it.
+- **Linux: installing is one script.** Unpack the download and run the `install.sh` in it.
+- **Linux: a bigger download.** About 50 MB, because Qt comes with it.
+- **Updating from 0.12.0 on Linux.** If the update does not go in by itself, download this version and run its `install.sh` once. Later updates go in by themselves.
+
 ## 0.12.0
 
 **A safer, steadier Zenith, and a better first start.** A top-to-bottom check of the code turned up ways to lose things; this version closes them.

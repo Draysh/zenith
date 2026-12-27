@@ -12,12 +12,22 @@
 #   4. record and save a clip of the real screen
 #   5. run the background recorder and ask it for a clip
 #
-# Steps 1b and 3 have to work everywhere; the build machines have no gaming
-# graphics card and may have no screen or sound to capture. The others
-# are reported, and fail nothing.
+# A synthetic run checks install, update, stream count and a daemon save.
+# Real devices are exercised only with explicit -CaptureDesktop.
 #
 # Nothing here waits without a limit: a program that hangs is ended and
 # said to have hung, so the build never sits on it.
+param([switch]$DisposableVM, [switch]$CaptureDesktop)
+. (Join-Path $PSScriptRoot "smoke-result.ps1")
+if (-not $DisposableVM) { throw "Run with -DisposableVM in a fresh test VM. This installs and updates Zenith." }
+foreach ($folder in @("$env:APPDATA\Zenith", "$env:LOCALAPPDATA\Zenith", "$env:LOCALAPPDATA\Programs\Zenith")) {
+    if (Test-Path $folder) { throw "Existing Zenith installation or data. Use a fresh Windows test user." }
+}
+if (Get-Process zenithd, zenith-rec, zenith-clips -ErrorAction SilentlyContinue) { throw "Zenith is already running." }
+if (-not $CaptureDesktop) {
+    $env:ZENITH_REC_TEST_SOURCE = "1"
+    $env:ZENITH_REC_TEST_TONE = "1"
+}
 $ErrorActionPreference = "Continue"
 Set-Location (Join-Path $PSScriptRoot "..\..")
 $out = Join-Path (Get-Location).Path "out\smoke"
@@ -36,6 +46,7 @@ function Run($file, $arguments, $seconds) {
     $given = @{ FilePath = $file; PassThru = $true; WindowStyle = "Hidden"; RedirectStandardOutput = $stdout; RedirectStandardError = $stderr }
     if ($arguments) { $given.ArgumentList = $arguments }
     $run = Start-Process @given
+    if (-not $run) { throw "Could not start $file" }
     $handle = $run.Handle
     if (-not $run.WaitForExit($seconds * 1000)) {
         Say "  HUNG: still running after $seconds s; ending it"
@@ -52,14 +63,27 @@ function Run($file, $arguments, $seconds) {
 }
 
 function Stop-Zenith {
-    Get-Process zenith-clips, zenithd, zenith-rec, ffmpeg -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    if (-not $app) { return }
+    if (Test-Path "$app\zenithd.exe") { $null = Run "$app\zenithd.exe" "quit" 100 }
+    foreach ($proc in Get-Process zenith-clips, zenithd, zenith-rec -ErrorAction SilentlyContinue) {
+        if ($proc.Path -and (Split-Path $proc.Path -Parent) -eq $app) {
+            $null = $proc.CloseMainWindow()
+            if (-not $proc.WaitForExit(10000)) { throw "Test process $($proc.Id) did not exit" }
+        }
+    }
 }
 
 # --- 1. install ------------------------------------------------------------
 $setup = Get-ChildItem out\*-setup.exe | Select-Object -First 1
 Say "== install $($setup.Name)"
-$null = Run $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$out\install.log`"" 300
+$installCode = Run $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$out\install.log`"" 300
+if ($installCode -ne 0) { throw "Installation failed with code $installCode" }
 $app = Join-Path $env:LOCALAPPDATA "Programs\Zenith"
+$inventory = Join-Path $app "notices\files.txt"
+if (-not (Test-Path $inventory)) { throw "No installed runtime inventory" }
+foreach ($entry in Get-Content $inventory) {
+    if (-not (Test-Path -LiteralPath (Join-Path $app $entry) -PathType Leaf)) { throw "Missing installed file $entry" }
+}
 Get-ChildItem $app -File -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Add-Content $report
 # The installer opens the app and starts the recorder; say whether it did,
 # then end them: the steps below start their own.
@@ -67,6 +91,34 @@ Start-Sleep -Seconds 5
 Say "running after the install: $((Get-Process zenith-clips, zenithd, zenith-rec -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName }) -join ', ')"
 Stop-Zenith
 if (-not (Test-Path "$app\zenith-rec.exe")) { Say "RESULT: the recorder was not installed"; exit 1 }
+
+# Simulate an inaccessible control endpoint in this disposable profile.
+# The installed client must reject it and setup must defer before replacing
+# any file. The ordinary update below also tests the no-daemon path.
+$previousSocket = $env:ZENITH_SOCKET
+$locked = [IO.File]::Open((Join-Path $out "busy.endpoint"), [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try {
+    $env:ZENITH_SOCKET = $locked.Name
+    if ((Run "$app\zenithd.exe" "quit" 100) -eq 0) { throw "An inaccessible recorder was treated as absent" }
+    $deferred = Run $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$out\deferred.log`"" 180
+    if ($deferred -le 0) { throw "Setup did not defer on uncertain shutdown" }
+    Say "RESULT setup refused to replace files without confirmed shutdown"
+    $ring = Join-Path $env:LOCALAPPDATA 'Zenith\ring'
+    New-Item -ItemType Directory -Force $ring | Out-Null
+    $pending = Join-Path $ring 'pending-smoke.txt'
+    Set-Content $pending 'pending'
+    $uninstaller = Get-ChildItem "$app\unins*.exe" | Select-Object -First 1
+    if (!$uninstaller) { throw "Missing uninstaller" }
+    $uninstall = Run $uninstaller.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$out\deferred-uninstall.log`"" 180
+    if ($uninstall -le 0 -or !(Test-Path $pending) -or !(Test-Path "$app\zenithd.exe")) {
+        throw "Uninstall did not preserve the recorder and pending data on uncertain shutdown"
+    }
+    Remove-Item $pending
+    Say "RESULT uninstall deferred and preserved the replay buffer"
+} finally {
+    $locked.Dispose()
+    if ($null -eq $previousSocket) { Remove-Item Env:ZENITH_SOCKET } else { $env:ZENITH_SOCKET = $previousSocket }
+}
 
 # --- 1b. an update, as the app runs one ------------------------------------
 # The helper deletes the setup program it was given once it has worked, so
@@ -82,11 +134,12 @@ Copy-Item $setup.FullName $again -Force
 $version = if ($setup.Name -match "^Zenith-(.+?)-windows") { $Matches[1] } else { "" }
 $code = Run $helper "update `"$again`" `"$version`" `"$app\zenith-clips.exe`"" 300
 Start-Sleep -Seconds 5
-$opened = @(Get-Process zenith-clips -ErrorAction SilentlyContinue).Count -gt 0
-Say "the app is open after the update: $opened; the setup program was cleared away: $(-not (Test-Path $again))"
+$opened = @(Get-Process zenith-clips -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$app\zenith-clips.exe" }).Count -gt 0
+$cleaned = -not (Test-Path -LiteralPath $again -ErrorAction Stop)
+Say "the app is open after the update: $opened; the setup program was cleared away: $cleaned"
 $updateLog = Join-Path $env:LOCALAPPDATA "Zenith\logs\update.log"
 if (Test-Path $updateLog) { Get-Content $updateLog | ForEach-Object { Say "  $_" } } else { Say "  no update.log was written" }
-$updated = ($code -eq 0) -and (Test-Path "$app\zenith-clips.exe") -and (Test-Path $updateLog)
+$updated = Test-ZenithUpdate -ExitCode $code -Installed (Test-Path "$app\zenith-clips.exe") -Logged (Test-Path $updateLog) -Opened $opened -Cleaned $cleaned
 Say "RESULT update behind Zenith's window: $updated"
 Stop-Zenith
 
@@ -153,16 +206,31 @@ Remove-Item Env:ZENITH_REC_TEST_TONE
 Say "RESULT test picture: $pipeline"
 
 # --- 4. the real screen, first without sound, then with -------------------
-$screen = Record "screen" 12 ""
-Say "RESULT real screen, no sound: $screen"
-$screenSound = Record "screen-sound" 12 "-a default_output -a default_input"
-Say "RESULT real screen with sound: $screenSound"
+$screen = $false
+$screenSound = $false
+if ($CaptureDesktop) {
+    $screen = Record "screen" 12 ""
+    Say "RESULT real screen, no sound: $screen"
+    $screenSound = Record "screen-sound" 12 "-a default_output -a default_input"
+    Say "RESULT real screen with sound: $screenSound"
+} else {
+    $env:ZENITH_REC_TEST_SOURCE = "1"
+    $env:ZENITH_REC_TEST_TONE = "1"
+}
 
 # --- 5. the background recorder -------------------------------------------
 Say "== background recorder"
+$testRoot = Join-Path $out ([guid]::NewGuid().ToString())
+$env:APPDATA = Join-Path $testRoot "config"
+$env:LOCALAPPDATA = Join-Path $testRoot "data"
+$env:USERPROFILE = $testRoot
 $config = Join-Path $env:APPDATA "Zenith"
 New-Item -ItemType Directory -Force $config | Out-Null
 "[capture]`nactivation = `"always`"`nbuffer_secs = 20`n`n[audio]`ngame = false`nchat = false`nmicrophone = false`n" | Set-Content (Join-Path $config "config.toml")
+# This disposable smoke profile explicitly opts in to the test capture.
+$testData = Join-Path $env:LOCALAPPDATA "Zenith"
+New-Item -ItemType Directory -Force $testData | Out-Null
+New-Item -ItemType File -Path (Join-Path $testData "welcomed") | Out-Null
 $daemon = Start-Process "$app\zenithd.exe" -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out "zenithd-stderr.txt") -RedirectStandardOutput (Join-Path $out "zenithd-stdout.txt")
 Start-Sleep -Seconds 15
 $null = Run "$app\zenithd.exe" "status" 20
@@ -173,7 +241,7 @@ $null = Run "$app\zenithd.exe" "status" 20
 Get-ChildItem (Join-Path $env:USERPROFILE "Videos\Clips") -Recurse -File -ErrorAction SilentlyContinue | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Add-Content $report
 Say "-- report"
 $null = Run "$app\zenithd.exe" "report" 90
-$null = Run "$app\zenithd.exe" "quit" 30
+$null = Run "$app\zenithd.exe" "quit" 100
 Start-Sleep -Seconds 3
 if (-not $daemon.HasExited) { Say "the background recorder did not quit when asked; ending it" }
 Stop-Zenith
@@ -185,5 +253,5 @@ if (Test-Path $logs) { Copy-Item $logs (Join-Path $out "logs") -Recurse -Force }
 
 Say "== summary"
 Say "update: $updated   test picture: $pipeline   real screen: $screen   real screen with sound: $screenSound   background recorder: $daemonSaved"
-if (-not $pipeline -or -not $updated) { exit 1 }
+if (-not (Test-ZenithSmoke -Updated $updated -Pipeline $pipeline -DaemonSaved $daemonSaved -CaptureDesktop $CaptureDesktop.IsPresent -Screen $screen -ScreenSound $screenSound)) { exit 1 }
 exit 0

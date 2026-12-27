@@ -5,13 +5,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// How long a save may take before it is called failed, whatever its size.
-pub const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// zenith-rec allows 120 s for a join plus its two passes over the
+/// recording. Allow another ten seconds for closing the open piece and
+/// reporting the result.
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(130);
 
-/// How long a save of a buffer of `megabytes` may take: the fixed part,
-/// and time to write it to a disk that manages 20 MB a second.
+/// Two passes at 20 MB/s. Our estimate precedes the recording, so allow
+/// the same 20% for overhead as zenith-rec's ring allocation.
 pub fn save_timeout(megabytes: u32) -> Duration {
-    SAVE_TIMEOUT + Duration::from_secs(megabytes as u64 / 20)
+    SAVE_TIMEOUT + Duration::from_secs((u64::from(megabytes) * 12).div_ceil(100))
 }
 /// A recorder that lives this long is counted as having started properly.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(10);
@@ -97,8 +99,8 @@ pub struct Supervisor {
     unsteady_runs: u32,
     /// That it keeps stopping has been said, for this row of runs.
     unsteady_told: bool,
-    /// New settings came while a clip was being written: the recorder is
-    /// started afresh once the clip is out.
+    /// Once the current save finishes, this buffer must be retired even
+    /// if capture was requested again in the meantime.
     restart_pending: bool,
 }
 
@@ -123,6 +125,10 @@ impl Supervisor {
 
     pub fn wanted(&self) -> bool {
         self.wanted
+    }
+
+    pub fn stopping_after_save(&self) -> bool {
+        self.restart_pending
     }
 
     fn running(&self) -> bool {
@@ -154,8 +160,10 @@ impl Supervisor {
             }
             Event::Want(false) => {
                 self.wanted = false;
-                // A save in flight is let finish; `Saved` stops it after.
+                // Off is a privacy boundary. Neither a subsequent On nor
+                // a failed save can make this buffer usable again.
                 if self.state == Saving {
+                    self.restart_pending = true;
                     return vec![];
                 }
                 let was_running = self.running();
@@ -360,6 +368,22 @@ mod tests {
     }
 
     #[test]
+    fn switching_off_and_back_on_during_a_save_always_discards_the_buffer() {
+        for outcome in [Event::Saved("a.mp4".into()), Event::SaveFailed("full".into()), Event::SaveTimedOut] {
+            let mut s = capturing();
+            assert_eq!(s.handle(Event::SaveRequested), [SignalSave]);
+            assert!(!s.stopping_after_save());
+            assert_eq!(s.handle(Event::Want(false)), []);
+            assert_eq!(s.handle(Event::Want(true)), []);
+            assert!(s.stopping_after_save());
+            assert_eq!(s.handle(outcome)[1..], [Kill, Spawn]);
+            assert!(!s.stopping_after_save());
+            assert_eq!(s.handle(Event::SaveRequested), [SignalSave]);
+            assert_eq!(s.handle(Event::Saved("b.mp4".into())), [ClipSaved("b.mp4".into())]);
+        }
+    }
+
+    #[test]
     fn a_save_that_never_finishes_restarts_the_recorder() {
         let mut s = capturing();
         s.handle(Event::SaveRequested);
@@ -484,8 +508,10 @@ mod tests {
     #[test]
     fn a_bigger_buffer_gets_longer_to_be_written() {
         assert_eq!(save_timeout(0), SAVE_TIMEOUT);
-        assert_eq!(save_timeout(168), Duration::from_secs(28));
-        assert!(save_timeout(3700) > Duration::from_secs(180));
+        assert_eq!(save_timeout(168), Duration::from_secs(151));
+        // ffmpeg::join_limit for a two-gigabyte recording is 320 s.
+        assert!(save_timeout(2000) > Duration::from_secs(320));
+        assert!(save_timeout(7500) > Duration::from_secs(870));
     }
 
     #[test]

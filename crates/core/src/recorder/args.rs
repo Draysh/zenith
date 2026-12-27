@@ -11,11 +11,15 @@ pub enum Track {
     Game,
     Chat,
     Microphone,
+    Unknown,
+    Output,
 }
 
 impl Track {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Unknown => "Audio",
+            Self::Output => "Mixed output",
             Self::Game => "Game",
             Self::Chat => "Voice chat",
             Self::Microphone => "Microphone",
@@ -35,7 +39,7 @@ pub fn tracks(cfg: &Config) -> Vec<(Track, String)> {
         } else {
             a.output_device.clone()
         };
-        out.push((Track::Game, source));
+        out.push((if split_chat { Track::Game } else { Track::Output }, source));
     }
     if split_chat {
         out.push((Track::Chat, a.voice_apps.iter().map(|v| format!("app:{v}")).collect::<Vec<_>>().join("|")));
@@ -49,6 +53,12 @@ pub fn tracks(cfg: &Config) -> Vec<(Track, String)> {
 /// The arguments that keep a replay buffer for these settings on a monitor of
 /// `native` size, saving clips into `out_dir`.
 pub fn command_line(cfg: &Config, native: (u32, u32), out_dir: &Path) -> Vec<String> {
+    command_line_for(cfg, native, out_dir, cfg!(windows))
+}
+
+/// Include the window-following flags only for zenith-rec. The daemon
+/// can run this recorder on a test host as well as on Windows.
+pub fn command_line_for(cfg: &Config, native: (u32, u32), out_dir: &Path, zenith_rec: bool) -> Vec<String> {
     let c = &cfg.capture;
     let mut v: Vec<String> = Vec::new();
     let mut arg = |k: &str, val: String| {
@@ -83,7 +93,7 @@ pub fn command_line(cfg: &Config, native: (u32, u32), out_dir: &Path) -> Vec<Str
     arg("-v", "no".into());
     // Zenith's own recorder alone takes these; gpu-screen-recorder would
     // refuse a flag it does not know.
-    if cfg!(windows) {
+    if zenith_rec {
         for pair in for_zenith_rec(cfg, &game_folders()).chunks(2) {
             arg(&pair[0], pair[1].clone());
         }
@@ -211,6 +221,7 @@ mod tests {
     #[test]
     fn three_tracks_split_the_voice_apps_out() {
         let mut cfg = Config::default();
+        cfg.audio.microphone = true;
         cfg.audio.voice_apps = vec!["Discord".into(), "Mumble".into()];
         let args = command_line(&cfg, (1920, 1080), Path::new("/o"));
         assert_eq!(
@@ -225,7 +236,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.audio.chat = false;
         cfg.audio.microphone = false;
-        assert_eq!(tracks(&cfg), [(Track::Game, "default_output".to_string())]);
+        assert_eq!(tracks(&cfg), [(Track::Output, "default_output".to_string())]);
         cfg.audio.game = false;
         assert!(tracks(&cfg).is_empty());
     }

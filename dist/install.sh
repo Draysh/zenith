@@ -5,21 +5,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo build --release --locked -p zenith-daemon -p zenith
-install -Dm755 target/release/zenithd "$HOME/.local/bin/zenithd"
-install -Dm755 target/release/zenith-clips "$HOME/.local/bin/zenith-clips"
-# The launcher's PATH often lacks ~/.local/bin, so point Exec at the file.
-mkdir -p "$HOME/.local/share/applications"
-sed "s|^Exec=zenith-clips\$|Exec=$HOME/.local/bin/zenith-clips|" dist/zenith-clips.desktop \
-    > "$HOME/.local/share/applications/zenith-clips.desktop"
-install -Dm644 dist/icons/zenith-clips.svg "$HOME/.local/share/icons/hicolor/scalable/apps/zenith-clips.svg"
-# Without systemd for the user, the recorder is left to be started with the
-# session by whatever starts things there.
-if systemctl --user show-environment >/dev/null 2>&1; then
-    install -Dm644 dist/zenithd.service "$HOME/.config/systemd/user/zenithd.service"
-    systemctl --user daemon-reload
-    systemctl --user enable zenithd.service
-    systemctl --user restart zenithd.service
-else
-    echo "No systemd user session here: start $HOME/.local/bin/zenithd with your desktop session."
-fi
+# Share trial reconciliation, service migration and restart behavior
+# with the archive installer.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+ln -s "$(realpath "${CARGO_TARGET_DIR:-target}/release")" "$stage/bin"
+cp dist/release/install.sh dist/release/restart-service.sh dist/release/legacy-zenithd.service \
+   dist/zenith-clips.desktop dist/icons/zenith-clips.svg dist/zenithd.service "$stage/"
+sh "$stage/install.sh"
 echo "Installed. Bind a key to:  $HOME/.local/bin/zenithd save"

@@ -41,7 +41,8 @@ pub enum Response {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Status {
-    /// `idle`, `capturing`, `saving`, `restarting` or `failed`.
+    /// `consent`, `idle`, `checking`, `waiting`, `starting`, `capturing`,
+    /// `saving`, `stopping`, `restarting` or `failed`. Only capturing and saving can save.
     pub state: String,
     /// Why it failed, when it has.
     pub detail: Option<String>,
@@ -51,6 +52,9 @@ pub struct Status {
     pub clips_saved: u32,
     /// How it is recording, while it is: the capture method and encoder.
     pub recording: Option<String>,
+    pub display: Option<String>,
+    pub audio_warning: bool,
+    pub grace_secs: Option<u32>,
     /// The daemon's version. Empty from a daemon too old to say.
     pub version: String,
     /// The save hotkey the daemon has: the combination it holds itself
@@ -81,6 +85,20 @@ pub enum IpcError {
     /// A proper answer, of a kind this version does not know.
     #[error("the recorder is a different version of Zenith and answered \"{0}\", which this one does not know: restart the recorder")]
     OtherVersion(String),
+}
+
+/// Only an absent endpoint warrants launching a daemon. A slow or
+/// unexpected response is a distinct, retryable state in every view.
+pub fn status_result(answer: Result<Response, IpcError>) -> Option<Status> {
+    match answer {
+        Ok(Response::Status(status)) => Some(status),
+        Err(IpcError::NotRunning) => None,
+        _ => Some(Status {
+            state: "unavailable".into(),
+            detail: Some("The recorder has not answered. Try again shortly.".into()),
+            ..Default::default()
+        }),
+    }
 }
 
 /// What kind of message a line that could not be read claims to be: the
@@ -193,6 +211,14 @@ fn open_pipe(pipe: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_daemon_offers_to_start_it() {
+        let late = status_result(Err(IpcError::Io(std::io::ErrorKind::TimedOut.into()))).unwrap();
+        assert_eq!(late.state, "unavailable");
+        assert_eq!(status_result(Ok(Response::Ok)), Some(late));
+        assert_eq!(status_result(Err(IpcError::NotRunning)), None);
+    }
 
     #[test]
     fn requests_and_responses_have_a_stable_shape() {

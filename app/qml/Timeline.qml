@@ -5,6 +5,7 @@ import Zenith
 // that are kept, and where playback is. Times are seconds of the clip.
 Item {
     id: timeline
+    property bool verticalOverflow: false
     required property var entry
     // The editor's state: {duration, segments, gains}.
     property var edit: ({ duration: 1, segments: [], gains: [] })
@@ -17,9 +18,10 @@ Item {
     signal handleGrabbed()
     signal handleMoved(int index, bool start, real t)
     signal handleReleased()
-    signal volumeGrabbed()
-    signal volumeMoved(int track, real volume)
-    signal volumeReleased()
+    signal volumeGrabbed(Item owner)
+    signal volumeMoved(Item owner, int track, real volume)
+    signal volumeReleased(Item owner)
+    readonly property alias audioRows: audioRows
     signal muteToggled(int track)
     // The sound is to be put this many milliseconds later (below zero:
     // earlier) against the picture.
@@ -65,7 +67,8 @@ Item {
         return gaps
     }
     property string film: ""
-    property var waves: ({})
+    property var waves: []
+    property string waveKey: ""
 
     implicitHeight: 22 + filmHeight + 8 + entry.tracks.length * (trackHeight + 6)
 
@@ -99,9 +102,7 @@ Item {
     }
     function load() {
         wantFilm()
-        for (let i = 0; i < entry.tracks.length; i++) {
-            Media.waveform(entry.path, i, buckets)
-        }
+        waveKey = Media.waveforms(entry.path, entry.tracks.length, buckets)
     }
     // How finely a track's shape is asked for: by the clip's length, so a
     // longer clip zoomed in is not a few wide steps. Zoomed in the furthest
@@ -110,6 +111,7 @@ Item {
     // fewer than a short clip always had and no more than `Media` makes.
     readonly property int buckets: Math.max(800, Math.min(8000, Math.ceil(entry.seconds * 1.65) * 100))
     Component.onCompleted: load()
+    Component.onDestruction: if (entry) { Media.timelineClosed(entry.path) }
     // Zooming passes through sizes on its way: only where it rests is asked for.
     onTilesChanged: filmWait.restart()
     Timer { id: filmWait; interval: 250; onTriggered: timeline.wantFilm() }
@@ -119,11 +121,9 @@ Item {
         function onFilmstripReady(path, count, file) {
             if (path === timeline.entry.path && count === timeline.tiles) { timeline.film = file }
         }
-        function onWaveformReady(path, track, peaks) {
-            if (path === timeline.entry.path) {
-                const next = Object.assign({}, timeline.waves)
-                next[track] = JSON.parse(peaks)
-                timeline.waves = next
+        function onWaveformsReady(key, buckets, peaks) {
+            if (key === timeline.waveKey && buckets === timeline.buckets) {
+                timeline.waves = JSON.parse(peaks)
             }
         }
     }
@@ -226,9 +226,12 @@ Item {
         width: timeline.gutter
         spacing: 6
         Repeater {
+            id: audioRows
             model: timeline.entry.tracks
             Item {
                 id: row
+                readonly property alias volumeSlider: level
+                readonly property alias muteButton: mute
                 required property int index
                 required property string modelData
                 readonly property var gain: timeline.edit.gains[index] || { volume: 1, muted: false }
@@ -243,7 +246,7 @@ Item {
                     iconSize: 15
                     icon: row.gain.muted ? "mute" : "volume"
                     tint: row.gain.muted ? Theme.record : Theme.textDim
-                    tip: row.gain.muted ? "Unmute" : "Mute"
+                    tip: (row.gain.muted ? "Unmute " : "Mute ") + row.modelData
                     onClicked: timeline.muteToggled(row.index)
                 }
                 Column {
@@ -288,10 +291,10 @@ Item {
                         value: row.gain.volume
                         opacity: row.gain.muted ? 0.4 : 1
                         fill: Theme.textDim
-                        onPressed: timeline.volumeGrabbed()
+                        onPressed: timeline.volumeGrabbed(level)
                         // Dragged, it rests at 100%; the wheel's small steps pass it by.
-                        onMoved: v => timeline.volumeMoved(row.index, !level.fine && Math.abs(v - 1) < 0.06 ? 1 : v)
-                        onReleased: timeline.volumeReleased()
+                        onMoved: v => timeline.volumeMoved(level, row.index, !level.fine && Math.abs(v - 1) < 0.06 ? 1 : v)
+                        onReleased: timeline.volumeReleased(level)
                         Accessible.name: row.modelData + " volume"
                     }
                 }
@@ -324,6 +327,8 @@ Item {
                 const turn = wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : wheel.angleDelta.x
                 if (wheel.modifiers & Qt.ControlModifier) {
                     timeline.zoomTo(timeline.zoom * Math.pow(1.0015, turn), wheel.x)
+                } else if (timeline.verticalOverflow && wheel.angleDelta.y !== 0 && !(wheel.modifiers & Qt.ShiftModifier)) {
+                    wheel.accepted = false
                 } else {
                     timeline.scrollBy(-turn)
                 }

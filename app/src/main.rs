@@ -15,6 +15,10 @@ fn main() {
         println!("zenith-clips {}", bridge::updates::VERSION);
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--recover-trash") {
+        bridge::library::recover_trash_after_close();
+        return;
+    }
     // `--start-recorder` starts the background recorder and nothing else.
     // On Windows that is how it starts when the user signs in: this program
     // has no console window, and starts the recorder without one too.
@@ -55,6 +59,7 @@ fn main() {
         // (ffmpeg with it, and its half-made files removed), and the
         // recorder has been told of settings kept as the window closed.
         // After that nothing is left that leaving at once would cut off.
+        bridge::updates::finish_updates();
         bridge::editor::stop_export(std::time::Duration::from_secs(10));
         bridge::settings::wait_for_recorder(std::time::Duration::from_millis(1500));
         if let Some(folder) = test.filter(|t| t.ours) {
@@ -121,7 +126,9 @@ fn test_folder() -> Option<TestFolder> {
         cfg.save(&paths::config_file()).map_err(std::io::Error::other)?;
         // The welcome screen has been seen: the test gets the library.
         std::fs::create_dir_all(paths::data_dir())?;
-        std::fs::write(paths::data_dir().join("welcomed"), b"")?;
+        if !args.iter().any(|a| a == "--welcome") {
+            std::fs::write(paths::data_dir().join("welcomed"), b"")?;
+        }
         let video = ["--librarytest", "--test-clip"].iter().find_map(|flag| args.get(args.iter().position(|a| a == flag)? + 1)).filter(|v| !v.starts_with("--"));
         if let Some(video) = video {
             let ending = std::path::Path::new(video).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
@@ -174,12 +181,27 @@ fn went_back_if_this_version_fails() {
     }
     let Some(exe) = install::current_exe() else { return };
     let Some(dir) = exe.parent() else { return };
-    if let Start::WentBack { to } = install::on_start(dir, bridge::updates::VERSION) {
-        eprintln!("zenith-clips: version {} did not run well here; back to {to}", bridge::updates::VERSION);
-        let again = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn();
-        if again.is_ok() {
-            std::process::exit(0);
+    match install::on_start(dir, bridge::updates::VERSION) {
+        Start::WentBack { to } => {
+            eprintln!("zenith-clips: version {} did not run well here; back to {to}", bridge::updates::VERSION);
+            match std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(e) => bridge::updates::recovery_problem(format!("Could not launch restored Zenith {to}. {e}")),
+            }
         }
+        Start::RecoveryFailed { message } => bridge::updates::recovery_problem(message),
+        #[cfg(target_os = "linux")]
+        Start::Trying => {
+            // Previous releases knew how to replace binaries only.
+            if let Err(e) = install::migrate_service(dir) {
+                bridge::updates::recovery_problem(format!("Could not update the recorder service. {e}"));
+            } else if std::env::var_os("ZENITH_RESTART_DEFERRED").is_some() {
+                bridge::updates::recovery_problem("Recorder restart deferred. Check the current save before restarting the recorder.".into());
+            } else {
+                let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -187,7 +209,7 @@ fn went_back_if_this_version_fails() {
 fn start_recorder() {
     use zenith_core::ipc::{self, Request};
     use zenith_core::paths;
-    if ipc::ask(&paths::socket(), &Request::Status, std::time::Duration::from_millis(500)).is_ok() {
+    if ipc::status_result(ipc::ask(&paths::socket(), &Request::Status, std::time::Duration::from_millis(500))).is_some() {
         return;
     }
     let started = paths::command("zenithd").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();

@@ -8,9 +8,10 @@ FocusScope {
     property bool open: false
     property int panelWidth: 460
     default property alias content: body.data
+    property alias actions: footer.data
     signal closed()
 
-    function show() { open = true; forceActiveFocus() }
+    function show() { scroll.contentY = 0; open = true; forceActiveFocus() }
     function close() { if (open) { open = false; closed() } }
 
     anchors.fill: parent
@@ -34,7 +35,7 @@ FocusScope {
     Rectangle {
         anchors.centerIn: parent
         width: Math.min(sheet.panelWidth, sheet.width - 48)
-        height: column.implicitHeight + 48
+        height: Math.min(sheet.height - 32, column.implicitHeight + 48)
         radius: Theme.radiusLarge
         color: Theme.surface
         border.color: Theme.line
@@ -47,6 +48,7 @@ FocusScope {
             spacing: 16
             Text {
                 width: parent.width
+                id: heading
                 text: sheet.title
                 color: Theme.accentWords
                 wrapMode: Text.Wrap
@@ -54,10 +56,36 @@ FocusScope {
                 font.pixelSize: Theme.display
                 font.capitalization: Font.AllUppercase
             }
-            Column {
-                id: body
+            Flickable {
+                id: scroll
                 width: parent.width
-                spacing: 14
+                height: Math.min(contentHeight, Math.max(0, sheet.height - 96 - heading.height - footer.height - 32))
+                contentHeight: body.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                Column {
+                    id: body
+                    width: scroll.width
+                    spacing: 14
+                }
+                Connections {
+                    target: sheet.Window.window
+                    function onActiveFocusItemChanged() {
+                        const item = sheet.Window.window.activeFocusItem
+                        for (let p = item; p; p = p.parent) {
+                            if (p !== body) { continue }
+                            const top = item.mapToItem(body, 0, 0).y
+                            scroll.contentY = Math.max(0, Math.min(top, Math.max(scroll.contentY, top + item.height - scroll.height)))
+                            return
+                        }
+                    }
+                }
+            }
+            Item {
+                id: footer
+                width: parent.width
+                height: childrenRect.height
+                visible: height > 0
             }
         }
     }

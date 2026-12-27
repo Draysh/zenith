@@ -1,12 +1,7 @@
-# The checks: the tests and lints on Linux, and Zenith built, installed
-# and tried out on Windows. They take a while and cost build minutes, so
-# they do not run on every push. A release runs all of this itself
-# (release.yml), so there is no need to run them before one; they are for
-# trying a branch before it is merged, started by hand from the Actions
-# page or with
-#   gh workflow run Checks --ref <branch>
+# Pull requests run Linux checks. Manual runs also build Windows.
 name: Checks
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -23,10 +18,12 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: What the build needs
-        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg
+        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg glib2 noto-fonts
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The Rust that rust-toolchain.toml names, the same as everywhere else.
       - run: rustup show
+      - run: sh tests/release-state.sh
+      - run: sh tests/release-inventory.sh
       # What the last release compiled (kept from main): only what
       # changed since is compiled again.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -37,6 +34,10 @@ jobs:
             target
           key: linux-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: linux-cargo-
+      - name: Native interface regressions
+        run: |
+          cargo build --locked -p zenith
+          sh tests/ui.sh target/debug/zenith-clips
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
         env:
@@ -52,4 +53,5 @@ jobs:
             target
           key: linux-cargo-${{ hashFiles('Cargo.lock') }}
   windows:
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/windows.yml

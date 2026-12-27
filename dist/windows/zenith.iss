@@ -29,6 +29,9 @@ WizardStyle=modern
 SetupIconFile=..\..\app\icons\zenith.ico
 
 [Files]
+; Use the incoming client even when upgrading an older daemon. Its quit
+; command accepts an absent daemon and rejects inconclusive replies.
+Source: "{#Stage}\zenithd.exe"; DestDir: "{tmp}"; DestName: "zenith-quit.exe"; Flags: dontcopy
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
@@ -58,13 +61,6 @@ Type: filesandordirs; Name: "{localappdata}\Zenith\logs"
 Type: filesandordirs; Name: "{localappdata}\Zenith\cache"
 Type: filesandordirs; Name: "{localappdata}\Zenith\update"
 
-; The recorder is asked first, so a clip being saved is finished; then
-; everything of Zenith's that still runs is ended, the window included,
-; or its files would stay behind.
-[UninstallRun]
-Filename: "{app}\zenithd.exe"; Parameters: "quit"; Flags: runhidden skipifdoesntexist; RunOnceId: "QuitRecorder"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM zenithd.exe /IM zenith-rec.exe /IM zenith-clips.exe"; Flags: runhidden; RunOnceId: "StopZenith"
-
 [Code]
 var
   // Whether Zenith was here before this setup ran: decided before any
@@ -76,6 +72,20 @@ begin
   Result := not WasInstalled;
 end;
 
+// Wait until the user has confirmed removal. UninstallRun ignores exit
+// codes, so require a successful quit here before removing any files.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  if (not Exec(ExpandConstant('{app}\zenithd.exe'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then
+  begin
+    SuppressibleMsgBox('Could not confirm the recorder has stopped. Wait for any save to finish and retry uninstall. If the recorder is missing, repair the installation first.', mbError, MB_OK, IDOK);
+    Abort;
+  end;
+end;
+
 // The recorder runs in the background and holds its files open: it is
 // stopped before they are replaced, and started again afterwards ([Run]).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -83,9 +93,13 @@ var
   Code: Integer;
 begin
   WasInstalled := FileExists(ExpandConstant('{app}\zenith-clips.exe'));
-  // Asked first, so a clip being saved is finished; then made to.
-  if FileExists(ExpandConstant('{app}\zenithd.exe')) then
-    Exec(ExpandConstant('{app}\zenithd.exe'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM zenithd.exe /IM zenith-rec.exe /IM zenith-clips.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // A status failure could also mean a busy or unresponsive writer.
+  // Ask for shutdown directly and require an affirmative result.
+  ExtractTemporaryFile('zenith-quit.exe');
+  if (not Exec(ExpandConstant('{tmp}\zenith-quit.exe'), 'quit', '', SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then
+  begin
+    Result := 'Could not confirm the recorder has stopped. Wait for any save to finish and retry setup.';
+    exit;
+  end;
   Result := '';
 end;

@@ -1,7 +1,7 @@
 //! The programs that are running, as far as sound goes: their names, and
 //! who started whom, to find the voice programs a track takes or leaves out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,19 +47,35 @@ pub fn roots(apps: &[String], procs: &[Proc]) -> Vec<Proc> {
     out
 }
 
-/// The latest list of running programs, shared between the thread that
-/// reads it from the system and the tracks that plan by it.
+/// A new voice process matters even when both scans succeeded. The mixer
+/// checks the revision on every wake without locking an unchanged table.
 #[derive(Default)]
-pub struct ProcessTable(Mutex<Vec<Proc>>);
+pub struct ProcessTable {
+    list: Mutex<Option<Arc<[Proc]>>>,
+    revision: AtomicU64,
+}
 
 impl ProcessTable {
-    pub fn snapshot(&self) -> Vec<Proc> {
-        self.0.lock().map(|list| list.clone()).unwrap_or_default()
+    pub fn snapshot(&self) -> Option<Arc<[Proc]>> {
+        self.list.lock().ok()?.clone()
     }
 
-    pub fn replace(&self, procs: Vec<Proc>) {
-        if let Ok(mut list) = self.0.lock() {
-            *list = procs;
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn replace(&self, procs: Option<Vec<Proc>>) {
+        let next = procs.filter(|p| !p.is_empty()).map(|mut p| {
+            p.sort_unstable_by_key(|proc| proc.pid);
+            Arc::<[Proc]>::from(p)
+        });
+        if let Ok(mut list) = self.list.lock() {
+            if *list == next { return; }
+            *list = next;
+            self.revision.fetch_add(1, Ordering::Release);
+        } else {
+            // A poisoned table is unavailable. Revoke any previous routing.
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -71,22 +87,25 @@ impl Scanner {
     pub fn new() -> Self {
         let system = sysinfo::System::new();
         if let Err(err) = &system {
-            crate::note!("the running programs cannot be listed ({err}): voice programs will not be told apart");
+            crate::note!("the running programs cannot be listed ({err}): pausing audio that depends on voice separation");
         }
         Self(system.ok())
     }
 
     /// The programs running now; none when the system cannot be asked.
-    pub fn scan(&mut self) -> Vec<Proc> {
+    pub fn scan(&mut self) -> Option<Vec<Proc>> {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
-        let Some(system) = self.0.as_mut() else { return Vec::new() };
+        let system = self.0.as_mut()?;
         // Names and parents only: nothing about memory, CPU or disk is read.
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        system
+        // A failed Windows refresh returns zero, possibly leaving old data.
+        if system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing()) == 0 {
+            return None;
+        }
+        Some(system
             .processes()
             .values()
             .map(|p| Proc { pid: p.pid().as_u32(), parent: p.parent().map(|pid| pid.as_u32()), name: p.name().to_string_lossy().into_owned() })
-            .collect()
+            .collect())
     }
 }
 
@@ -109,6 +128,7 @@ pub fn keep_scanning(table: Arc<ProcessTable>, stop: Arc<AtomicBool>) {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        if scanner.0.is_none() { scanner = Scanner::new(); }
     }
 }
 
@@ -162,7 +182,7 @@ mod tests {
 
     #[test]
     fn the_system_is_asked_and_knows_this_process() {
-        let procs = Scanner::new().scan();
+        let procs = Scanner::new().scan().expect("the process snapshot is available");
         let me = procs.iter().find(|p| p.pid == std::process::id()).expect("this test is running");
         assert!(!me.name.is_empty());
         assert!(me.parent.is_some());

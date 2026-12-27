@@ -478,6 +478,11 @@ pub fn join_limit(bytes: u64) -> Duration {
 /// `Ok` when it succeeded, else the last thing it said; one that is not
 /// done in time is ended.
 pub fn run_quietly(ffmpeg: &Path, args: &[String], limit: Duration) -> Result<(), String> {
+    run_while(ffmpeg, args, limit, || {})
+}
+
+/// Keep servicing stop requests while a separate ffmpeg joins a clip.
+pub(crate) fn run_while(ffmpeg: &Path, args: &[String], limit: Duration, mut poll: impl FnMut()) -> Result<(), String> {
     let mut child = command(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
@@ -499,7 +504,10 @@ pub fn run_quietly(ffmpeg: &Path, args: &[String], limit: Duration) -> Result<()
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if began.elapsed() < limit => {
+                poll();
+                std::thread::sleep(Duration::from_millis(20));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

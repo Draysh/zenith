@@ -71,13 +71,43 @@ fn an_edited_clip_is_exported_under_the_limit() {
     let left: Vec<_> = std::fs::read_dir(output.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["for discord.mp4"]);
 
+    // Check what can actually be heard, independent of track names.
+    let decoded = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&output)
+        .args(["-t", "1", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"]).output().unwrap();
+    assert!(decoded.status.success());
+    let tone = |hz: f64| {
+        let mut sum = (0.0, 0.0);
+        for (i, sample) in decoded.stdout.chunks_exact(4).enumerate() {
+            let value = f32::from_le_bytes(sample.try_into().unwrap()) as f64;
+            let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / 8000.0).sin_cos();
+            sum.0 += value * sin;
+            sum.1 += value * cos;
+        }
+        sum.0.hypot(sum.1)
+    };
+    assert!(tone(440.0) > 10.0);
+    assert!((0.4..0.6).contains(&(tone(660.0) / tone(440.0))));
+    assert!(tone(880.0) < tone(440.0) * 0.02);
+
     // The same edit at full quality keeps the tracks apart.
     let full = dir.path().join("out/full.mp4");
     let job = Job { input, output: full.clone(), edit, picture: Picture::Full, sound: Sound::Tracks };
-    run(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
-    let result = probe(&full).unwrap();
+    std::fs::write(&full, b"created by another writer").unwrap();
+    let output = zenith_core::export::ffmpeg::run_identified(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(output.current());
+    let published = output.path.clone();
+    assert_ne!(published, full);
+    assert_eq!(std::fs::read(&full).unwrap(), b"created by another writer");
+    let result = probe(&published).unwrap();
     assert_eq!((result.audio_tracks, result.width), (3, 1280));
     assert!((result.seconds - kept).abs() < 0.3);
+    let saved = published.with_extension("saved");
+    std::fs::rename(&published, &saved).unwrap();
+    assert!(!output.current(), "missing output");
+    std::fs::copy(&saved, &published).unwrap();
+    assert!(!output.current(), "different file of the same size");
+    std::fs::copy(&job.input, &published).unwrap();
+    assert!(!output.current(), "unmuted source at the export path");
 }
 
 #[test]
@@ -132,6 +162,15 @@ fn sound_moved_against_the_picture_exports_at_the_same_length() {
         run(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
         let result = probe(&output).unwrap();
         assert_eq!(result.audio_tracks, tracks, "moved by {offset}");
+        let lengths = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=duration", "-of", "csv=p=0"])
+            .arg(&output).output().unwrap();
+        assert!(lengths.status.success());
+        let times = String::from_utf8(lengths.stdout).unwrap();
+        assert_eq!(times.lines().count(), tracks as usize);
+        for duration in times.lines() {
+            assert!((duration.parse::<f64>().unwrap() - edit.kept()).abs() < 0.1, "audio length {duration} moved by {offset}");
+        }
         assert!((result.seconds - edit.kept()).abs() < 0.5, "{} for {} moved by {offset}", result.seconds, edit.kept());
     }
 }

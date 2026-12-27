@@ -4,7 +4,51 @@
 //! clip's file changes, and can be deleted at any time.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Drain both pipes concurrently. A timeout must stop and reap the actual
+/// process, including when a caller has given up waiting on its worker.
+pub fn output_within(cmd: &mut Command, within: Duration) -> std::io::Result<Output> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain(mut stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            let read = stream.read_to_end(&mut data).map(|_| data);
+            let _ = send.send(read);
+        });
+        receive
+    }
+    let stdout = drain(child.stdout.take().expect("piped"));
+    let stderr = drain(child.stderr.take().expect("piped"));
+    let until = Instant::now() + within;
+    let timeout = || Error::new(ErrorKind::TimedOut, format!("{} timed out", cmd.get_program().to_string_lossy()));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().unwrap_or_else(timeout));
+            }
+        }
+    };
+    let stdout = stdout.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| timeout())??;
+    let stderr = stderr.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| timeout())??;
+    Ok(Output { status, stdout, stderr })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_stalled_process_does_not_block_the_next_job() {
+    let bad = output_within(Command::new("sleep").arg("8"), Duration::from_millis(50)).unwrap_err();
+    assert_eq!(bad.kind(), std::io::ErrorKind::TimedOut);
+    let ok = output_within(Command::new("printf").arg("done"), Duration::from_secs(2)).unwrap();
+    assert_eq!(ok.stdout, b"done");
+}
 
 /// Put before a file handed to ffmpeg or ffprobe to look at: what it reads
 /// is that file and nothing a file can point to. A clip is a file on this
@@ -50,16 +94,14 @@ fn ffmpeg(args: &[&str], input: &Path, tail: &[&str], out: &Path) -> Result<(), 
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
     let partial = out.with_extension(format!("{}-{call}.part.{ext}", std::process::id()));
-    let done = crate::paths::command("ffmpeg")
+    let done = output_within(crate::paths::command("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-y", "-loglevel", "error"])
         .args(args)
         .args(FILES_ONLY)
         .arg("-i")
         .arg(input)
         .args(tail)
-        .arg(&partial)
-        .stdin(Stdio::null())
-        .output()?;
+        .arg(&partial), Duration::from_secs(90)).inspect_err(|_| { let _ = std::fs::remove_file(&partial); })?;
     if !done.status.success() || !partial.is_file() {
         let _ = std::fs::remove_file(&partial);
         let text = String::from_utf8_lossy(&done.stderr);
@@ -113,7 +155,7 @@ pub fn waveforms(file: &Path, tracks: u32, buckets: usize, scratch: &Path) -> Re
     for (track, out) in raw.iter().enumerate() {
         cmd.args(["-map", &format!("0:a:{track}"), "-ac", "1", "-ar", "4000", "-f", "s16le"]).arg(out);
     }
-    let done = cmd.stdin(Stdio::null()).output();
+    let done = output_within(&mut cmd, Duration::from_secs(120));
     let read = |out: &PathBuf| {
         let bytes = std::fs::read(out)?;
         let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
@@ -136,14 +178,13 @@ pub fn waveforms(file: &Path, tracks: u32, buckets: usize, scratch: &Path) -> Re
 /// The shape of audio track `track` (0 is the first) in `buckets` steps.
 pub fn waveform(file: &Path, track: u32, buckets: usize) -> Result<Vec<f32>, MediaError> {
     let map = format!("0:a:{track}");
-    let done = crate::paths::command("ffmpeg")
+    let done = output_within(crate::paths::command("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
         .args(FILES_ONLY)
         .arg("-i")
         .arg(file)
         .args(["-map", &map, "-ac", "1", "-ar", "4000", "-f", "s16le", "-"])
-        .stdin(Stdio::null())
-        .output()?;
+        , Duration::from_secs(120))?;
     if !done.status.success() {
         let text = String::from_utf8_lossy(&done.stderr);
         return Err(MediaError::Failed(text.lines().last().unwrap_or("no message").trim().to_string()));
@@ -212,8 +253,8 @@ impl Cache {
         self.dir.join("strips").join(format!("{}-{count}.jpg", cache_key(file)))
     }
 
-    fn waveform_path(&self, file: &Path, track: u32, buckets: usize) -> PathBuf {
-        self.dir.join("waves").join(format!("{}-{track}-{buckets}.json", cache_key(file)))
+    fn waveform_path(&self, key: &str, track: u32, buckets: usize) -> PathBuf {
+        self.dir.join("waves").join(format!("{key}-{track}-{buckets}.json"))
     }
 
     /// The card's picture: a frame a third of the way in, where a clip is
@@ -236,23 +277,47 @@ impl Cache {
         Ok(out)
     }
 
-    fn cached_waveform(&self, file: &Path, track: u32, buckets: usize) -> Option<Vec<f32>> {
-        let path = self.waveform_path(file, track, buckets);
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Vec<f32>>(&b).ok())
+    fn cached_waveform(&self, key: &str, track: u32, buckets: usize) -> Option<Vec<f32>> {
+        let path = self.waveform_path(key, track, buckets);
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Vec<f32>>(&b).ok()).filter(|w| w.len() == buckets)
+    }
+
+    /// One request per timeline, using the index's track count. No additional
+    /// probe, and no worker per track waiting for the first one to finish.
+    pub fn waveforms(&self, file: &Path, tracks: u32, buckets: usize) -> Result<Vec<Vec<f32>>, MediaError> {
+        let _making = Making::of(file);
+        let key = cache_key(file);
+        if let Some(cached) = (0..tracks).map(|t| self.cached_waveform(&key, t, buckets)).collect::<Option<Vec<_>>>() {
+            return Ok(cached);
+        }
+        self.make_waveforms(file, &key, tracks, buckets)
+    }
+
+    fn make_waveforms(&self, file: &Path, key: &str, tracks: u32, buckets: usize) -> Result<Vec<Vec<f32>>, MediaError> {
+        let waves = waveforms(file, tracks, buckets, &self.dir.join("waves"))?;
+        if key != cache_key(file) { return Err(MediaError::Failed("the clip changed while reading audio".into())); }
+        for (t, wave) in waves.iter().enumerate() {
+            if let Ok(json) = serde_json::to_vec(wave) {
+                let _ = std::fs::write(self.waveform_path(key, t as u32, buckets), json);
+            }
+        }
+        self.tidy_now_and_then();
+        Ok(waves)
     }
 
     /// The shape of one audio track. The first one asked for of a file
     /// makes every track's, in a single pass over the file, so the others
     /// are there when they are asked for.
     pub fn waveform(&self, file: &Path, track: u32, buckets: usize) -> Result<Vec<f32>, MediaError> {
-        if let Some(cached) = self.cached_waveform(file, track, buckets) {
+        if let Some(cached) = self.cached_waveform(&cache_key(file), track, buckets) {
             return Ok(cached);
         }
         // One at a time for each file: whoever asks for the next track of
         // the same file meanwhile waits here, then finds it made. Another
         // file's waveforms are not kept waiting behind this one's.
         let _making = Making::of(file);
-        if let Some(cached) = self.cached_waveform(file, track, buckets) {
+        let key = cache_key(file);
+        if let Some(cached) = self.cached_waveform(&key, track, buckets) {
             return Ok(cached);
         }
         let tracks = crate::library::probe(file).map(|m| m.audio_tracks).unwrap_or(0);
@@ -260,12 +325,7 @@ impl Cache {
             // Not a track the file is known to have: ask ffmpeg for it alone.
             return waveform(file, track, buckets);
         }
-        let waves = waveforms(file, tracks, buckets, &self.dir.join("waves"))?;
-        for (t, wave) in waves.iter().enumerate() {
-            if let Ok(json) = serde_json::to_vec(wave) {
-                let _ = std::fs::write(self.waveform_path(file, t as u32, buckets), json);
-            }
-        }
+        let waves = self.make_waveforms(file, &key, tracks, buckets)?;
         Ok(waves.into_iter().nth(track as usize).unwrap_or_default())
     }
 
@@ -381,6 +441,35 @@ mod tests {
         assert_eq!(cache.tidy(500), 600);
         assert_eq!(left(), ["1-2-0.part.raw", "6.jpg", "7.jpg", "8.jpg", "9.jpg"]);
         assert_eq!(cache.tidy(500), 0, "and then there is nothing more to do");
+    }
+
+    #[test]
+    fn a_second_cold_eight_track_clip_can_finish_while_the_first_is_blocked() {
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("first.mkv");
+        let b = dir.path().join("second.mkv");
+        let mut make = Command::new("ffmpeg");
+        make.args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.25"]);
+        for _ in 0..8 { make.args(["-map", "0:a"]); }
+        assert!(make.args(["-c:a", "pcm_s16le"]).arg(&a).status().unwrap().success());
+        std::fs::copy(&a, &b).unwrap();
+        let cache = Cache::new(dir.path().join("cache"));
+        let first = Making::of(&a);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| cache.waveforms(&a, 8, 50).unwrap());
+            let second = cache.waveforms(&b, 8, 50).unwrap();
+            assert!(!waiting.is_finished());
+            assert_eq!(second.len(), 8);
+            assert!(second.iter().all(|w| w.len() == 50 && w.iter().all(|p| *p > 0.05)));
+            drop(first);
+            assert_eq!(waiting.join().unwrap(), second);
+            // Every lane is cached after one batch, including the last.
+            assert_eq!(cache.waveform(&b, 7, 50).unwrap(), second[7]);
+            assert_eq!(cache.waveforms(&b, 8, 50).unwrap(), second);
+            assert!(cache.waveforms(&b, 9, 50).is_err());
+            assert_eq!(cache.waveforms(&b, 8, 50).unwrap(), second);
+        });
     }
 
     #[test]

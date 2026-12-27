@@ -36,7 +36,10 @@ Item {
     readonly property bool hovered: area.containsMouse || actions.hovered || tick.hovered
 
     Accessible.role: Accessible.Button
-    Accessible.name: clip.title + ", " + clip.game + ", " + Theme.duration(clip.seconds) + (selected ? ", selected" : "")
+    readonly property string editLabel: clip.previous ? "Review edits" : clip.audioEdited ? (clip.trimmed ? "Trim + audio" : "Audio edited")
+                                                         : clip.trimmed ? "Trimmed" : clip.edited ? "Edited" : ""
+    Accessible.name: clip.title + ", " + clip.game + ", " + Theme.duration(clip.seconds)
+                     + (editLabel ? ", " + editLabel : "") + (selected ? ", selected" : "")
     Accessible.onPressAction: card.pressed(0)
 
     implicitHeight: picture.height + 54
@@ -141,10 +144,16 @@ Item {
             }
         }
 
-        // Part of the clip is cut away in the editor. (Its volumes alone
-        // do not say so.)
+        // Audio-only changes matter when sharing the original too.
         Rectangle {
-            visible: !!card.clip.trimmed
+            visible: card.editLabel !== ""
+            z: card.clip.previous ? 1 : 0
+            MouseArea {
+                anchors.fill: parent
+                enabled: !!card.clip.previous
+                cursorShape: Qt.PointingHandCursor
+                onClicked: card.detailsAsked()
+            }
             anchors.left: parent.left
             anchors.bottom: parent.bottom
             anchors.margins: 8
@@ -155,7 +164,7 @@ Item {
             Text {
                 id: trimmedLabel
                 anchors.centerIn: parent
-                text: "Trimmed"
+                text: card.editLabel
                 color: Theme.accentInk
                 font.family: Theme.monoFamily
                 font.pixelSize: 11
@@ -241,7 +250,7 @@ Item {
                     activeFocusOnTab: false
                     visible: card.hovered
                     icon: "tag"
-                    tip: "Name, tags and notes"
+                    tip: card.clip.previous ? "Review previous edits and details" : "Name, tags and notes"
                     implicitWidth: 30
                     implicitHeight: 30
                     onClicked: card.detailsAsked()
@@ -250,7 +259,7 @@ Item {
                     activeFocusOnTab: false
                     visible: card.hovered
                     icon: "copy"
-                    tip: "Copy the file"
+                    tip: "Copy the original, including removed footage and original audio"
                     implicitWidth: 30
                     implicitHeight: 30
                     onClicked: card.copied()

@@ -155,10 +155,19 @@ pub fn audio_devices(recorder: &str) -> Vec<AudioDevice> {
     ask(recorder, "--list-audio-devices").filter(|(well, _)| *well).map(|(_, text)| parse_audio_devices(&text)).unwrap_or_default()
 }
 
-/// The device to record from: the one chosen while it is plugged in, the
-/// default one when it is not. With no list to go by, the choice stands.
-pub fn present(chosen: &str, default: &str, devices: &[AudioDevice]) -> String {
-    if devices.is_empty() || devices.iter().any(|d| d.name == chosen) { chosen.to_string() } else { default.to_string() }
+/// Speaker fallback is independent of permission to record a microphone.
+pub fn output_device(chosen: &str, devices: &[AudioDevice]) -> String {
+    if chosen.ends_with(".monitor") && (devices.is_empty() || devices.iter().any(|d| d.name == chosen)) {
+        chosen.to_string()
+    } else {
+        DEFAULT_OUTPUT.to_string()
+    }
+}
+
+/// A named microphone is permission to use only that input. An empty
+/// enumeration cannot confirm it. Following system changes is opt-in.
+pub fn microphone_available(chosen: &str, devices: &[AudioDevice]) -> bool {
+    chosen == DEFAULT_INPUT || devices.iter().any(|d| d.is_input() && d.name == chosen)
 }
 
 #[cfg(test)]
@@ -178,11 +187,17 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_was_unplugged_gives_way_to_the_default() {
-        let devices = parse_audio_devices("default_input|Default input\nmic.usb|USB microphone\n");
-        assert_eq!(present("mic.usb", DEFAULT_INPUT, &devices), "mic.usb");
-        assert_eq!(present("mic.gone", DEFAULT_INPUT, &devices), DEFAULT_INPUT);
-        assert_eq!(present("mic.gone", DEFAULT_INPUT, &[]), "mic.gone", "with nothing to go by, the choice stands");
+    fn only_a_missing_speaker_can_fall_back_automatically() {
+        let devices = parse_audio_devices("default_input|Default input\nmic.usb|USB microphone\nheadset.monitor|Speaker\n");
+        assert!(microphone_available("mic.usb", &devices));
+        assert!(!microphone_available("mic.gone", &devices));
+        assert!(!microphone_available("mic.usb", &[]));
+        assert!(!microphone_available("headset.monitor", &devices));
+        assert!(microphone_available(DEFAULT_INPUT, &[]));
+        assert_eq!(output_device("headset.monitor", &devices), "headset.monitor");
+        assert_eq!(output_device("gone.monitor", &devices), DEFAULT_OUTPUT);
+        assert_eq!(output_device("mic.usb", &[]), DEFAULT_OUTPUT);
+        assert_eq!(output_device(DEFAULT_INPUT, &devices), DEFAULT_OUTPUT);
     }
 
     #[cfg(unix)]

@@ -8,8 +8,10 @@ ExecStart=%h/.local/bin/zenithd
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
-# The recorder is its child: stopping the service stops both.
-KillMode=control-group
+# Ask the daemon to drain a pending save before stopping its recorder.
+# A stuck service and its children are still killed at the outer limit.
+KillMode=mixed
+TimeoutStopSec=41min
 
 [Install]
 WantedBy=graphical-session.target

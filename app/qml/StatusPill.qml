@@ -4,7 +4,7 @@ import Zenith
 // What the recorder is doing, at the top of the window.
 Rectangle {
     id: pill
-    property var status: ({ running: false, state: "stopped" })
+    property var status: ({ running: true, state: "polling" })
 
     // The answer comes back by itself: a recorder that is slow to reply
     // does not hold the window up.
@@ -18,7 +18,15 @@ Rectangle {
 
     readonly property bool capturing: status.state === "capturing" || status.state === "saving"
     readonly property string words: !status.running ? "Recorder is not running"
-        : capturing ? (status.game ? "Capturing " + status.game : "Capturing") + "  ·  " + status.bufferSecs + " s"
+        : status.state === "polling" ? "Checking recorder"
+        : status.state === "unavailable" ? "Recorder not responding"
+        : status.state === "consent" ? "Finish setup to record"
+        : status.state === "checking" ? "Checking capture devices"
+        : status.state === "waiting" ? "Waiting for a game window"
+        : status.state === "starting" ? "Starting capture"
+        : status.state === "stopping" ? "Saving · stopping capture"
+        : capturing ? "Buffering " + (status.display || "screen") + (status.audioWarning ? " · check audio" : "")
+            + (status.graceSecs != null ? " · stops in " + status.graceSecs + " s" : " · " + status.bufferSecs + " s")
         : status.state === "failed" ? "Capture failed"
         : status.state === "restarting" ? "Restarting capture"
         : status.forced === false ? "Capture is off"
@@ -39,7 +47,7 @@ Rectangle {
             height: 8
             radius: 4
             anchors.verticalCenter: parent.verticalCenter
-            color: pill.capturing ? (pill.status.fallback ? Theme.warn : Theme.record) : !pill.status.running || pill.status.state === "failed" ? Theme.warn : Theme.textFaint
+            color: pill.capturing ? ((pill.status.fallback || pill.status.audioWarning) ? Theme.warn : Theme.record) : !pill.status.running || pill.status.state === "failed" || pill.status.state === "unavailable" ? Theme.warn : Theme.textFaint
             SequentialAnimation on opacity {
                 running: pill.capturing
                 loops: Animation.Infinite
@@ -60,9 +68,13 @@ Rectangle {
     }
     // What there is to know beyond the words: why it failed, or how it is
     // recording, and that the way it found is the slower one.
-    readonly property string more: status.detail ? status.detail
-        : status.recording ? (status.fallback ? "The fast way did not work here, so this is the slower one: " : "Recording with ") + status.recording
-        : ""
+    readonly property string more: [
+        status.detail || "",
+        status.recording ? (status.fallback ? "Using a slower capture method. " : "Recording with ") + status.recording : ""
+    ].filter(line => line !== "").join("\n")
+    Accessible.role: Accessible.StaticText
+    Accessible.name: words
+    Accessible.description: more
     Tip { shown: hover.hovered && pill.more !== ""; text: pill.more }
     HoverHandler { id: hover }
 }

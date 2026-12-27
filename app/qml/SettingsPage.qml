@@ -9,25 +9,48 @@ FocusScope {
     signal say(string message)
     // The welcome's steps, again.
     signal welcome()
+    signal restartRequested()
+    readonly property alias folderField: destination
+    readonly property alias saveBlocked: draft.open
+    readonly property alias cfg: draft.cfg
+    function discardSettings() { draft.discard() }
+    function set(section, key, value) { draft.set(section, key, value) }
+    function flush() {
+        // Focusing the enclosing FocusScope leaves its TextInput active.
+        // Commit it synchronously on Back, Escape and ordinary window close.
+        const item = page.Window.window?.activeFocusItem
+        if (page.activeFocus && item) { item.focus = false }
+        return draft.flush()
+    }
+    SettingsDraft {
+        id: draft
+        onSay: message => page.say(message)
+        onLeave: page.closed()
+    }
 
-    property var cfg: JSON.parse(Settings.load())
     // The monitors and codecs arrive a moment after the page opens.
     property var machine: JSON.parse(Settings.machine())
+    Component.onCompleted: Settings.refreshAudio()
     readonly property var estimate: { machine; return JSON.parse(Settings.estimate(JSON.stringify(cfg))) }
     Connections {
         target: Settings
         function onMachineReady() { page.machine = JSON.parse(Settings.machine()) }
-        function onReloadFailed(message) { page.say(message) }
         function onReportCopied() { page.say("Report copied. Paste it where you are getting help.") }
     }
     // Voice chat has a track of its own: the game sound is then picked by
     // app, not by speaker.
     readonly property bool splitChat: cfg.audio.chat && cfg.audio.voice_apps.length > 0
-    // A list of sound devices, with the chosen one in it even when it is
-    // not plugged in now (the default one is recorded until it is back).
-    function withChosen(devices, chosen) {
-        if (devices.some(d => d.name === chosen)) { return devices }
-        return devices.concat([{ name: chosen, label: "Not connected now: " + chosen + " (the default is recorded meanwhile)" }])
+    // A named input is never silently replaced by another microphone.
+    function withChosen(devices, chosen, input = false) {
+        const choices = devices.slice()
+        if (input && !choices.some(d => d.name === "default_input")) {
+            choices.unshift({ name: "default_input", label: "The default microphone" })
+        }
+        if (!choices.some(d => d.name === chosen)) {
+            choices.push({ name: chosen, label: input ? "Paused while unavailable · " + chosen
+                : "Default output in use · " + chosen + " unavailable" })
+        }
+        return choices
     }
     // What the recorder says about the clip key once it has tried to take
     // it: another program may hold the combination already.
@@ -59,27 +82,9 @@ FocusScope {
     property bool showNotes: Qt.application.arguments.indexOf("--notes") >= 0
     // Leaving: a field still being typed in is kept first.
     function leave() {
-        page.forceActiveFocus()
-        page.closed()
+        if (flush()) { page.closed() }
     }
 
-    // Change one value: `set("capture", "fps", 60)`.
-    function set(section, key, value) {
-        const next = JSON.parse(JSON.stringify(cfg))
-        next[section][key] = value
-        cfg = next
-        saver.restart()
-    }
-    function save() {
-        const kept = JSON.parse(Settings.save(JSON.stringify(cfg)))
-        if (kept.error) {
-            page.say(kept.error)
-        }
-        if (kept.capture) {
-            delete kept.error
-            cfg = kept
-        }
-    }
     // The colours are seen as they are picked.
     onCfgChanged: Theme.use(cfg.look)
     // What each quality means, and what a minute of it comes to on this
@@ -130,16 +135,22 @@ FocusScope {
         onAccepted: page.set("library", "dir", Library.localPath(selectedFolder.toString()))
     }
 
+    Connections {
+        target: page.Window.window
+        function onActiveFocusItemChanged() {
+            const item = page.Window.window.activeFocusItem
+            const view = scroller
+            for (let p = item; p; p = p.parent) {
+                if (p !== view.contentItem) { continue }
+                const top = item.mapToItem(view.contentItem, 0, 0).y
+                view.contentY = Math.max(0, Math.min(top - 10, Math.max(view.contentY, top + item.height + 10 - view.height)))
+                return
+            }
+        }
+    }
     focus: true
     Keys.onEscapePressed: page.leave()
-    Component.onDestruction: flush()
-    // A change still waiting to be saved is saved now: the page or the
-    // whole window is going.
-    function flush() {
-        if (saver.running) { saver.stop(); save() }
-    }
-    // A dragged slider is one save, when it comes to rest.
-    Timer { id: saver; interval: 500; onTriggered: page.save() }
+    Component.onDestruction: draft.flush()
 
     Item {
         id: header
@@ -225,9 +236,7 @@ FocusScope {
                     anchors.fill: parent
                     anchors.margins: 14
                     wrapMode: Text.WordWrap
-                    text: Qt.platform.os === "windows"
-                        ? "Zenith's recorder could not be asked what this computer offers, so nothing can be captured. Installing Zenith again puts it back."
-                        : "gpu-screen-recorder was not found, so nothing can be captured. Install it from your distribution's packages, then open this page again."
+                    text: "Recorder capabilities unavailable. Check display access, drivers and installation, then run Checks again."
                     color: Theme.text
                     font.family: Theme.family
                     font.pixelSize: Theme.body
@@ -242,7 +251,7 @@ FocusScope {
                 title: "Clips"
                 SettingRow {
                     label: "Clip length"
-                    note: "How far back a clip reaches when you press the shortcut. Kept in memory: about "
+                    note: "How far back a clip reaches. " + (Qt.platform.os === "windows" ? "Temporary disk space, about " : "Memory, about ")
                         + Theme.size((page.estimate.megabytes || 0) * 1024 * 1024) + " while capturing."
                     stacked: true
                     Row {
@@ -250,6 +259,7 @@ FocusScope {
                         width: parent.width
                         Slider {
                             id: lengthSlider
+                            Accessible.name: "Clip length in seconds"
                             anchors.verticalCenter: parent.verticalCenter
                             width: parent.width - 150
                             from: 15
@@ -272,7 +282,7 @@ FocusScope {
                 SettingRow {
                     label: "Capture"
                     note: page.cfg.capture.activation === "game"
-                        ? "Only while a game is running, so nothing is recorded on the desktop."
+                        ? "May buffer the entire display while a game runs and for 30 seconds after exit. Desktop activity can be saved."
                         : "All the time, whatever is on screen."
                     Segmented {
                         options: [{ key: "game", label: "During games" }, { key: "always", label: "Always" }]
@@ -282,19 +292,39 @@ FocusScope {
                 }
                 SettingRow {
                     label: "Clip folder"
-                    note: "A folder for each game is made inside it."
-                    Row {
+                    note: "Each game has its own subfolder."
+                    stacked: true
+                    Column {
+                        width: parent.width
                         spacing: 6
-                        Field {
-                            implicitWidth: 300
-                            value: page.cfg.library.dir
-                            onCommitted: text => { if (text.trim() !== "" && text !== page.cfg.library.dir) { page.set("library", "dir", text.trim()) } }
+                        Row {
+                            width: parent.width
+                            spacing: 6
+                            Field {
+                                id: destination
+                                width: parent.width - browse.width - parent.spacing
+                                elideWhenIdle: true
+                                fieldName: "Absolute clips folder"
+                                value: page.cfg.library.dir
+                                onCommitted: text => { if (text.trim() !== "" && text !== page.cfg.library.dir) { page.set("library", "dir", text.trim()) } }
+                            }
+                            IconButton {
+                                id: browse
+                                anchors.verticalCenter: parent.verticalCenter
+                                icon: "folder"
+                                tip: "Choose a folder"
+                                onClicked: folderDialog.open()
+                            }
                         }
-                        IconButton {
-                            anchors.verticalCenter: parent.verticalCenter
-                            icon: "folder"
-                            tip: "Choose a folder"
-                            onClicked: folderDialog.open()
+                        Text {
+                            width: parent.width
+                            visible: destination.editing && destination.truncated
+                            text: destination.text
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
+                            color: Theme.textDim
+                            font.family: Theme.family
+                            font.pixelSize: Theme.small
                         }
                     }
                 }
@@ -400,7 +430,7 @@ FocusScope {
                 }
                 SettingRow {
                     label: "Show the mouse pointer"
-                    Toggle { on: page.cfg.capture.cursor; onToggled: on => page.set("capture", "cursor", on) }
+                    Toggle { Accessible.name: "Show the mouse pointer"; on: page.cfg.capture.cursor; onToggled: on => page.set("capture", "cursor", on) }
                 }
             }
 
@@ -408,9 +438,9 @@ FocusScope {
                 title: "Sound"
                 SettingRow {
                     label: "Game sound"
-                    note: page.splitChat ? "Everything that plays except the voice chat apps, whichever speakers it plays on."
+                    note: page.splitChat ? "System sound with detected voice apps separated. Other voices may still be audible."
                                          : "Everything that plays, on its own track."
-                    Toggle { on: page.cfg.audio.game; onToggled: on => page.set("audio", "game", on) }
+                    Toggle { Accessible.name: "Game sound"; on: page.cfg.audio.game; onToggled: on => page.set("audio", "game", on) }
                 }
                 SettingRow {
                     visible: page.cfg.audio.game && !page.splitChat && page.machine.speakers.length > 0
@@ -426,9 +456,11 @@ FocusScope {
                     }
                 }
                 SettingRow {
-                    label: "Voice chat"
-                    note: "The apps below are kept out of the game sound and get a track of their own."
-                    Toggle { on: page.cfg.audio.chat; onToggled: on => page.set("audio", "chat", on) }
+                    label: "Separate voice chat"
+                    note: !page.splitChat ? "Voices stay in game audio if they play on the selected output."
+                        : "Splits detected apps only. Check both tracks before sharing."
+                          + (Qt.platform.os === "windows" ? " Game audio pauses if Windows cannot exclude the detected apps." : "")
+                    Toggle { Accessible.name: "Separate voice chat"; on: page.cfg.audio.chat; onToggled: on => page.set("audio", "chat", on) }
                 }
                 SettingRow {
                     visible: page.cfg.audio.chat
@@ -437,6 +469,7 @@ FocusScope {
                     stacked: true
                     Field {
                         width: parent.width
+                        fieldName: "Voice chat applications"
                         value: page.cfg.audio.voice_apps.join(", ")
                         onCommitted: text => {
                             const apps = text.split(",").map(a => a.trim()).filter(a => a !== "")
@@ -454,6 +487,7 @@ FocusScope {
                         Slider {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 200
+                            Accessible.name: "Audio synchronization in milliseconds"
                             from: -500
                             to: 500
                             value: page.cfg.audio.offset_ms || 0
@@ -474,18 +508,27 @@ FocusScope {
                 SettingRow {
                     label: "Microphone"
                     note: "Your voice, on its own track."
-                    Toggle { on: page.cfg.audio.microphone; onToggled: on => page.set("audio", "microphone", on) }
+                    Toggle { Accessible.name: "Microphone"; on: page.cfg.audio.microphone; onToggled: on => page.set("audio", "microphone", on) }
                 }
                 SettingRow {
-                    visible: page.cfg.audio.microphone && page.machine.microphones.length > 0
+                    visible: page.cfg.audio.microphone
                     height: visible ? implicitHeight : 0
                     label: "Microphone to record"
                     stacked: true
-                    Choices {
+                    Column {
                         width: parent.width
-                        options: page.withChosen(page.machine.microphones, page.cfg.audio.input_device)
-                        value: page.cfg.audio.input_device
-                        onChosen: name => page.set("audio", "input_device", name)
+                        spacing: 6
+                        Choices {
+                            width: parent.width
+                            options: page.withChosen(page.machine.microphones, page.cfg.audio.input_device, true)
+                            value: page.cfg.audio.input_device
+                            onChosen: name => page.set("audio", "input_device", name)
+                        }
+                        Btn {
+                            text: "Refresh devices"
+                            icon: "refresh"
+                            onClicked: Settings.refreshAudio()
+                        }
                     }
                 }
             }
@@ -579,11 +622,11 @@ FocusScope {
                 title: "When a clip is saved"
                 SettingRow {
                     label: "Play a sound"
-                    Toggle { on: page.cfg.feedback.sound; onToggled: on => page.set("feedback", "sound", on) }
+                    Toggle { Accessible.name: "Play a sound"; on: page.cfg.feedback.sound; onToggled: on => page.set("feedback", "sound", on) }
                 }
                 SettingRow {
                     label: "Show a notification"
-                    Toggle { on: page.cfg.feedback.notification; onToggled: on => page.set("feedback", "notification", on) }
+                    Toggle { Accessible.name: "Show a notification"; on: page.cfg.feedback.notification; onToggled: on => page.set("feedback", "notification", on) }
                 }
             }
 
@@ -641,7 +684,7 @@ FocusScope {
                 SettingRow {
                     label: "First steps"
                     note: "The key, when to record and what goes into a clip, one step at a time, as when Zenith was new."
-                    Btn { implicitHeight: 32; text: "Show the welcome"; onClicked: { page.flush(); Settings.welcomeAgain(); page.welcome() } }
+                    Btn { implicitHeight: 32; text: "Show the welcome"; onClicked: { if (page.flush()) { Settings.welcomeAgain(); page.welcome() } } }
                 }
                 SettingRow {
                     label: "Check again"
@@ -675,6 +718,7 @@ FocusScope {
                     note: "The recorder starts when you sign in, so clips work without opening Zenith first."
                     Toggle {
                         id: atSignIn
+                        Accessible.name: "Start with Windows"
                         on: Settings.startsAtSignIn()
                         onToggled: wanted => {
                             const wrong = Settings.setStartsAtSignIn(wanted)
@@ -760,9 +804,7 @@ FocusScope {
                             : "Check now"
                         onClicked: {
                             if (page.up.state === "ready") {
-                                // Zenith only closes when the new version was started.
-                                const why = Updates.restart()
-                                if (why === "") { page.flush(); Qt.quit() } else { page.say(why) }
+                                page.restartRequested()
                             }
                             else if (page.up.state === "available" && page.up.here === "portable") { Updates.install() }
                             else { Updates.check(true) }
@@ -821,7 +863,7 @@ FocusScope {
                 SettingRow {
                     label: "Look for new versions"
                     note: "Now and then Zenith asks GitHub whether there is a newer version. Nothing about you or your clips is sent."
-                    Toggle { on: page.cfg.updates.check; onToggled: on => page.set("updates", "check", on) }
+                    Toggle { Accessible.name: "Look for new versions"; on: page.cfg.updates.check; onToggled: on => page.set("updates", "check", on) }
                 }
             }
             }

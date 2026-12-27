@@ -236,7 +236,11 @@ void MpvItem::command(const QStringList& args)
     raw.append(b.constData());
   }
   raw.append(nullptr);
-  mpv_command_async(m_mpv, 0, raw.data());
+  const bool mixer = args.first() == QStringLiteral("af-command");
+  const int result = mpv_command_async(m_mpv, mixer ? 1 : 0, raw.data());
+  if (mixer && result < 0) {
+    buildMix();
+  }
 }
 
 void MpvItem::setSource(const QString& path)
@@ -355,7 +359,11 @@ void MpvItem::applyGains()
   if (!m_mpv) {
     return;
   }
-  if (m_gains.size() != m_mixed) {
+  double oldSum = 0.0;
+  double newSum = 0.0;
+  for (const double gain : m_heard) { oldSum += gain; }
+  for (const QVariant& gain : m_gains) { newSum += qBound(0.0, gain.toDouble(), 2.0); }
+  if (m_gains.size() != m_mixed || (oldSum > 1.0) != (newSum > 1.0)) {
     buildMix();
     return;
   }
@@ -386,11 +394,16 @@ void MpvItem::buildMix()
   if (tracks == 1) {
     mix = QStringLiteral("volume@t0=%1").arg(m_heard[0], 0, 'f', 3);
   } else if (tracks > 1) {
+    // amerge ends with its shortest input. Extend shorter tracks with
+    // silence so one short microphone track cannot truncate game sound.
+    double seconds = 0.0;
+    const bool known = mpv_get_property(m_mpv, "duration", MPV_FORMAT_DOUBLE, &seconds) >= 0 && seconds > 0;
+    const QString pad = known ? QStringLiteral(",apad=whole_dur=%1").arg(seconds, 0, 'f', 3) : QString();
     QString pairs;
     QString sums;
     mix = QStringLiteral("asplit=%1").arg(tracks);
     for (int i = 0; i < tracks; ++i) {
-      merge += QStringLiteral("[aid%1]aresample=48000,aformat=channel_layouts=stereo[a%1];").arg(i + 1);
+      merge += QStringLiteral("[aid%1]aresample=48000,aformat=channel_layouts=stereo%2[a%1];").arg(i + 1).arg(pad);
       pairs += QStringLiteral("[a%1]").arg(i + 1);
       mix += QStringLiteral("[s%1]").arg(i);
       sums += QStringLiteral("[m%1]").arg(i);
@@ -399,16 +412,31 @@ void MpvItem::buildMix()
     for (int i = 0; i < tracks; ++i) {
       mix += QStringLiteral(";[s%1]pan=stereo|c0=c%2|c1=c%3,volume@t%1=%4[m%1]").arg(i).arg(2 * i).arg(2 * i + 1).arg(m_heard[i], 0, 'f', 3);
     }
-    mix += QLatin1Char(';') + sums + QStringLiteral("amix=inputs=%1:normalize=0").arg(tracks);
+    mix += QLatin1Char(';') + sums + QStringLiteral("amix=inputs=%1:normalize=0:duration=longest").arg(tracks);
+  }
+  // Mirror the export limiter when a sum or gain can exceed full scale.
+  double sum = 0.0;
+  for (const double gain : m_heard) {
+    sum += gain;
+  }
+  if (sum > 1.0) {
+    mix += QStringLiteral(",alimiter=level=0:limit=0.98");
   }
   // The filter of a mix before this one must not meet the new channels.
-  mpv_set_property_string(m_mpv, "af", "");
-  mpv_set_property_string(m_mpv, "lavfi-complex", merge.toUtf8().constData());
-  if (merge.isEmpty()) {
-    mpv_set_property_string(m_mpv, "aid", tracks == 1 ? "1" : "no");
+  int result = mpv_set_property_string(m_mpv, "af", "");
+  if (result >= 0) {
+    result = mpv_set_property_string(m_mpv, "lavfi-complex", merge.toUtf8().constData());
   }
-  if (!mix.isEmpty()) {
-    mpv_set_property_string(m_mpv, "af", (QStringLiteral("@gains:lavfi=[") + mix + QLatin1Char(']')).toUtf8().constData());
+  if (result >= 0 && merge.isEmpty()) {
+    result = mpv_set_property_string(m_mpv, "aid", tracks == 1 ? "1" : "no");
+  }
+  if (result >= 0 && !mix.isEmpty()) {
+    result = mpv_set_property_string(m_mpv, "af", (QStringLiteral("@gains:lavfi=[") + mix + QLatin1Char(']')).toUtf8().constData());
+  }
+  if (result < 0) {
+    mpv_set_property_string(m_mpv, "aid", "no");
+    m_mixed = -1;
+    emit failed(QStringLiteral("Audio preview unavailable: ") + QString::fromUtf8(mpv_error_string(result)));
   }
 }
 
@@ -420,6 +448,13 @@ void MpvItem::drainEvents()
       break;
     }
     switch (event->event_id) {
+      case MPV_EVENT_COMMAND_REPLY:
+        // Some players reject live volume commands. Reapply the full
+        // graph so the preview cannot silently keep an old mute state.
+        if (event->reply_userdata == 1 && event->error < 0 && m_loaded) {
+          buildMix();
+        }
+        break;
       case MPV_EVENT_FILE_LOADED:
         m_loaded = true;
         emit loadedChanged();

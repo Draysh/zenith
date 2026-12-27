@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const MIB: u64 = 1024 * 1024;
+const MB: u64 = 1_000_000;
 
 /// Kept clear of the limit for the container's own bytes and the encoder's
 /// drift from the bitrate it is asked for.
@@ -48,7 +48,7 @@ impl Preset {
 
     /// The most bytes the file may be.
     pub fn max_bytes(self) -> u64 {
-        self.megabytes() as u64 * MIB
+        self.megabytes() as u64 * MB
     }
 }
 
@@ -171,7 +171,7 @@ mod tests {
         let p = plan(src(5.0), Preset::Nitro).unwrap();
         assert_eq!((p.width, p.height, p.fps), (2560, 1440, 60.0));
         // Capped by quality, far below the 500 MB it could use.
-        assert!(p.expected_bytes(5.0) < 30 * MIB, "{p:?}");
+        assert!(p.expected_bytes(5.0) < 30 * MB, "{p:?}");
     }
 
     #[test]
@@ -219,14 +219,14 @@ mod tests {
     #[test]
     fn a_retry_asks_for_less() {
         let p = plan(src(60.0), Preset::Discord).unwrap();
-        let again = p.reduced(22 * MIB, 20 * MIB);
+        let again = p.reduced(22 * MB, 20 * MB);
         assert!(again.video_kbps < p.video_kbps * 20 / 22);
         assert_eq!((again.width, again.audio_kbps), (p.width, p.audio_kbps));
     }
 
     #[test]
-    fn presets_are_megabytes_of_1024() {
-        assert_eq!(Preset::Discord.max_bytes(), 20_971_520);
+    fn preset_limits_are_decimal_megabytes() {
+        assert_eq!(Preset::Discord.max_bytes(), 20_000_000);
         assert_eq!(Preset::Custom { megabytes: 0 }.megabytes(), 1);
         assert_eq!(Preset::NitroBasic.label(), "Nitro Basic");
     }

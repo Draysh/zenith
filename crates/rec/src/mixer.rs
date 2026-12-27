@@ -486,9 +486,6 @@ impl Writer {
 /// How often the counters go into the log.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// Mix until `stop` is set. `make_sources` is called here, on the mixer's
-/// own thread, because the Windows sound interfaces must be used on the
-/// thread that opened them.
 /// One wake-up of the mixer at `elapsed` since its start: make what is
 /// due and hand it to the sink, with what the clock skipped owed to it as
 /// silence first.
@@ -504,7 +501,17 @@ fn hand_over(mixer: &mut Mixer, sink: &Mutex<Sink>, elapsed: Duration, limit: us
     })
 }
 
+/// Mix until `stop` is set. `make_sources` is called here, on the mixer's
+/// own thread, because the Windows sound interfaces must be used on the
+/// thread that opened them.
 pub fn run(make_sources: impl FnOnce() -> Vec<Box<dyn Source>>, sink: Arc<Mutex<Sink>>, stop: Arc<AtomicBool>) {
+    // In game mode the recorder can spend two minutes waiting for a
+    // window. Do not open the microphone or sample audio during that wait.
+    loop {
+        if stop.load(Ordering::Relaxed) { return; }
+        if sink.lock().is_ok_and(|s| s.writer.is_some()) { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     // A game takes every processor it can; the sound must still be read on time.
     crate::sys::prefer_this_thread();
     let mut mixer = Mixer::new(make_sources());
@@ -554,6 +561,19 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn cancelling_while_waiting_for_a_window_never_opens_audio() {
+        let sink = Arc::new(Mutex::new(Sink::default()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let mixer = std::thread::spawn(move || {
+            run(|| panic!("audio opened before video capture"), sink, stop);
+        });
+        std::thread::sleep(ms(75));
+        stopped.store(true, Ordering::Relaxed);
+        mixer.join().unwrap();
     }
 
     #[test]
@@ -860,23 +880,40 @@ mod tests {
         let (stdin, reader) = pipe();
         let mut sink = Sink::default();
         assert_eq!(sink.send(&[1; 16], 1 << 20), Sent::Nowhere);
-        sink.connect(stdin);
-        // Blocks as big as a second of four tracks: more than any pipe holds.
+        // Hold the first real pipe write at an explicit boundary. A loop
+        // sending while polling reading() could consume the stale block
+        // between the check and the send, depending on thread scheduling.
+        struct GatedPipe {
+            stdin: ChildStdin,
+            started: Option<mpsc::Sender<()>>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl Write for GatedPipe {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                self.stdin.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { self.stdin.flush() }
+        }
+        let (started, writing) = mpsc::channel();
+        let (resume, permit) = mpsc::channel();
+        sink.connect(GatedPipe { stdin, started: Some(started), resume: permit });
         let block = |n: u8| vec![n; 1 << 20];
-        let began = Instant::now();
         assert_eq!(sink.send(&block(1), 4 << 20), Sent::Passed);
-        let mut left_out = 0;
-        let mut n = 1;
+        writing.recv_timeout(Duration::from_secs(10)).unwrap();
+        for n in 2..18 {
+            assert_eq!(sink.send(&block(n), 4 << 20), Sent::NotReadingYet);
+        }
+        std::thread::sleep(WAITED);
+        resume.send(()).unwrap();
+        let began = Instant::now();
         while !sink.reading() {
             assert!(began.elapsed() < Duration::from_secs(20), "the reader never read");
-            n += 1;
-            if sink.send(&block(n), 4 << 20) == Sent::NotReadingYet {
-                left_out += 1;
-            }
-            assert!(began.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(ms(10));
+            std::thread::sleep(ms(1));
         }
-        assert!(left_out > 10, "only one block waits for a reader that is not reading: {left_out} were left out");
         // What the pipe took before it read is made up for: as much again is left out.
         assert_eq!(sink.send(&block(199), 4 << 20), Sent::NotReadingYet);
         // Reading now: everything is passed on, up to the limit.

@@ -9,6 +9,19 @@ say it. Short and easy to take in: one line a point where that is
 enough, plain words, and only what someone using Zenith will notice. True
 to what the version does. A release is not built without one.
 
+## 0.12.2
+
+**Safer saves, more reliable edits and clearer control over what gets recorded.**
+
+- **Keep your recordings.** If the destination drive disconnects during a save, Zenith keeps the finished clip and retries when the drive returns. A name clash gives the new file a number.
+- **Keep edits with the right clip.** Zenith checks moved and replaced files more carefully. If a clip's timestamp changed, use **Review edits** in its details to restore earlier work after checking the recording.
+- **Know what is live.** Setup explains display capture and starts with the microphone off for new users. Recorder status distinguishes waiting for a game, starting up and being ready to save.
+- **Separate voice chat on Windows.** Zenith adjusts when voice apps start or stop. If it loses track of which sound belongs where, it pauses affected tracks and warns you.
+- **Undo one change at a time.** A turn of the volume wheel stays separate from a mute, trim or keyboard adjustment. Fine volume changes no longer cause false save conflicts.
+- **Check what you share.** Zenith asks before copying an edited clip's original and checks that an export still matches your edits before copying it again.
+- **Work in less space.** Long tag lists and extra audio tracks scroll to keep actions and the preview in reach. Large libraries and multi-track waveforms load with less background work.
+- **Update more safely.** Installers check that the recorder can stop before replacing files. Linux can recover from an interrupted update.
+
 ## 0.12.1
 
 **Zenith for Linux now runs where the system's Qt is older, Bazzite included.**

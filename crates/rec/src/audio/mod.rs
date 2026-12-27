@@ -107,9 +107,15 @@ pub struct Plan {
 ///
 /// Windows can leave out one program (with all it started) from a recording
 /// of everything, not several: with more than one voice program running,
-/// the first named is left out and the others stay in the game track.
+/// silence this track until exclusion can be enforced again.
 pub fn plan(spec: &Spec, procs: &[Proc]) -> Plan {
     let mut out = Plan::default();
+    // A real process list contains at least the recorder itself. No list
+    // means we cannot establish whether the default output includes chat.
+    if procs.is_empty() && spec.needs_processes() {
+        out.notes.push("Process list unavailable. Audio paused until voice separation can be verified.".into());
+        return out;
+    }
     match spec {
         Spec::DefaultOutput => out.taps.push(Tap::Output(None)),
         Spec::DefaultInput => out.taps.push(Tap::Input(None)),
@@ -123,15 +129,10 @@ pub fn plan(spec: &Spec, procs: &[Proc]) -> Plan {
             match roots.first() {
                 None => out.taps.push(Tap::Output(None)),
                 Some(first) => {
-                    out.taps.push(Tap::Tree { pid: first.pid, include: false });
-                    if roots.len() > 1 {
-                        let others: Vec<String> = roots[1..].iter().map(|r| format!("{} ({})", r.name, r.pid)).collect();
-                        out.notes.push(format!(
-                            "only one program can be left out of a recording: {} ({}) is, {} will be heard in this track too",
-                            first.name,
-                            first.pid,
-                            others.join(", ")
-                        ));
+                    if roots.len() == 1 {
+                        out.taps.push(Tap::Tree { pid: first.pid, include: false });
+                    } else {
+                        out.notes.push("Multiple voice apps detected. Game audio paused to avoid mixing voices.".into());
                     }
                 }
             }
@@ -215,8 +216,10 @@ pub struct TrackSource {
     spec: Spec,
     opener: Box<dyn Opener>,
     table: Arc<ProcessTable>,
+    process_revision: u64,
     slots: Vec<Slot>,
     planned: Option<Plan>,
+    paused: bool,
     next_scan: Duration,
     scratch: Vec<f32>,
     one: Vec<f32>,
@@ -234,8 +237,10 @@ impl TrackSource {
             spec,
             opener,
             table,
+            process_revision: 0,
             slots: Vec::new(),
             planned: None,
+            paused: false,
             next_scan: Duration::ZERO,
             scratch: Vec::new(),
             one: Vec::new(),
@@ -247,32 +252,19 @@ impl TrackSource {
 
     fn default_of(&mut self, tap: &Tap) -> Option<String> {
         match tap {
-            // Everything but one program may be standing in as everything
-            // on the default speakers (see `open`), which has to follow
-            // them like any other; opening it again also tries once more
-            // to leave the program out.
+            // Re-evaluate the selected output when the default device changes.
             Tap::Output(None) | Tap::Tree { include: false, .. } => self.opener.default_id(true),
             Tap::Input(None) => self.opener.default_id(false),
             _ => None,
         }
     }
 
-    /// Open `tap`. Leaving a program out is the one thing with something to
-    /// fall back on: everything that plays, voices included, rather than
-    /// a silent game track.
+    /// If excluding chat fails, keep silence and retry. Never substitute
+    /// the device mix, which could contain the voices being excluded.
     fn open(&mut self, tap: &Tap, said: &mut Option<String>) -> Option<Box<dyn Stream>> {
-        let mut result = self.opener.open(tap);
-        let mut fell_back = false;
-        if let (Err(err), Tap::Tree { include: false, pid }) = (&result, tap) {
-            let message = format!("could not leave program {pid} out ({err}); recording everything that plays instead");
-            self.say(said, message);
-            result = self.opener.open(&Tap::Output(None));
-            fell_back = true;
-        }
-        match result {
+        match self.opener.open(tap) {
             Ok(stream) => {
-                // After a fallback the complaint stands: it is still true.
-                if !fell_back && said.take().is_some() {
+                if said.take().is_some() {
                     crate::note!("{}: {tap:?} is open again", self.label);
                 }
                 Some(stream)
@@ -292,11 +284,20 @@ impl TrackSource {
         self.last_error = Some(message);
     }
 
+    fn set_paused(&mut self, paused: bool) {
+        if paused != self.paused {
+            self.paused = paused;
+            crate::note!("audio-route {} {}", self.label, if paused { "paused" } else { "ready" });
+        }
+    }
+
     /// Bring the open streams in line with what should be recorded at `now`.
-    fn rescan(&mut self, now: Duration) {
-        let procs = if self.spec.needs_processes() { self.table.snapshot() } else { Vec::new() };
-        let plan = plan(&self.spec, &procs);
-        if self.planned.as_ref() != Some(&plan) {
+    fn rescan(&mut self, now: Duration) -> bool {
+        self.process_revision = self.table.revision();
+        let procs = if self.spec.needs_processes() { self.table.snapshot() } else { None };
+        let plan = plan(&self.spec, procs.as_deref().unwrap_or_default());
+        let changed = self.planned.as_ref() != Some(&plan);
+        if changed {
             for note in &plan.notes {
                 crate::note!("{}: {note}", self.label);
             }
@@ -326,10 +327,13 @@ impl TrackSource {
             }
             self.slots.push(slot);
         }
+        let paused = !plan.notes.is_empty() || self.slots.iter().any(|slot| slot.stream.is_none());
+        self.set_paused(paused);
         for gone in old {
             add(&mut self.past, gone.buffer.stats);
         }
         self.planned = Some(plan);
+        changed
     }
 }
 
@@ -342,7 +346,8 @@ fn add(to: &mut TrackStats, more: TrackStats) {
 
 impl Source for TrackSource {
     fn fill(&mut self, now: Duration, out: &mut [f32], owed: usize) {
-        if now >= self.next_scan {
+        let follows_apps = self.spec.needs_processes();
+        if now >= self.next_scan || (follows_apps && self.table.revision() != self.process_revision) {
             self.next_scan = now + RESCAN;
             self.rescan(now);
         }
@@ -368,10 +373,16 @@ impl Source for TrackSource {
             self.past.silence += (out.len() / crate::mixer::CHANNELS) as u64;
         }
         for (index, err) in failed {
+            self.set_paused(true);
             let tap = self.slots[index].tap.clone();
             let mut said = self.slots[index].said.take();
             self.say(&mut said, format!("{tap:?} stopped ({err}); it is opened again within {} s", RESCAN.as_secs()));
             self.slots[index].said = said;
+        }
+        // A device read can overlap discovery. Discard this block if its
+        // routing is obsolete. Rescanning also drops retired stream buffers.
+        if follows_apps && self.table.revision() != self.process_revision && self.rescan(now) {
+            out.fill(0.0);
         }
     }
 
@@ -620,10 +631,8 @@ mod tests {
         let mut both = discord_running();
         both.push(proc(3000, 900, "mumble.exe"));
         let plan = plan(&spec, &both);
-        // The first named in the settings is the one left out.
-        assert_eq!(plan.taps, [Tap::Tree { pid: 3000, include: false }]);
-        assert_eq!(plan.notes.len(), 1);
-        assert!(plan.notes[0].contains("Discord.exe (1200)"), "{}", plan.notes[0]);
+        assert!(plan.taps.is_empty());
+        assert!(plan.notes[0].contains("paused"));
     }
 
     /// What a fake opener was asked and how it should answer.
@@ -669,7 +678,7 @@ mod tests {
     fn source(spec: Spec, procs: Vec<Proc>) -> (TrackSource, Fake, Arc<ProcessTable>) {
         let fake = Fake::default();
         let table = Arc::new(ProcessTable::default());
-        table.replace(procs);
+        table.replace(Some(procs));
         (TrackSource::new("track 0".into(), spec, Box::new(fake.clone()), table.clone()), fake, table)
     }
 
@@ -692,14 +701,15 @@ mod tests {
         let (mut track, fake, table) = source(Spec::AllExcept(apps(&["Discord"])), vec![proc(2000, 900, "game.exe")]);
         look(&mut track, secs(0));
         assert_eq!(fake.0.borrow().opened, [Tap::Output(None)]);
-        // Discord starts; nothing changes until the next look.
-        table.replace(discord_running());
+        // A healthy snapshot now includes Discord. Do not wait for the
+        // periodic device check before retiring the default output.
+        table.replace(Some(discord_running()));
         look(&mut track, secs(1));
-        assert_eq!(fake.0.borrow().opened.len(), 1);
-        look(&mut track, secs(3));
         assert_eq!(fake.0.borrow().opened[1], Tap::Tree { pid: 1200, include: false });
+        look(&mut track, secs(3));
+        assert_eq!(fake.0.borrow().opened.len(), 2);
         // It ends again.
-        table.replace(vec![proc(2000, 900, "game.exe")]);
+        table.replace(Some(vec![proc(2000, 900, "game.exe")]));
         look(&mut track, secs(6));
         assert_eq!(fake.0.borrow().opened[2], Tap::Output(None));
         assert_eq!(track.recreations, 2);
@@ -709,15 +719,112 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_program_out_falls_back_to_everything() {
+    fn a_new_voice_app_never_reaches_game_after_detection_even_during_a_read() {
+        #[derive(Clone)]
+        struct Device {
+            table: Arc<ProcessTable>,
+            start_on_read: bool,
+        }
+        struct Input(Device, Tap);
+        impl Opener for Device {
+            fn open(&mut self, tap: &Tap) -> Result<Box<dyn Stream>, String> {
+                Ok(Box::new(Input(self.clone(), tap.clone())))
+            }
+            fn default_id(&mut self, _: bool) -> Option<String> { None }
+        }
+        impl Stream for Input {
+            fn read(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
+                if self.0.start_on_read {
+                    self.0.table.replace(Some(discord_running()));
+                }
+                // A tone coming from Discord reaches the full output and
+                // the dedicated Chat tap, never the exclusion tap.
+                if matches!(self.1, Tap::Output(None) | Tap::Tree { include: true, .. }) {
+                    for n in 0..(480 + crate::mixer::CUSHION) {
+                        let tone = (n as f32 * std::f32::consts::TAU * 900.0 / 48000.0).sin();
+                        out.extend([tone, tone]);
+                    }
+                }
+                Ok(())
+            }
+        }
+        for start_on_read in [false, true] {
+            let table = Arc::new(ProcessTable::default());
+            table.replace(Some(vec![proc(2000, 900, "game.exe")]));
+            let new = |spec| TrackSource::new("test".into(), spec, Box::new(Device { table: table.clone(), start_on_read }), table.clone());
+            let mut game = new(Spec::AllExcept(apps(&["Discord"])));
+            let mut chat = new(Spec::Apps(apps(&["Discord"])));
+            let mut out = vec![0.0; 960];
+            if !start_on_read {
+                // Pre-detection mix still buffered, including an audio cushion.
+                game.fill(secs(0), &mut out, 0);
+                assert!(out.iter().any(|&s| s > 0.5));
+                table.replace(Some(discord_running()));
+            }
+            for time in [1500, 1510, 1520] {
+                let now = Duration::from_millis(time);
+                game.fill(now, &mut out, 0);
+                assert!(out.iter().all(|&s| s == 0.0));
+                chat.fill(now, &mut out, 0);
+                assert!(out.iter().any(|&s| s > 0.5));
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_process_scan_pauses_game_and_chat_and_drops_buffered_audio() {
+        let (mut game, game_device, table) = source(Spec::AllExcept(apps(&["Discord"])), vec![]);
+        let chat_device = Fake::default();
+        let mut chat = TrackSource::new("track 1".into(), Spec::Apps(apps(&["Discord"])), Box::new(chat_device.clone()), table.clone());
+        let mut out = vec![1.0; 960];
+        for track in [&mut game, &mut chat] {
+            track.fill(secs(0), &mut out, 0);
+            assert!(track.paused);
+            assert!(track.planned.as_ref().unwrap().notes[0].contains("paused"));
+            assert!(out.iter().all(|&sample| sample == 0.0));
+        }
+        assert!(game_device.0.borrow().opened.is_empty());
+        assert!(chat_device.0.borrow().opened.is_empty());
+
+        // The two tracks resume with their own tones. Lose the snapshot
+        // during the call, before the next periodic rescan, and recover.
+        for t in [1, 3] {
+            table.replace(Some(discord_running()));
+            for (track, device, hz, include) in [
+                (&mut game, &game_device, 440.0, false), (&mut chat, &chat_device, 880.0, true)
+            ] {
+                let tone = start_of(0.0).into_iter().enumerate()
+                    .map(|(i, _)| ((i / 2) as f32 * std::f32::consts::TAU * hz / 48000.0).sin()).collect::<Vec<_>>();
+                device.0.borrow_mut().reads.push_back(Ok(tone.clone()));
+                track.fill(secs(t), &mut out, 0);
+                assert!(!track.paused);
+                assert_eq!(out, tone[..out.len()]);
+                assert_eq!(track.slots[0].tap, Tap::Tree { pid: 1200, include });
+            }
+            table.replace(None);
+            for track in [&mut game, &mut chat] {
+                track.fill(secs(t + 1), &mut out, 0);
+                assert!(track.paused && track.slots.is_empty());
+                assert!(out.iter().all(|&sample| sample == 0.0));
+            }
+        }
+        // A healthy snapshot without Discord permits full output.
+        table.replace(Some(vec![proc(2000, 900, "game.exe")]));
+        look(&mut game, secs(5));
+        assert!(!game.paused);
+        assert_eq!(game.slots[0].tap, Tap::Output(None));
+    }
+
+    #[test]
+    fn failed_exclusion_keeps_voices_out_of_the_game_track() {
         let (mut track, fake, _table) = source(Spec::AllExcept(apps(&["Discord"])), discord_running());
         fake.0.borrow_mut().refuse.push(Tap::Tree { pid: 1200, include: false });
         fake.0.borrow_mut().reads.push_back(Ok(start_of(0.5)));
         let mut out = vec![9.0; 960];
         track.fill(secs(0), &mut out, 0);
-        assert_eq!(fake.0.borrow().opened, [Tap::Output(None)]);
-        assert!(out.iter().all(|&s| s == 0.5), "the fallback's sound is the track's");
-        assert!(track.status().contains("could not leave program 1200 out"), "{}", track.status());
+        assert!(fake.0.borrow().opened.is_empty());
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(track.status().contains("silent"), "{}", track.status());
     }
 
     #[test]
@@ -803,6 +910,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unplugged_named_mic_stays_silent_until_that_same_device_returns() {
+        let mic = Tap::Input(Some("usb.mic".into()));
+        let (mut track, fake, _table) = source(Spec::Input("usb.mic".into()), vec![]);
+        fake.0.borrow_mut().reads.push_back(Err("device unplugged".into()));
+        look(&mut track, secs(0));
+        assert!(track.paused);
+        fake.0.borrow_mut().refuse.push(mic.clone());
+        let mut out = vec![1.0; 960];
+        track.fill(secs(3), &mut out, 0);
+        assert!(track.paused && out.iter().all(|&sample| sample == 0.0));
+        fake.0.borrow_mut().refuse.clear();
+        fake.0.borrow_mut().reads.push_back(Ok(start_of(0.25)));
+        track.fill(secs(6), &mut out, 0);
+        assert!(!track.paused && out.iter().all(|&sample| sample == 0.25));
+        assert_eq!(fake.0.borrow().opened, [mic.clone(), mic]);
+    }
+
+    #[test]
     fn new_default_speakers_are_followed() {
         let (mut track, fake, _table) = source(Spec::DefaultOutput, vec![]);
         fake.0.borrow_mut().default_output = Some("speakers".into());
@@ -815,16 +940,19 @@ mod tests {
     }
 
     #[test]
-    fn the_stand_in_for_leaving_a_program_out_follows_the_default_speakers_too() {
+    fn a_device_switch_does_not_bypass_exclusion() {
         let (mut track, fake, _table) = source(Spec::AllExcept(apps(&["Discord"])), discord_running());
         fake.0.borrow_mut().refuse.push(Tap::Tree { pid: 1200, include: false });
         fake.0.borrow_mut().default_output = Some("speakers".into());
         look(&mut track, secs(0));
         look(&mut track, secs(3));
-        assert_eq!(fake.0.borrow().opened, [Tap::Output(None)], "the same speakers: nothing to do");
+        assert!(fake.0.borrow().opened.is_empty());
         fake.0.borrow_mut().default_output = Some("headset".into());
         look(&mut track, secs(6));
-        assert_eq!(fake.0.borrow().opened, [Tap::Output(None), Tap::Output(None)]);
+        assert!(fake.0.borrow().opened.is_empty());
+        fake.0.borrow_mut().refuse.clear();
+        look(&mut track, secs(12));
+        assert_eq!(fake.0.borrow().opened, [Tap::Tree { pid: 1200, include: false }]);
     }
 
     #[test]
@@ -852,9 +980,9 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(track.stats().silence, 480);
         // The counts of a stream that is gone are kept.
-        table.replace(discord_running());
+        table.replace(Some(discord_running()));
         track.fill(secs(3), &mut out, 0);
-        table.replace(vec![proc(2000, 900, "game.exe")]);
+        table.replace(Some(vec![proc(2000, 900, "game.exe")]));
         track.fill(secs(6), &mut out, 0);
         assert_eq!(track.stats().silence, 3 * 480);
     }

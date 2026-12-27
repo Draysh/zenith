@@ -19,6 +19,20 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The patch notes of every version, as this build was made with them.
 const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 
+// Closing may abandon a download, but must wait for a disk commit.
+// A download finishing after shutdown begins is never allowed to commit.
+static CLOSING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static RECOVERY_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn finish_updates() {
+    *CLOSING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+}
+
+pub fn recovery_problem(message: String) {
+    eprintln!("zenith-clips: {message}");
+    let _ = RECOVERY_ERROR.set(message);
+}
+
 #[cxx_qt::bridge]
 pub mod ffi {
     unsafe extern "C++" {
@@ -148,7 +162,7 @@ fn look() -> Result<Option<(Manifest, File)>, String> {
 /// `--version`.
 #[cfg(not(windows))]
 fn runs(staged: &std::path::Path) -> std::io::Result<String> {
-    let out = std::process::Command::new(staged).arg("--version").stdin(std::process::Stdio::null()).output()?;
+    let out = zenith_core::media::output_within(std::process::Command::new(staged).arg("--version"), Duration::from_secs(15))?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         return Err(std::io::Error::other(format!("the new version does not start here: {}", said.lines().last().unwrap_or("it gave no reason"))));
@@ -180,13 +194,7 @@ fn signature_file(file: &File) -> std::path::PathBuf {
 /// the libraries it brings are put where the new app looks for them.
 #[cfg(not(windows))]
 fn put_in_place(dir: &std::path::Path, _file: &File, bytes: &[u8], _signature: &str, version: &str) -> Result<(), String> {
-    let programs = install::unpack(bytes).map_err(|e| format!("the download does not unpack: {e}"))?;
-    // The Qt the new app was built against, which it is then tried with.
-    install::put_libs(dir, bytes, version).map_err(|e| format!("the download does not unpack: {e}"))?;
-    install::put_in_place(dir, &programs, VERSION, version, runs).map_err(|e| {
-        install::drop_libs(dir, version);
-        e.to_string()
-    })
+    install::install_archive(dir, bytes, VERSION, version, runs).map_err(|e| e.to_string())
 }
 
 /// Put a verified download in place of this version. On Windows it is a
@@ -220,6 +228,7 @@ impl ffi::Updates {
         let dir = install::current_exe().and_then(|exe| exe.parent().map(|d| d.to_path_buf()));
         let value = json!({
             "current": VERSION,
+            "recoveryError": RECOVERY_ERROR.get(),
             "here": here.word(),
             "state": state,
             "latest": me.offer.as_ref().map(|(m, _)| m.version.clone()),
@@ -297,6 +306,8 @@ impl ffi::Updates {
                 .map_err(Unfetched::words)?;
                 let signature = text(&update::url(&format!("{}.minisig", file.name))).map_err(Unfetched::words)?;
                 update::verify(KEYS, &signature, &file.name, &bytes).map_err(|e| e.to_string())?;
+                let closing = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+                if *closing { return Err("Zenith is closing. Try updating again.".into()); }
                 put_in_place(&dir, &file, &bytes, &signature, &manifest.version)
             })();
             let _ = qt.queue(move |updates| match done {
@@ -385,12 +396,20 @@ impl ffi::Updates {
             return Err("There is no new version in place to start.".into());
         }
         let Some(exe) = install::current_exe() else { return Err("The new version could not be started: where Zenith is installed is not known.".into()) };
-        // The recorder is replaced too: have it start as the new one. Then,
-        // once this window is gone, open the new one.
-        let script = "systemctl --user try-restart zenithd.service 2>/dev/null; while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$2\"";
+        let Some(bin) = exe.parent() else { return Err("Could not locate the installation folder.".into()) };
+        // Refuse the common busy case before closing the window. The
+        // helper still requires a successful Quit if a save starts later.
+        use zenith_core::ipc::{self, Request, Response};
+        if let Ok(Response::Status(status)) = ipc::ask(&paths::socket(), &Request::Status, Duration::from_millis(500))
+            && matches!(status.state.as_str(), "saving" | "stopping") {
+            return Err("Still saving. Restart Zenith after the clip is saved.".into());
+        }
+        let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+if ! sh -c "$4" sh "$3" update; then export ZENITH_RESTART_DEFERRED=1; fi
+exec "$2""#;
         let started = std::process::Command::new("sh")
             .args(["-c", script, "sh", &std::process::id().to_string()])
-            .arg(&exe)
+            .arg(&exe).arg(bin).arg(include_str!("../../../dist/release/restart-service.sh"))
             .stdin(std::process::Stdio::null())
             .spawn();
         started.map(|_| ()).map_err(|e| {
@@ -401,7 +420,7 @@ impl ffi::Updates {
 
     fn started_well(&self) {
         if let Some(dir) = install::current_exe().and_then(|exe| exe.parent().map(|d| d.to_path_buf())) {
-            install::started_well(&dir);
+            install::started_well(&dir, VERSION);
         }
     }
 }

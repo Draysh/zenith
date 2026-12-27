@@ -34,7 +34,7 @@ pub mod ffi {
         #[qml_singleton]
         type Settings = super::SettingsRust;
 
-        /// The settings as JSON, in the shape of the settings file.
+        /// The settings and the consent state as reviewed together.
         #[qinvokable]
         fn load(self: &Settings) -> QString;
         /// What this machine offers: `{monitors: [{name, width, height}],
@@ -44,6 +44,9 @@ pub mod ffi {
         /// `machineReady` says when to ask again.
         #[qinvokable]
         fn machine(self: Pin<&mut Settings>) -> QString;
+        /// Refresh the cached inputs and outputs after a device change.
+        #[qinvokable]
+        fn refresh_audio(self: Pin<&mut Settings>);
         #[qsignal]
         fn machine_ready(self: Pin<&mut Settings>);
         /// What the settings in `json` come to: `{megabytes, width, height,
@@ -55,7 +58,7 @@ pub mod ffi {
         /// with `error` set when they could not be written. Telling the
         /// recorder happens afterwards; `reloadFailed` says when it refused.
         #[qinvokable]
-        fn save(self: Pin<&mut Settings>, json: &QString) -> QString;
+        fn save(self: Pin<&mut Settings>, reviewed: &QString, json: &QString) -> QString;
         #[qsignal]
         fn reload_failed(self: Pin<&mut Settings>, message: QString);
         #[qinvokable]
@@ -97,7 +100,9 @@ pub mod ffi {
         #[qinvokable]
         fn first_run(self: &Settings) -> bool;
         #[qinvokable]
-        fn welcome_done(self: &Settings);
+        fn recording_allowed(self: &Settings) -> bool;
+        #[qinvokable]
+        fn welcome_done(self: Pin<&mut Settings>, reviewed: &QString) -> QString;
         /// Show the welcome screen at the next start (or now: Main loads it).
         #[qinvokable]
         fn welcome_again(self: &Settings);
@@ -111,7 +116,9 @@ pub mod ffi {
         /// own. Returns why it could not be, empty when it was begun (it
         /// takes a moment to be up: check again after).
         #[qinvokable]
-        fn start_recorder(self: &Settings) -> QString;
+        fn start_recorder(self: Pin<&mut Settings>);
+        #[qsignal]
+        fn recorder_started(self: Pin<&mut Settings>, problem: QString);
         /// The games Zenith can tell are running without being told:
         /// `{count, names: [up to 3], from: "Steam" | "Steam, Epic, ..."}`.
         #[qinvokable]
@@ -156,6 +163,7 @@ pub struct SettingsRust {
     /// has listed them.
     machine: Option<(Vec<outputs::Output>, Vec<String>, Vec<outputs::AudioDevice>)>,
     asked: bool,
+    refreshing_audio: bool,
 }
 
 impl SettingsRust {
@@ -164,11 +172,16 @@ impl SettingsRust {
     }
 }
 
-fn as_json(cfg: &Config) -> Value {
-    serde_json::to_value(cfg).unwrap_or_default()
-}
-
 impl ffi::Settings {
+    // Include consent in the revision. An autosave queued before another
+    // window grants consent must not turn a mic on afterwards. This extra
+    // field belongs to the page only and is never part of the TOML file.
+    fn snapshot(&self, cfg: &Config) -> Value {
+        let mut out = serde_json::to_value(cfg).unwrap_or_default();
+        out["recordingAllowed"] = self.recording_allowed().into();
+        out
+    }
+
     fn load(&self) -> QString {
         // Every value that can be read: one that cannot must not put the
         // rest back to their defaults, which the next change would save.
@@ -184,7 +197,24 @@ impl ffi::Settings {
                 Config::default()
             }
         };
-        QString::from(&as_json(&cfg).to_string())
+        QString::from(&self.snapshot(&cfg).to_string())
+    }
+
+    fn refresh_audio(mut self: Pin<&mut Self>) {
+        // The initial machine query already includes audio.
+        if self.machine.is_none() || self.refreshing_audio { return; }
+        self.as_mut().rust_mut().refreshing_audio = true;
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let devices = outputs::audio_devices(recorder::PROGRAM);
+            let _ = qt.queue(move |mut settings| {
+                settings.as_mut().rust_mut().refreshing_audio = false;
+                if let Some((_, _, current)) = &mut settings.as_mut().rust_mut().machine {
+                    *current = devices;
+                }
+                settings.machine_ready();
+            });
+        });
     }
 
     fn machine(mut self: Pin<&mut Self>) -> QString {
@@ -241,7 +271,12 @@ impl ffi::Settings {
         QString::from(&value.to_string())
     }
 
-    fn doctor_start(self: Pin<&mut Self>) {
+    fn doctor_start(mut self: Pin<&mut Self>) {
+        if self.machine.is_some() {
+            self.as_mut().rust_mut().machine = None;
+            self.as_mut().rust_mut().asked = false;
+            self.as_mut().machine();
+        }
         use zenith_core::doctor::{assess, gather, worst};
         let qt = self.qt_thread();
         std::thread::spawn(move || {
@@ -259,10 +294,7 @@ impl ffi::Settings {
         std::thread::spawn(move || {
             let cfg = Config::load_usable(&paths::config_file());
             let checks = assess(&gather(&cfg, recorder::PROGRAM, &paths::socket()), &cfg);
-            let status = match ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2)) {
-                Ok(Response::Status(status)) => Some(status),
-                _ => None,
-            };
+            let status = ipc::status_result(ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2)));
             let text = report::text(&report::Report {
                 version: env!("CARGO_PKG_VERSION"),
                 system: report::system(),
@@ -282,8 +314,12 @@ impl ffi::Settings {
         });
     }
 
+    fn recording_allowed(&self) -> bool {
+        paths::data_dir().join("welcomed").is_file()
+    }
+
     fn first_run(&self) -> bool {
-        !paths::data_dir().join("welcomed").exists()
+        !self.recording_allowed() || paths::data_dir().join("repeat-welcome").exists()
     }
 
     fn use_icon(&self, tile: &QString, ink: &QString, dot: &QString) {
@@ -297,16 +333,19 @@ impl ffi::Settings {
         keep_desktop_icon(&colours);
     }
 
-    fn welcome_done(&self) {
-        let marker = paths::data_dir().join("welcomed");
-        if let Some(dir) = marker.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(marker, b"");
+    fn welcome_done(self: Pin<&mut Self>, reviewed: &QString) -> QString {
+        self.commit(reviewed, |cfg| {
+            let dir = paths::data_dir();
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("welcomed"), b""))
+                .map_err(|e| format!("Could not finish setup. {e}"))?;
+            let _ = std::fs::remove_file(dir.join("repeat-welcome"));
+            Ok(cfg)
+        })
     }
 
     fn welcome_again(&self) {
-        let _ = std::fs::remove_file(paths::data_dir().join("welcomed"));
+        // Revisiting the instructions does not revoke a previous acknowledgment.
+        let _ = std::fs::write(paths::data_dir().join("repeat-welcome"), b"");
     }
 
     fn hint_seen(&self, name: &QString) -> bool {
@@ -321,8 +360,12 @@ impl ffi::Settings {
         let _ = std::fs::write(marker, b"");
     }
 
-    fn start_recorder(&self) -> QString {
-        QString::from(&start_recorder().err().unwrap_or_default())
+    fn start_recorder(self: Pin<&mut Self>) {
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let error = start_recorder().err().unwrap_or_default();
+            let _ = qt.queue(move |s| s.recorder_started(QString::from(&error)));
+        });
     }
 
     fn games_found(&self) -> QString {
@@ -376,18 +419,54 @@ impl ffi::Settings {
         QString::from(&format!("{program} save"))
     }
 
-    fn save(self: Pin<&mut Self>, json: &QString) -> QString {
-        let mut cfg = match serde_json::from_str::<Config>(&json.to_string()) {
-            Ok(cfg) => cfg,
-            Err(e) => return QString::from(&json!({ "error": format!("These settings are not valid: {e}") }).to_string()),
+    // Compare and commit under one interprocess lock. The configuration
+    // file itself is replaced on save, so locking its inode would not work.
+    // Even an untouched welcome page must verify the snapshot it displayed.
+    fn commit(self: Pin<&mut Self>, reviewed: &QString, apply: impl FnOnce(Config) -> Result<Config, String>) -> QString {
+        let commit = || -> Result<Value, String> {
+            let seen: Value = serde_json::from_str(&reviewed.to_string()).map_err(|e| e.to_string())?;
+            let allowed = seen["recordingAllowed"].as_bool();
+            let expected: Config = serde_json::from_value(seen).map_err(|e| e.to_string())?;
+            let path = paths::config_file();
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let lock = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+                .open(path.with_extension("toml.lock")).map_err(|e| e.to_string())?;
+            lock.try_lock().map_err(|e| format!("Could not lock settings. Try again. {e}"))?;
+            let (current, _) = Config::load_lenient(&path).map_err(|e| e.to_string())?;
+            if current != expected || allowed != Some(self.recording_allowed()) {
+                return Ok(json!({"conflict": self.snapshot(&current)}));
+            }
+            let kept = apply(current)?;
+            let saved = self.snapshot(&kept);
+            self.notify_recorder();
+            Ok(saved)
         };
-        cfg.clamp();
-        let mut out = as_json(&cfg);
-        if let Err(e) = cfg.save(&paths::config_file()) {
-            out["error"] = json!(e.to_string());
-            return QString::from(&out.to_string());
-        }
-        // The recorder can take seconds to answer (it restarts capture).
+        QString::from(&commit().unwrap_or_else(|error| json!({"error": error})).to_string())
+    }
+
+    fn save(self: Pin<&mut Self>, reviewed: &QString, json: &QString) -> QString {
+        self.commit(reviewed, |current| {
+            let mut cfg = serde_json::from_str::<Config>(&json.to_string()).map_err(|e| format!("These settings are not valid: {e}"))?;
+            cfg.clamp();
+            if cfg.library.dir != current.library.dir {
+                if !cfg.library.dir.is_absolute() {
+                    return Err("Choose an absolute clips folder.".into());
+                }
+                let db = zenith_core::library::Library::open(&paths::data_dir().join("library.db")).map_err(|e| e.to_string())?;
+                db.select_root_with(&cfg.library.dir, || {
+                    cfg.check_folder()?;
+                    cfg.save(&paths::config_file()).map_err(std::io::Error::other)
+                }).map_err(|e| format!("Cannot use that clips folder: {e}"))?;
+            } else {
+                cfg.save(&paths::config_file()).map_err(|e| e.to_string())?;
+            }
+            Ok(cfg)
+        })
+    }
+
+    fn notify_recorder(self: Pin<&mut Self>) {
         let qt = self.qt_thread();
         TELLING.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
@@ -401,7 +480,6 @@ impl ffi::Settings {
             };
             let _ = qt.queue(move |settings| settings.reload_failed(QString::from(&problem)));
         });
-        QString::from(&out.to_string())
     }
 }
 
@@ -454,27 +532,21 @@ fn hint_marker(name: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Begin the background recorder. On Linux through systemd when the user
-/// has Zenith's unit (so it also starts with the next session), else, and
+/// has Zenith's unit (without changing sign-in behavior), else, and
 /// on Windows, as a program of its own without a window.
 fn start_recorder() -> Result<(), String> {
     use std::process::Stdio;
-    if ipc::ask(&paths::socket(), &Request::Status, Duration::from_millis(500)).is_ok() {
+    if let Some(s) = ipc::status_result(ipc::ask(&paths::socket(), &Request::Status, Duration::from_millis(500))) {
+        if matches!(s.state.as_str(), "failed" | "unavailable") {
+            return Err(s.detail.unwrap_or_else(|| "Capture failed. Check the recording settings.".into()));
+        }
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        let has_unit = std::process::Command::new("systemctl")
-            .args(["--user", "cat", "zenithd.service"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if has_unit {
-            let out = std::process::Command::new("systemctl")
-                .args(["--user", "enable", "--now", "zenithd.service"])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("The recorder could not be started: {e}"))?;
+        let run = |args: &[&str]| zenith_core::media::output_within(std::process::Command::new("systemctl").args(args), Duration::from_secs(10));
+        if run(&["--user", "cat", "zenithd.service"]).is_ok_and(|s| s.status.success()) {
+            let out = run(&["--user", "start", "zenithd.service"]).map_err(|e| format!("The recorder could not be started: {e}"))?;
             if out.status.success() {
                 return Ok(());
             }

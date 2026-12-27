@@ -31,7 +31,7 @@ Column {
             height: Math.max(52, words.implicitHeight + 22)
             // A thing Zenith can put right itself gets a button for it,
             // in place of a command to type.
-            readonly property bool startable: modelData.name === "Background recorder" && modelData.level !== "ok"
+            readonly property bool startable: modelData.name === "Background recorder" && modelData.detail.startsWith("It is not running")
 
             Rectangle {
                 id: mark
@@ -82,10 +82,9 @@ Column {
                 anchors.verticalCenter: parent.verticalCenter
                 implicitHeight: 32
                 icon: "play"
-                text: "Start it"
+                text: "Start once"
                 onClicked: {
-                    const wrong = Settings.startRecorder()
-                    if (wrong !== "") { list.say(wrong) }
+                    Settings.startRecorder()
                     again.restart()
                 }
             }

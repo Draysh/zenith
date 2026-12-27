@@ -73,9 +73,9 @@ fn note_other_version(theirs: &str) {
 }
 
 fn status_now() -> String {
-    let value = match ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2)) {
-        Ok(Response::Status(s)) => {
-            let other_version = s.other_version(env!("CARGO_PKG_VERSION"));
+    let value = match ipc::status_result(ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2))) {
+        Some(s) => {
+            let other_version = s.state != "unavailable" && s.other_version(env!("CARGO_PKG_VERSION"));
             if other_version {
                 note_other_version(&s.version);
             }
@@ -91,10 +91,13 @@ fn status_now() -> String {
                 "forced": s.forced,
                 "bufferSecs": s.buffer_secs,
                 "recording": s.recording,
+                "display": s.display,
+                "audioWarning": s.audio_warning,
+                "graceSecs": s.grace_secs,
                 "fallback": s.recording.as_deref().is_some_and(zenith_core::recorder::is_fallback),
             })
         }
-        _ => json!({ "running": false, "state": "stopped" }),
+        None => json!({ "running": false, "state": "stopped" }),
     };
     value.to_string()
 }

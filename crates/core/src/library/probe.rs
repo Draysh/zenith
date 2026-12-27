@@ -82,11 +82,10 @@ pub fn parse(json: &str) -> Result<Meta, ProbeError> {
 
 /// What `file` holds. An error means it is not a finished, playable video.
 pub fn probe(file: &Path) -> Result<Meta, ProbeError> {
-    let out = crate::paths::command("ffprobe")
+    let out = crate::media::output_within(crate::paths::command("ffprobe")
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .args(crate::media::FILES_ONLY)
-        .arg(file)
-        .output()
+        .arg(file), std::time::Duration::from_secs(20))
         .map_err(ProbeError::Spawn)?;
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stderr);

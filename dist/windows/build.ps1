@@ -36,6 +36,20 @@ foreach ($filter in "ddagrab", "gfxcapture") {
     if ($filters -notmatch "\s$filter\s") { throw "this ffmpeg has no $filter filter: the recorder needs it" }
 }
 
+$notices = Join-Path $stage "notices"
+New-Item -ItemType Directory -Force $notices | Out-Null
+Copy-Item LICENSE, dist\NOTICES.md, app\fonts\OFL-*.txt $notices
+cargo tree --locked --prefix none --edges normal --format "{p} {l}" -p zenith -p zenith-daemon -p zenith-rec |
+    ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \([A-Za-z]:[^)]*\)', '' } |
+    Sort-Object -Unique | Set-Content (Join-Path $notices "rust-dependencies.txt") -Encoding utf8
+if ($LASTEXITCODE -ne 0) { throw "Could not enumerate Rust dependencies" }
+New-Item -ItemType File -Force (Join-Path $notices "files.txt") | Out-Null
+$root = (Resolve-Path $stage).Path
+Get-ChildItem $stage -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) } |
+    Sort-Object | Set-Content (Join-Path $notices "files.txt") -Encoding utf8
+foreach ($notice in @("LICENSE", "NOTICES.md", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "rust-dependencies.txt")) {
+    if (-not (Test-Path (Join-Path $notices $notice))) { throw "Missing $notice" }
+}
 $iscc = if ($env:ISCC) { $env:ISCC } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
 & $iscc "/DAppVersion=$version" "/DStage=$stage" "/DOutDir=$out" dist\windows\zenith.iss
 if ($LASTEXITCODE -ne 0) { throw "the setup program could not be made" }

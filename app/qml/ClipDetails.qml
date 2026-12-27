@@ -11,7 +11,13 @@ Sheet {
     readonly property var one: clips.length === 1 ? clips[0] : null
     // The tags most used, to pick from instead of typing.
     property var known: []
+    function actionsInBounds() {
+        const pos = keep.mapToItem(sheet, 0, 0)
+        return keep.visible && pos.x >= 0 && pos.x + keep.width <= sheet.width
+            && pos.y >= 0 && pos.y + keep.height <= sheet.height
+    }
     property bool withFile: false
+    property string original: ""
     // Something was kept; `problem` is what went wrong, or empty.
     signal saved(string problem)
 
@@ -19,6 +25,7 @@ Sheet {
 
     function edit(list) {
         clips = list
+        original = one ? JSON.stringify(one) : ""
         known = JSON.parse(Library.tags()).slice(0, 14)
         withFile = false
         name.put(one ? one.title : "")
@@ -39,21 +46,18 @@ Sheet {
         tags.put(now.join(", "))
     }
 
+    function restore() {
+        if (!one?.previous || !restoreButton.enabled) { return }
+        const problem = Library.restorePrevious(one.id, one.previous)
+        if (!problem) { open = false }
+        saved(problem)
+    }
+
     function save() {
-        let problem = ""
-        if (one) {
-            const title = name.text.trim()
-            if (withFile) {
-                problem = Library.renameWithFile(one.id, title)
-            } else if (title !== one.title) {
-                Library.rename(one.id, title)
-            }
-            Library.setTags(one.id, tags.text)
-            Library.setNotes(one.id, notes.text)
-        } else {
-            Library.addTags(JSON.stringify(clips.map(c => c.id)), tags.text)
-        }
-        open = false
+        const problem = one
+            ? Library.setDetails(original, name.text.trim(), tags.text, notes.text, withFile)
+            : Library.addTags(JSON.stringify(clips.map(c => c.id)), tags.text)
+        if (!problem) { open = false }
         saved(problem)
     }
 
@@ -70,6 +74,25 @@ Sheet {
         function put(words) { value = words; text = words }
         onCommitted: words => value = words
         onEntered: sheet.save()
+    }
+
+    Column {
+        visible: !!sheet.one?.previous
+        width: parent.width
+        spacing: 6
+        Text {
+            width: parent.width
+            wrapMode: Text.Wrap
+            color: Theme.text
+            text: "The file date changed. Previous edits and details are available. Restore them only if this is the same recording. Check any cuts and muted tracks before sharing."
+        }
+        Btn {
+            id: restoreButton
+            text: "Restore previous edits and details"
+            enabled: !!sheet.one && name.text === sheet.one.title && tags.text === sheet.one.tags.join(", ")
+                     && notes.text === sheet.one.notes && !sheet.withFile
+            onClicked: sheet.restore()
+        }
     }
 
     Column {
@@ -118,7 +141,7 @@ Sheet {
                     id: chip
                     required property var modelData
                     readonly property bool on: sheet.typed().indexOf(modelData.tag) >= 0
-                    width: chipText.implicitWidth + 16
+                    width: Math.min(parent.width, chipText.implicitWidth + 16)
                     height: 24
                     radius: 2
                     color: on ? Theme.accent : chipArea.containsMouse ? Theme.hover : Theme.raised
@@ -132,6 +155,8 @@ Sheet {
                     Accessible.onPressAction: sheet.toggle(modelData.tag)
                     Text {
                         id: chipText
+                        width: parent.width - 16
+                        elide: Text.ElideRight
                         anchors.centerIn: parent
                         text: "#" + chip.modelData.tag
                         color: chip.on ? Theme.accentInk : Theme.textDim
@@ -203,7 +228,7 @@ Sheet {
         }
     }
 
-    Row {
+    actions: Row {
         anchors.right: parent.right
         spacing: 10
         Btn { text: "Cancel"; onClicked: sheet.close() }

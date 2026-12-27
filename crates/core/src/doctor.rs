@@ -3,11 +3,10 @@
 //! does the looking; `assess` is the judgement, with no I/O.
 
 use crate::config::Config;
-use crate::ipc::{self, Request, Response};
+use crate::ipc::{self, Request};
 use crate::recorder::outputs::{self, Output};
 use serde::Serialize;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +33,7 @@ pub struct Check {
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     pub recorder_installed: bool,
+    pub probe_failed: bool,
     pub codecs: Vec<String>,
     pub monitors: Vec<Output>,
     pub app_audio: bool,
@@ -51,29 +51,28 @@ pub struct Facts {
 }
 
 fn runs(program: &str, arg: &str) -> Option<String> {
-    let out = crate::paths::command(program).arg(arg).stdin(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut cmd = crate::paths::command(program);
+    cmd.arg(arg);
+    let (ok, text) = outputs::said_within(cmd, outputs::ASK_WITHIN)?;
+    ok.then_some(text)
 }
 
 fn writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".zenith-clips-{}", std::process::id()));
-    let ok = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
 /// Look at this machine.
 pub fn gather(cfg: &Config, recorder: &str, socket: &Path) -> Facts {
     let info = runs(recorder, "--info");
     let encoders = runs("ffmpeg", "-encoders");
-    let status = match ipc::ask(socket, &Request::Status, Duration::from_secs(1)) {
-        Ok(Response::Status(status)) => Some(status),
-        _ => None,
-    };
+    let status = ipc::status_result(ipc::ask(socket, &Request::Status, Duration::from_secs(1)));
     Facts {
+        probe_failed: info.is_none() && (crate::paths::program(recorder).is_file()
+            || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .any(|dir| dir.join(crate::paths::program(recorder)).is_file())),
         recorder_installed: info.is_some(),
         codecs: info.as_deref().map(outputs::parse_codecs).unwrap_or_default(),
         monitors: outputs::list(recorder),
@@ -135,7 +134,10 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
     let recorder = platform.recorder();
     let mut out = Vec::new();
 
-    out.push(if facts.recorder_installed {
+    out.push(if facts.probe_failed {
+        check("Recorder", Level::Problem, format!("{recorder} is installed but its capability check failed."),
+            "Check display access and graphics drivers in this session, then check again.")
+    } else if facts.recorder_installed {
         check("Recorder", Level::Ok, format!("{recorder} is installed."), "")
     } else {
         check(
@@ -190,7 +192,7 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
             )
         } else {
             let (name, size) = outputs::resolve(source, &facts.monitors);
-            check("Screen capture", Level::Ok, format!("Recording {name} at {}\u{00D7}{}.", size.0, size.1), "")
+            check("Screen capture", Level::Ok, format!("Selected display: {name} at {}\u{00D7}{}.", size.0, size.1), "")
         });
 
         if cfg.audio.chat {
@@ -250,7 +252,13 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
                 "Fix what is listed above, then switch capture on again from the tray icon."
             },
         ),
-        Some(_) => check("Background recorder", Level::Ok, "It is running.".into(), ""),
+        Some((state, _)) if state == "unavailable" => check(
+            "Background recorder",
+            Level::Warning,
+            "The recorder has not answered.".into(),
+            "Wait a moment and try again.",
+        ),
+        Some((state, _)) => check("Background recorder", Level::Ok, format!("Service running. Capture state: {state}."), ""),
         None => check(
             "Background recorder",
             Level::Problem,
@@ -258,7 +266,7 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
             if windows {
                 "Open \"Zenith recorder\" from the Start Menu, or sign out and in again."
             } else {
-                "Start it with `systemctl --user enable --now zenithd`."
+                "Start it with `systemctl --user start zenithd`."
             },
         ),
     });
@@ -268,8 +276,9 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
     if windows
         && let Some((state, Some(detail))) = &facts.daemon
         && !matches!(state.as_str(), "failed" | "restarting")
+        && let Some((_, problem)) = detail.split_once("The save hotkey ")
     {
-        out.push(check("Save hotkey", Level::Warning, format!("{detail}."), "Pick another key combination in Settings."));
+        out.push(check("Save hotkey", Level::Warning, format!("The save hotkey {problem}."), "Pick another key combination in Settings."));
     }
 
     // On Linux the desktop gives the daemon a hotkey, where it can and the
@@ -319,6 +328,7 @@ mod tests {
     fn healthy() -> Facts {
         Facts {
             recorder_installed: true,
+            probe_failed: false,
             codecs: vec!["h264".into(), "hevc".into(), "h264_vulkan".into()],
             monitors: vec![Output { name: "DP-1".into(), size: (2560, 1440) }],
             app_audio: true,
@@ -347,7 +357,7 @@ mod tests {
         let checks = assess_all(&healthy(), &Config::default());
         assert_eq!(worst(&checks), Level::Ok, "{checks:#?}");
         assert!(checks.iter().all(|c| c.fix.is_empty()));
-        assert!(checks.iter().any(|c| c.detail == "Recording DP-1 at 2560\u{00D7}1440."));
+        assert!(checks.iter().any(|c| c.detail == "Selected display: DP-1 at 2560\u{00D7}1440."));
         assert!(checks.iter().any(|c| c.detail == "Your GPU records H.264, HEVC."));
     }
 
@@ -449,6 +459,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_hotkey_problem_suggests_rebinding_the_key() {
+        for state in ["checking", "consent", "starting", "waiting", "capturing", "unavailable"] {
+            let facts = Facts { daemon: Some((state.into(), Some("Microphone paused.".into()))), ..healthy() };
+            let checks = on_windows(&facts, &Config::default());
+            assert!(!checks.iter().any(|check| check.name == "Save hotkey"));
+            if state == "unavailable" {
+                assert_eq!(level(&checks, "Background recorder"), Level::Warning);
+                assert!(fix(&checks, "Background recorder").contains("try again"));
+            }
+        }
+    }
+
+    #[test]
     fn a_hotkey_that_is_taken_is_a_warning_on_windows_only() {
         let taken = Facts { daemon: Some(("capturing".into(), Some("The save hotkey Alt+F9 is in use by another program".into()))), ..healthy() };
         let checks = on_windows(&taken, &Config::default());
@@ -482,7 +505,7 @@ mod tests {
         let facts = Facts { recorder_installed: false, daemon: None, ffmpeg: false, ..healthy() };
         let checks = assess_all(&facts, &Config::default());
         assert_eq!(fix(&checks, "Recorder"), "Install the gpu-screen-recorder package from your distribution.");
-        assert_eq!(fix(&checks, "Background recorder"), "Start it with `systemctl --user enable --now zenithd`.");
+        assert_eq!(fix(&checks, "Background recorder"), "Start it with `systemctl --user start zenithd`.");
         assert_eq!(fix(&checks, "Editing and export"), "Install the ffmpeg package.");
     }
 }

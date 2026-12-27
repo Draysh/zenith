@@ -116,6 +116,10 @@ fn start(capture: &str, mode: &str) -> Option<Running> {
 
 /// The same, with more in its environment.
 fn start_with(capture: &str, mode: &str, env: &[(&str, &str)]) -> Option<Running> {
+    start_profile(capture, mode, env, true)
+}
+
+fn start_profile(capture: &str, mode: &str, env: &[(&str, &str)], acknowledged: bool) -> Option<Running> {
     let dir = tempfile::tempdir().unwrap();
     let made = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30"])
@@ -135,6 +139,8 @@ fn start_with(capture: &str, mode: &str, env: &[(&str, &str)]) -> Option<Running
     std::fs::create_dir_all(dir.path().join("run")).unwrap();
     let mut running = Running { child: daemon_command(dir.path(), mode).spawn().unwrap(), dir };
     running.write_config(capture);
+    std::fs::create_dir_all(running.path("data/zenith-clips")).unwrap();
+    if acknowledged { std::fs::write(running.path("data/zenith-clips/welcomed"), "").unwrap(); }
     // Started before its settings were written: the same as a first run.
     // Killed outright, it leaves its socket behind for the next to clear away.
     let _ = running.child.kill();
@@ -161,7 +167,8 @@ fn the_shortcut_saves_a_clip_into_the_library() {
     let Response::Saved { path } = d.ask(Request::Save) else { panic!("not saved") };
     assert!(path.starts_with(d.path("clips/Desktop")) && path.is_file(), "{}", path.display());
     assert!(path.file_name().unwrap().to_string_lossy().starts_with("Desktop 20"));
-    assert_eq!(std::fs::read_dir(d.path("clips/.incoming")).unwrap().count(), 0, "nothing is left unfiled");
+    let staging = std::fs::read_dir(d.path("clips")).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".incoming-")).unwrap();
+    assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0, "nothing is left unfiled");
 
     let second = d.ask(Request::Save);
     assert!(matches!(second, Response::Saved { .. }), "{second:?}");
@@ -173,6 +180,35 @@ fn the_shortcut_saves_a_clip_into_the_library() {
     assert_eq!(clips.len(), 2);
     assert_eq!((clips[0].game.as_str(), clips[0].width, clips[0].height), ("Desktop", 320, 180));
     assert!((clips[0].seconds - 2.0).abs() < 0.2);
+}
+
+#[test]
+fn a_save_to_an_offline_nested_volume_waits_for_the_original_destination() {
+    let Some(d) = start("activation = \"always\"", "") else { return };
+    d.wait_for("capturing", |s| s.state == "capturing");
+    let db = Library::open(&d.path("data/zenith-clips/library.db")).unwrap();
+    let game = d.path("clips/Desktop");
+    db.select_root(&game).unwrap();
+    std::fs::rename(&game, d.path("away")).unwrap();
+    std::fs::create_dir(&game).unwrap();
+    let pending = d.path("data/zenith-clips/pending-recordings");
+    let Response::Error { message } = d.ask(Request::Save) else { panic!("reported success on the wrong volume") };
+    assert!(message.contains("Reconnect") && message.contains(".incoming-"), "{message}");
+    assert_eq!(d.status().clips_saved, 0);
+    assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&game).unwrap().count(), 0);
+    std::fs::rename(&game, d.path("placeholder")).unwrap();
+    std::fs::rename(d.path("away"), &game).unwrap();
+    d.wait_for("automatic recovery", |_| std::fs::read_dir(&pending).unwrap().next().is_none());
+    assert_eq!(std::fs::read_dir(&game).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(d.path("placeholder")).unwrap().count(), 0);
+    assert_eq!(db.rescan(&d.path("clips"), zenith_core::library::probe).unwrap().added, 1);
+    let clips = db.list(&Filter::default()).unwrap();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(std::fs::read(&clips[0].path).unwrap(), std::fs::read(d.path("sample.mp4")).unwrap());
+    // Recovery must not remove the active recorder's staging directory.
+    assert!(matches!(d.ask(Request::Save), Response::Saved { .. }));
+    assert_eq!(std::fs::read_dir(&game).unwrap().count(), 2);
 }
 
 #[test]
@@ -257,6 +293,147 @@ fn a_recorder_that_prints_its_clip_and_ends_at_once_does_not_lose_it() {
 }
 
 #[test]
+fn recorder_route_warnings_reach_status_and_clear_on_recovery() {
+    let events = "echo 'audio-route track 0 paused' >&2; sleep 1; echo 'audio-route track 0 ready' >&2";
+    let (_script, recorder) = recorder_that(&format!("trap 'exit 0' INT TERM\n{events}\n{IDLE}"));
+    let Some(d) = start_with("activation = \"always\"", "", &[("ZENITH_RECORDER", &recorder)]) else { return };
+    let paused = d.wait_for("audio paused", |s| s.audio_warning);
+    assert!(paused.detail.unwrap().contains("silent"));
+    d.wait_for("audio ready", |s| s.state == "capturing" && !s.audio_warning);
+}
+
+#[test]
+fn a_reload_does_not_redirect_or_relabel_a_save_in_flight() {
+    use zenith_core::recorder::Track;
+    let save = "trap 'sleep 1; cp \"$FAKE_GSR_SAMPLE\" \"$out/a.mp4\" && echo \"$out/a.mp4\"' USR1; trap 'exit 0' INT TERM";
+    let (_script, recorder) = recorder_that(&format!("{save}\n{IDLE}"));
+    let cfg = "activation = \"always\"\n[audio]\ngame=false\nchat=false\nmicrophone=true";
+    let Some(mut d) = start_with(cfg, "", &[("ZENITH_RECORDER", &recorder)]) else { return };
+    d.wait_for("capturing", |s| s.state == "capturing" && !recorders(d.dir.path()).is_empty());
+    let other = d.path("clips/.incoming/unrelated.txt");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, "keep").unwrap();
+    let socket = d.path("run/zenith-clips.sock");
+    let saving = std::thread::spawn(move || ask(&socket, &Request::Save, Duration::from_secs(30)));
+    d.wait_for("saving", |s| s.state == "saving");
+    d.write_config("activation = \"always\"\n[audio]\ngame=true\nchat=false\nmicrophone=false");
+    let config = d.path("config/zenith-clips/config.toml");
+    let next = std::fs::read_to_string(&config).unwrap().replace("/clips\"", "/new folder\"");
+    std::fs::write(config, next).unwrap();
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    let Response::Saved { path } = saving.join().unwrap().unwrap() else { panic!("first clip missing") };
+    assert!(path.starts_with(d.path("clips/Desktop")));
+    let db = Library::open(&d.path("data/zenith-clips/library.db")).unwrap();
+    assert_eq!(db.by_path(&path).unwrap().unwrap().tracks, [Track::Microphone]);
+    d.wait_for("new recorder", |s| s.state == "capturing" && d.path("new folder").exists());
+    let Response::Saved { path } = d.ask(Request::Save) else { panic!("second clip missing") };
+    assert!(path.starts_with(d.path("new folder/Desktop")));
+    assert_eq!(db.by_path(&path).unwrap().unwrap().tracks, [Track::Output]);
+    assert_eq!(d.ask(Request::Quit), Response::Ok);
+    assert!(d.child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+}
+
+#[test]
+fn a_save_during_signal_startup_cannot_be_queued_across_capture_off() {
+    let Some(d) = start("activation = \"game\"", "") else { return };
+    assert_eq!(d.ask(Request::Capture { force: Some(true) }), Response::Ok);
+    d.wait_for("startup grace", |s| s.state == "starting");
+    assert!(matches!(d.ask(Request::Save), Response::Error { message } if message.contains("frames")));
+    assert_eq!(d.ask(Request::Capture { force: Some(false) }), Response::Ok);
+    assert_eq!(d.status().state, "idle");
+    assert_eq!(d.status().clips_saved, 0);
+}
+
+#[test]
+fn capture_off_during_save_drains_then_restarts_with_only_post_on_frames() {
+    // Timestamp the beginning of each simulated replay buffer. The first
+    // recorder only finishes its save after being asked to stop. A second
+    // save against that recorder would return the same old buffer.
+    let (_script, recorder) = recorder_that(r#"
+        started=$(date +%s%N)
+        echo 'buffer-state ready' >&2
+        while read -r order; do
+            [ "$order" = save ] || exit 0
+            if [ ! -f "$HOME/resume" ]; then
+                read -r drain
+                [ "$drain" = stop ] || exit 1
+                touch "$HOME/stopping"
+                while [ ! -f "$HOME/resume" ]; do sleep 0.02; done
+            fi
+            ffmpeg -nostdin -loglevel error -i "$FAKE_GSR_SAMPLE" -c copy -metadata comment="$started" "$out/$started.mp4" &&
+                echo "$out/$started.mp4"
+        done
+    "#);
+    let Some(d) = start_with("activation = \"always\"", "", &[("ZENITH_RECORDER", &recorder), ("ZENITH_RECORDER_CONTROL", "stdin")]) else { return };
+    d.wait_for("ready", |s| s.state == "capturing");
+    let socket = d.path("run/zenith-clips.sock");
+    let saving = std::thread::spawn(move || ask(&socket, &Request::Save, Duration::from_secs(30)));
+    d.wait_for("saving", |s| s.state == "saving");
+    assert_eq!(d.ask(Request::Capture { force: Some(false) }), Response::Ok);
+    d.wait_for("capture stopping", |s| s.state == "stopping" && d.path("stopping").exists());
+    let on = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    assert_eq!(d.ask(Request::Capture { force: Some(true) }), Response::Ok);
+    assert!(matches!(d.ask(Request::Save), Response::Error { message } if message.contains("fresh buffer")));
+    std::fs::write(d.path("resume"), "").unwrap();
+    let started = |answer| {
+        let Response::Saved { path } = answer else { panic!("missing clip: {answer:?}") };
+        let meta = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format_tags=comment", "-of", "csv=p=0"])
+            .arg(path).output().unwrap();
+        String::from_utf8(meta.stdout).unwrap().trim().parse::<u128>().unwrap()
+    };
+    assert!(started(saving.join().unwrap().unwrap()) < on);
+    d.wait_for("fresh buffer", |s| s.state == "capturing");
+    assert!(started(d.ask(Request::Save)) >= on);
+}
+
+#[test]
+fn service_stop_drains_the_writer_but_a_second_signal_interrupts_it() {
+    let (_script, recorder) = recorder_that(r#"
+        echo 'buffer-state ready' >&2
+        read -r order && [ "$order" = save ] || exit 1
+        read -r drain && [ "$drain" = stop ] || exit 1
+        touch "$HOME/draining"
+        while [ ! -f "$HOME/release" ]; do sleep 0.02; done
+        cp "$FAKE_GSR_SAMPLE" "$out/sample.mp4" && echo "$out/sample.mp4"
+    "#);
+    for interrupt in [false, true] {
+        let Some(mut d) = start_with("activation = \"always\"", "", &[("ZENITH_RECORDER", &recorder), ("ZENITH_RECORDER_CONTROL", "stdin")]) else { return };
+        d.wait_for("ready", |s| s.state == "capturing");
+        let socket = d.path("run/zenith-clips.sock");
+        let saving = std::thread::spawn(move || ask(&socket, &Request::Save, Duration::from_secs(10)));
+        d.wait_for("save", |s| s.state == "saving");
+        let signal = || {
+            // SAFETY: this is our child, not yet waited for.
+            assert_eq!(unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) }, 0);
+        };
+        signal();
+        d.wait_for("pending shutdown", |s| s.state == "stopping" && d.path("draining").exists());
+        if interrupt {
+            signal();
+            assert!(matches!(saving.join().unwrap(), Ok(Response::Error { .. })));
+        } else {
+            std::fs::write(d.path("release"), "").unwrap();
+            assert!(matches!(saving.join().unwrap(), Ok(Response::Saved { path }) if path.is_file()));
+        }
+        assert!(d.child.wait().unwrap().success());
+        assert!(recorders(d.dir.path()).is_empty());
+    }
+}
+
+#[test]
+fn a_stuck_writer_is_still_bounded_during_quit() {
+    let Some(mut d) = start_with("activation = \"always\"", "deaf", &[("ZENITH_SAVE_TIMEOUT", "0.5")]) else { return };
+    d.wait_for("capturing", |s| s.state == "capturing");
+    let socket = d.path("run/zenith-clips.sock");
+    let saving = std::thread::spawn(move || ask(&socket, &Request::Save, Duration::from_secs(10)));
+    d.wait_for("save", |s| s.state == "saving");
+    assert_eq!(d.ask(Request::Quit), Response::Ok);
+    assert!(matches!(saving.join().unwrap(), Ok(Response::Error { message }) if message.contains("in time")));
+    assert!(d.child.wait().unwrap().success());
+}
+
+#[test]
 fn a_clip_being_written_is_finished_before_quitting() {
     let save = "trap 'sleep 1; cp \"$FAKE_GSR_SAMPLE\" \"$out/a.mp4\" && echo \"$out/a.mp4\"' USR1; trap 'exit 0' INT TERM";
     let (_script, recorder) = recorder_that(&format!("{save}\n{IDLE}"));
@@ -271,7 +448,7 @@ fn a_clip_being_written_is_finished_before_quitting() {
     assert!(path.starts_with(d.path("clips/Desktop")) && path.is_file(), "{}", path.display());
     assert!(d.child.wait().unwrap().success());
     assert!(recorders(d.dir.path()).is_empty());
-    assert!(!d.path("clips/.incoming").exists());
+    assert!(std::fs::read_dir(d.path("clips")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".incoming-")));
     let library = Library::open(&d.path("data/zenith-clips/library.db")).unwrap();
     assert_eq!(library.list(&Filter::default()).unwrap().len(), 1);
 }
@@ -396,7 +573,7 @@ fn one_daemon_at_a_time_and_quit_cleans_up() {
     assert_eq!(d.ask(Request::Quit), Response::Ok);
     assert!(d.child.wait().unwrap().success());
     assert!(!d.path("run/zenith-clips.sock").exists());
-    assert!(!d.path("clips/.incoming").exists());
+    assert!(std::fs::read_dir(d.path("clips")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".incoming-")));
     let gone = ask(&d.path("run/zenith-clips.sock"), &Request::Status, Duration::from_secs(1)).unwrap_err();
     assert!(matches!(gone, IpcError::NotRunning));
 }
@@ -474,4 +651,129 @@ fn a_recorder_told_over_its_input_ends_when_the_daemon_is_killed() {
         assert!(Instant::now() < until, "the recorder outlived the daemon");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_game_and_manual_requests_must_wait_for_first_run_acknowledgment() {
+    let Some(d) = start_profile("activation = \"game\"", "", &[], false) else { return };
+    let apps = d.path(".local/share/Steam/steamapps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("appmanifest_999999992.acf"), "\"AppState\"\n{\n\"name\" \"Consent Game\"\n}\n").unwrap();
+    let mut game = Command::new("sleep").arg("30").env("SteamAppId", "999999992").spawn().unwrap();
+    d.wait_for("the game before setup", |s| s.state == "consent" && s.game.as_deref() == Some("Consent Game"));
+    assert!(matches!(d.ask(Request::Capture { force: Some(true) }), Response::Error { .. }));
+    assert!(matches!(d.ask(Request::Save), Response::Error { .. }));
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    assert_eq!(d.status().state, "consent");
+    assert!(!d.path("args").exists());
+    std::fs::write(d.path("data/zenith-clips/welcomed"), "").unwrap();
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    d.wait_for("capture after setup", |s| s.state == "capturing" && d.path("args").exists());
+    game.kill().unwrap();
+    game.wait().unwrap();
+}
+
+#[test]
+fn slow_device_checks_keep_ipc_available_and_cannot_replace_newer_settings() {
+    let Some(mut d) = start("activation = \"always\"", "") else { return };
+    d.wait_for("initial capture", |s| s.state == "capturing" && d.path("args").exists());
+    std::fs::write(d.path("args.delay"), "").unwrap();
+    d.write_config("activation = \"always\"\nbuffer_secs = 45");
+    let fast = |request| ask(&d.path("run/zenith-clips.sock"), &request, Duration::from_secs(1)).unwrap();
+    assert_eq!(fast(Request::Reload), Response::Ok);
+    d.wait_for("a pending probe", |s| s.state == "checking" && d.path("args.probing").exists());
+    assert!(matches!(fast(Request::Save), Response::Error { message } if message.contains("Checking")));
+    assert!(matches!(fast(Request::Status), Response::Status(s) if s.state == "checking"));
+    std::fs::remove_file(d.path("args.delay")).unwrap();
+    d.write_config("activation = \"always\"\nbuffer_secs = 30");
+    assert_eq!(fast(Request::Reload), Response::Ok);
+    d.wait_for("the latest capture", |s| s.state == "capturing" && d.recorder_args().contains("-r 30"));
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(d.status().display.as_deref(), Some("DP-1"));
+    assert_eq!(recorders(d.dir.path()).len(), 1);
+    std::fs::write(d.path("args.delay"), "").unwrap();
+    std::fs::remove_file(d.path("args.probing")).unwrap();
+    d.write_config("activation = \"always\"\nbuffer_secs = 50");
+    assert_eq!(fast(Request::Reload), Response::Ok);
+    d.wait_for("another pending probe", |s| s.state == "checking" && d.path("args.probing").exists());
+    assert_eq!(fast(Request::Quit), Response::Ok);
+    assert!(d.child.wait().unwrap().success());
+}
+
+#[test]
+fn a_named_mic_never_turns_into_the_default_and_recovers_when_reconnected() {
+    let cfg = "activation = \"always\"\n[audio]\ngame=false\nchat=false\nmicrophone=true\ninput_device=\"usb.mic\"";
+    let Some(d) = start(cfg, "") else { return };
+    let absent = d.wait_for("mic unavailable", |s| s.audio_warning && d.path("args").exists());
+    assert!(absent.detail.unwrap().contains("Microphone paused"));
+    assert!(!d.recorder_args().contains("-a "));
+    std::fs::write(d.path("args.devices"), "default_input|Default microphone\nusb.mic|Headset\n").unwrap();
+    let ready = d.wait_for("reconnect", |s| !s.audio_warning && d.recorder_args().contains("-a usb.mic"));
+    assert!(ready.detail.unwrap().contains("Headset"));
+    std::fs::write(d.path("args.devices"), "").unwrap();
+    d.wait_for("unplug and empty enumeration", |s| s.audio_warning && !d.recorder_args().contains("-a "));
+    d.write_config(&cfg.replace("usb.mic", "default_input"));
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    d.wait_for("intentional default", |s| !s.audio_warning && d.recorder_args().contains("-a default_input"));
+}
+
+#[test]
+fn changes_to_manual_game_programs_replace_the_live_window_rules() {
+    let Some(d) = start_on_stdin("") else { return };
+    d.wait_for("ready", |s| s.state == "capturing");
+    let original = d.recorder_args();
+    assert!(!original.contains("-game-program"));
+    let config = "activation = 'always'\n[[games.added]]\nname='Space'\nprogram='space.exe'";
+    d.write_config(config);
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    d.wait_for("added game", |s| s.state == "capturing" && d.recorder_args().contains("-game-program space.exe"));
+    let added = d.recorder_args();
+    d.write_config(&config.replace("Space", "Renamed"));
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    assert_eq!(d.status().state, "capturing");
+    assert_eq!(d.recorder_args(), added, "a display name alone keeps the existing buffer");
+    d.write_config("activation = 'always'");
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    d.wait_for("removed game", |s| s.state == "capturing" && !d.recorder_args().contains("-game-program"));
+}
+
+#[test]
+fn forcing_capture_while_waiting_for_a_window_starts_immediately() {
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake-rec");
+    // The test daemon itself is a known running program in this profile.
+    let mut cfg = "activation = 'game'\n[[games.added]]\nname='Test'\nprogram='zenithd'".to_string();
+    let env = [("ZENITH_RECORDER", &*fake.to_string_lossy()), ("ZENITH_RECORDER_CONTROL", "stdin")];
+    let Some(d) = start_with(&cfg, "wait-rule", &env) else { return };
+    d.wait_for("window", |s| s.state == "waiting");
+    assert!(d.recorder_args().contains("-wait-for-game yes"));
+    assert_eq!(d.ask(Request::Capture { force: Some(true) }), Response::Ok);
+    d.wait_for("forced capture", |s| s.state == "capturing" && !d.recorder_args().contains("-wait-for-game"));
+    let running = d.recorder_args();
+    assert_eq!(d.ask(Request::Capture { force: Some(true) }), Response::Ok);
+    cfg = cfg.replace("'game'", "'always'");
+    d.write_config(&cfg);
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    assert_eq!(d.status().state, "capturing");
+    assert_eq!(d.recorder_args(), running, "the effective policy did not change");
+    d.write_config(&cfg.replace("'always'", "'game'"));
+    assert_eq!(d.ask(Request::Reload), Response::Ok);
+    assert_eq!(d.ask(Request::Capture { force: None }), Response::Ok);
+    d.wait_for("automatic window policy", |s| s.state == "waiting");
+    assert!(d.recorder_args().contains("-wait-for-game yes"));
+}
+
+#[test]
+fn a_window_or_encoder_is_not_a_buffer_until_it_has_frames() {
+    let Some(d) = start_on_stdin("waiting") else { return };
+    let waiting = d.wait_for("a game window", |s| s.state == "waiting");
+    assert!(waiting.recording.is_none());
+    assert!(matches!(d.ask(Request::Save), Response::Error { message } if message.contains("window")));
+    std::fs::write(d.path("args.window"), "").unwrap();
+    d.wait_for("the encoder to start", |s| s.state == "starting");
+    assert!(matches!(d.ask(Request::Save), Response::Error { message } if message.contains("frames")));
+    std::fs::write(d.path("args.frames"), "").unwrap();
+    d.wait_for("window frames", |s| s.state == "capturing" && s.display.as_deref() == Some("game window"));
+    std::fs::write(d.path("args.minimized"), "").unwrap();
+    d.wait_for("monitor fallback", |s| s.state == "capturing" && s.display.as_deref() == Some("DP-1"));
+    assert!(matches!(d.ask(Request::Save), Response::Saved { .. }));
 }

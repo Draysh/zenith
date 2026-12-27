@@ -20,13 +20,27 @@ Item {
     // Reachable with Tab; the arrow keys move it a twentieth at a time.
     activeFocusOnTab: true
     function nudge(steps) {
+        if (wheelEnd.running) { wheelEnd.stop(); slider.released() }
         slider.pressed()
         slider.moved(Math.max(from, Math.min(to, value + steps * (to - from) / 20)))
         slider.released()
     }
+    // A different control can take over the editor's undo group before
+    // this wheel's debounce ends. The next notch must then start anew.
+    readonly property bool wheelPending: wheelEnd.running
+    function cancelWheelTimer() { wheelEnd.stop() }
+    function wheelBy(direction) {
+        if (!wheelEnd.running) { slider.pressed() }
+        wheelEnd.restart()
+        const next = Math.round((value + direction * wheelStep) / wheelStep) * wheelStep
+        fine = true
+        moved(Math.max(from, Math.min(to, next)))
+        fine = false
+    }
     Keys.onLeftPressed: nudge(-1)
     Keys.onRightPressed: nudge(1)
     Accessible.role: Accessible.Slider
+    Accessible.description: Math.round(value * 100) / 100 + " (range " + from + " to " + to + ")"
     Accessible.onIncreaseAction: nudge(1)
     Accessible.onDecreaseAction: nudge(-1)
 
@@ -73,12 +87,7 @@ Item {
             const turn = wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : -wheel.angleDelta.x
             if (slider.wheelStep <= 0 || turn === 0) { wheel.accepted = false; return }
             if (pressed) { return }
-            if (!wheelEnd.running) { slider.pressed() }
-            wheelEnd.restart()
-            const next = Math.round((slider.value + (turn > 0 ? 1 : -1) * slider.wheelStep) / slider.wheelStep) * slider.wheelStep
-            slider.fine = true
-            slider.moved(Math.max(slider.from, Math.min(slider.to, next)))
-            slider.fine = false
+            slider.wheelBy(turn > 0 ? 1 : -1)
         }
         onPositionChanged: mouse => { if (pressed) { at(mouse.x) } }
         onReleased: slider.released()

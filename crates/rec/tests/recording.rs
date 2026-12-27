@@ -30,7 +30,16 @@ struct Recorder {
     stdin: Option<ChildStdin>,
     stdout: Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
     dir: tempfile::TempDir,
+}
+
+// Keep the Windows ring, logs and other per-user state in this case's
+// disposable profile. The installer smoke test needs a fresh user.
+fn recorder_command(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zenith-rec"));
+    command.env("LOCALAPPDATA", dir.join("local")).env("APPDATA", dir.join("roaming")).env("ZENITH_REC_LOG_DIR", dir.join("logs"));
+    command
 }
 
 impl Recorder {
@@ -44,32 +53,32 @@ impl Recorder {
 
     /// Started with `dir` as it was made ready, and `env` set besides.
     fn start_in(dir: tempfile::TempDir, codec: &str, buffer_secs: u32, tracks: &[&str], env: &[(&str, &str)]) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zenith-rec"));
+        let mut command = recorder_command(dir.path());
         command.args(["-w", "screen", "-c", "mp4", "-f", "30", "-s", "320x180", "-k", codec, "-bm", "cbr", "-q", "1000"]);
         command.args(["-r", &buffer_secs.to_string(), "-replay-storage", "ram", "-keyint", "1", "-ac", "aac", "-cursor", "yes"]);
         for track in tracks {
             command.args(["-a", track]);
         }
         command.args(["-v", "no", "-o"]).arg(dir.path().join("clips"));
-        command.env("ZENITH_REC_TEST_SOURCE", "1").env("ZENITH_REC_TEST_TONE", "1").env("ZENITH_REC_LOG_DIR", dir.path().join("logs"));
+        command.env("ZENITH_REC_TEST_SOURCE", "1").env("ZENITH_REC_TEST_TONE", "1");
         command.envs(env.iter().copied());
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (tx, stdout) = mpsc::channel();
         let out = child.stdout.take().unwrap();
-        std::thread::spawn(move || {
+        let stdout_reader = std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 let _ = tx.send(line);
             }
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let (err, lines) = (child.stderr.take().unwrap(), stderr.clone());
-        std::thread::spawn(move || {
+        let stderr_reader = std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
                 lines.lock().unwrap().push(line);
             }
         });
         let stdin = child.stdin.take();
-        Self { child, stdin, stdout, stderr, dir }
+        Self { child, stdin, stdout, stderr, dir, readers: vec![stdout_reader, stderr_reader] }
     }
 
     fn say(&mut self, word: &str) {
@@ -91,7 +100,7 @@ impl Recorder {
 
     fn ring_dir(&self) -> Option<PathBuf> {
         let lines = self.stderr.lock().unwrap();
-        lines.iter().find_map(|l| l.split_once(" ring in ").map(|(_, dir)| PathBuf::from(dir.trim())))
+        lines.iter().find_map(|l| l.split_once(" ring in ").map(|(_, dir)| PathBuf::from(dir.rsplit_once(", about ").map_or(dir, |(path, _)| path).trim())))
     }
 
     /// Wait until `ready` holds of what it has logged.
@@ -117,6 +126,9 @@ impl Recorder {
         let began = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
+                // Exiting and the two pipes reaching EOF are independent.
+                // Assert against the complete log and all stdout replies.
+                for reader in self.readers.drain(..) { reader.join().unwrap(); }
                 return status.code();
             }
             if began.elapsed() > Duration::from_secs(20) {
@@ -134,6 +146,8 @@ impl Recorder {
             assert!(!Path::new(&format!("/proc/{pid}")).exists(), "ffmpeg {pid} was left behind:\n{}", self.log());
         }
         if let Some(ring) = self.ring_dir() {
+            #[cfg(windows)]
+            assert!(ring.starts_with(self.dir.path().join("local/Zenith/ring")), "unexpected ring location: {}", ring.display());
             assert!(!ring.exists(), "the ring {} was left behind", ring.display());
         }
         assert!(self.stdout.try_recv().is_err(), "something more was printed on stdout");
@@ -219,6 +233,11 @@ fn a_clip_is_saved_with_its_tracks_in_order_and_stop_ends_it() {
     }
     let mut rec = Recorder::start(3, &["default_output", "default_input"]);
     std::thread::sleep(Duration::from_secs(5));
+    let log = rec.log();
+    let starting = log.find("buffer-state starting").unwrap_or_else(|| panic!("{log}"));
+    let way = log.find("recording with ").unwrap_or_else(|| panic!("{log}"));
+    let ready = log.find("buffer-state ready").unwrap_or_else(|| panic!("{log}"));
+    assert!(starting < way && way < ready, "{log}");
     let clip = rec.save();
     assert!(clip.is_absolute(), "{}", clip.display());
     assert_eq!(clip.parent(), Some(rec.dir.path().join("clips").as_path()));
@@ -247,6 +266,55 @@ fn a_clip_is_saved_with_its_tracks_in_order_and_stop_ends_it() {
     assert_eq!(rec.finish(), Some(0), "{}", rec.log());
     rec.assert_clean();
     assert!(rec.dir.path().join("logs/zenith-rec.log").is_file(), "the log is written to a file as well");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_during_a_slow_join_ends_capture_without_losing_the_join() {
+    use zenith_rec::ring;
+    use std::os::unix::fs::PermissionsExt;
+    if ffmpeg_missing("stopping while joining") { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = dir.path().join("ffmpeg");
+    // Hold only the concatenation. Keep the synthetic capture real so
+    // the test can verify that the capture process has actually exited.
+    std::fs::write(&wrapper, r#"#!/bin/sh
+case " $* " in
+    *" -f concat "*)
+        touch "$GATE/joining"
+        for i in $(seq 1 400); do [ -f "$GATE/continue" ] && break; sleep 0.05; done
+        ;;
+esac
+PATH="$REAL_PATH" exec ffmpeg "$@"
+"#).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let gate = dir.path().display().to_string();
+    let mut rec = Recorder::start_in(dir, "h264", 2, &[], &[("GATE", &gate), ("REAL_PATH", &path), ("PATH", &format!("{gate}:{path}"))]);
+    rec.wait_for("frames", |r| r.log().contains("buffer-state ready"));
+    let ring = rec.ring_dir().unwrap();
+    rec.wait_for("a full replay", |_| ring::indices(&ring).len() >= 3);
+    let pid = rec.ffmpeg_pids()[0];
+    rec.say("save");
+    rec.wait_for("join", |r| r.dir.path().join("joining").exists());
+    // Let several complete replay windows pass while the join is paused.
+    // At most the two pinned pieces and one rolling window must remain.
+    let first = *ring::indices(&ring).last().unwrap();
+    rec.wait_for("bounded rolling window during join", |_| {
+        let pieces = ring::indices(&ring);
+        pieces.last().is_some_and(|&latest| latest >= first + 7) && pieces.len() <= 2 + 2 + ring::SPARE
+    });
+    assert!(rec.stdout.try_recv().is_err(), "the join must still be held");
+    rec.say("stop");
+    rec.wait_for("capture to stop", |_| !Path::new(&format!("/proc/{pid}")).exists());
+    assert!(rec.stdout.try_recv().is_err(), "the join should still be waiting");
+    std::fs::write(rec.dir.path().join("continue"), "").unwrap();
+    let clip = PathBuf::from(rec.stdout.recv_timeout(Duration::from_secs(10)).unwrap());
+    let (streams, duration) = probe(&clip);
+    assert_eq!(streams, ["video"]);
+    assert!((duration - 2.0).abs() < 0.2, "{duration}");
+    assert_eq!(rec.finish(), Some(0));
+    rec.assert_clean();
 }
 
 #[test]
@@ -391,7 +459,8 @@ fn the_other_codecs_are_saved_too() {
 #[test]
 fn the_questions_are_answered_in_the_format_the_app_reads() {
     let ask = |arg: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_zenith-rec")).arg(arg).env("ZENITH_REC_TEST_SOURCE", "1").output().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = recorder_command(dir.path()).arg(arg).env("ZENITH_REC_TEST_SOURCE", "1").output().unwrap();
         assert!(out.status.success(), "{arg}");
         String::from_utf8(out.stdout).unwrap()
     };
@@ -410,7 +479,8 @@ fn the_questions_are_answered_in_the_format_the_app_reads() {
 
 #[test]
 fn a_bad_command_line_is_refused_without_recording() {
-    let out = Command::new(env!("CARGO_BIN_EXE_zenith-rec")).args(["-w", "screen"]).output().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = recorder_command(dir.path()).args(["-w", "screen"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("-o <directory> is needed"));

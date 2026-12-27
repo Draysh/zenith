@@ -8,6 +8,7 @@ import Zenith
 Item {
     id: page
     signal openClip(var clip)
+    signal settingsWanted()
     signal say(string message)
     // Clips went to the trash and can still be brought back: `undoTrash`
     // does that, `finishTrash` lets them go.
@@ -30,13 +31,13 @@ Item {
     property var clips: []
     // What the recorder says, for an empty library to tell what is next:
     // the key, how far back a clip reaches, whether it runs at all.
-    property var recorder: ({ running: true })
+    property var recorder: ({ running: true, state: "polling" })
     Connections {
         target: Recorder
         function onStatusReady(status) { page.recorder = JSON.parse(status) }
     }
     // The games Zenith finds by itself, asked once, when there are no clips.
-    property var games: null
+    property var games: ({count: 0})
     // The first clip is shown where to go next, once.
     property bool firstClipHint: !Settings.hintSeen("first-clip")
     // The rows of the grid: up to `columns` clips each, the first of a
@@ -45,6 +46,7 @@ Item {
     property int total: 0
     // The shelves as they were last read, to tell when the library changed.
     property string shelvesText: ""
+    property var version: -1
 
     // The picked clips, by id.
     property var picked: ({})
@@ -62,10 +64,12 @@ Item {
     // For `--scrolltest`: how long the last listing took, and how many
     // cards have been made since the window opened.
     property alias scroller: grid
+    property alias detailsDialog: detailsSheet
+    property alias copyDialog: originalCopy
     // For `--librarytest`: what is typed in the search, and a way out of
     // whichever sheet is open.
     property alias searchText: search.text
-    function closeSheets() { detailsSheet.close(); moveSheet.close(); sure.close() }
+    function closeSheets() { detailsSheet.close(); moveSheet.close(); sure.close(); originalCopy.close() }
     property int cardsMade: 0
     property real listMs: 0
     property real drawMs: 0
@@ -83,28 +87,46 @@ Item {
     // are, for when only what is listed changed (a search, another place).
     // What an empty library says: the key, how far back a clip reaches,
     // where games come from, and that videos can be brought in.
-    function firstWords() {
-        if (page.games === null) { page.games = JSON.parse(Settings.gamesFound()) }
-        const key = page.recorder.hotkey || ""
-        const secs = page.recorder.bufferSecs || 0
+    function firstWords(status) {
+        const key = status.hotkey || ""
+        const secs = status.bufferSecs || 0
         const back = secs === 60 ? "minute" : secs > 0 && secs % 60 === 0 ? secs / 60 + " minutes" : secs > 0 ? secs + " seconds" : "moments"
         const lines = []
-        if (!page.recorder.running) {
+        const waiting = ["polling", "consent", "checking", "waiting", "starting", "stopping", "unavailable"].includes(status.state)
+        if (waiting) {
+            lines.push(status.detail || "Checking the recorder. No replay is available yet.")
+            if (status.state === "consent") { lines.push("In Settings, choose “Show the welcome” to finish setup.") }
+        } else if (!status.running) {
             lines.push("The recorder is not running, so nothing is being kept.")
-        } else {
+        } else if (status.state === "failed") {
+            lines.push("Capture failed. Check Settings before trying to save.")
+        } else if (status.forced === false) {
+            lines.push("Capture is turned off.")
+        } else if (status.state === "restarting") {
+            lines.push("Restarting capture. Wait for the buffer to start.")
+        } else if (status.state === "capturing" || status.state === "saving") {
             lines.push("Press " + (key ? key : "your clip key") + " while a game is running\nand what happened in the last " + back + " lands here.")
-        }
-        if (page.games.count > 0) {
-            lines.push("Zenith knows " + page.games.count + " of your games through " + (Qt.platform.os === "windows" ? "your launchers" : "Steam") + ".\nAny other can be added in the settings.")
         } else {
+            lines.push("Start a game to begin capturing.")
+        }
+        if (!waiting && page.games.count > 0) {
+            lines.push("Zenith knows " + page.games.count + " of your games through " + (Qt.platform.os === "windows" ? "your launchers" : "Steam") + ".\nAny other can be added in the settings.")
+        } else if (!waiting) {
             lines.push("Zenith found no games here by itself:\nadd yours in the settings, or record always.")
         }
         lines.push("Videos made elsewhere can be dropped onto this window.")
         return lines.join("\n\n")
     }
 
+    property int listSerial: 0
+    property real listStarted: 0
+    property string readProblem: ""
+    property bool loading: false
+    property real readyMs: 0
+    property bool awaitingPaint: false
     function refresh(listOnly) {
         if (!listOnly) {
+            version = Library.dataVersion()
             shelvesText = Library.shelves()
             shelves = JSON.parse(shelvesText)
             tags = JSON.parse(Library.tags())
@@ -122,30 +144,75 @@ Item {
         } else if (place !== "") {
             filter.game = place
         }
-        const before = Date.now()
-        const listed = JSON.parse(Library.clips(JSON.stringify(filter)))
-        listMs = Date.now() - before
-        group(listed)
-        keepPicked()
-        drawMs = Date.now() - before - listMs
-    }
-
-    // Put the listed clips under their headings, in the order the grid
-    // shows them. By date, a heading is a day; in another order the days
-    // would come apart, so there is one heading for all.
-    function group(listed) {
-        const byDate = sort === "newest" || sort === "oldest"
-        const byKey = new Map()
-        for (const clip of listed) {
-            const key = grouping === "game" ? clip.game : byDate ? Theme.day(clip.savedAt) : sorts.find(s => s.name === sort).label
-            if (!byKey.has(key)) {
-                byKey.set(key, [])
-            }
-            byKey.get(key).push(clip)
+        awaitingPaint = false
+        listStarted = Date.now()
+        listSerial++
+        loading = total > 250
+        if (loading) {
+            Library.listAsync(JSON.stringify(filter), listSerial)
+        } else {
+            acceptList(JSON.parse(Library.clips(JSON.stringify(filter))))
         }
-        groups = Array.from(byKey, ([name, list]) => ({ name: name, clips: list }))
-        clips = groups.reduce((all, g) => all.concat(g.clips), [])
-        layout()
+    }
+    function acceptList(listed) {
+        readProblem = listed.error || ""
+        if (readProblem) { loading = false; say(readProblem); return }
+        const before = listStarted
+        listMs = Date.now() - before
+        // Long lists are grouped in short batches. Superseded searches
+        // never publish partial rows or move the keyboard cursor.
+        const serial = listSerial
+        const byDate = sort === "newest" || sort === "oldest"
+        const byGame = grouping === "game"
+        const sortLabel = sorts.find(s => s.name === sort).label
+        const byKey = new Map()
+        let at = 0
+        let day = ""
+        let first = 0
+        let next = 0
+        function batch() {
+            if (serial !== page.listSerial) { return }
+            const until = Math.min(at + 1000, listed.length)
+            for (; at < until; ++at) {
+                const clip = listed[at]
+                let key = sortLabel
+                if (byGame) {
+                    key = clip.game
+                } else if (byDate) {
+                    // Format one label per local calendar day, including
+                    // days which are shorter or longer than 24 hours.
+                    const t = clip.savedAt * 1000
+                    if (t < first || t >= next) {
+                        const date = new Date(t)
+                        first = date.setHours(0, 0, 0, 0)
+                        next = date.setDate(date.getDate() + 1)
+                        day = Theme.day(clip.savedAt)
+                    }
+                    key = day
+                }
+                if (!byKey.has(key)) { byKey.set(key, []) }
+                byKey.get(key).push(clip)
+            }
+            if (at < listed.length) { Qt.callLater(batch); return }
+            const cursorId = clips[current]?.id
+            const anchorId = clips[anchor]?.id
+            groups = Array.from(byKey, ([name, list]) => ({ name: name, clips: list }))
+            if (byGame) {
+                const flat = []
+                for (const g of groups) { for (const clip of g.clips) { flat.push(clip) } }
+                clips = flat
+            } else {
+                clips = listed
+            }
+            layout()
+            current = cursorId === undefined ? -1 : clips.findIndex(c => c.id === cursorId)
+            anchor = anchorId === undefined ? -1 : clips.findIndex(c => c.id === anchorId)
+            keepPicked()
+            loading = false
+            drawMs = Date.now() - before - listMs
+            awaitingPaint = true
+        }
+        batch()
     }
     property var groups: []
 
@@ -170,6 +237,7 @@ Item {
 
     // A clip that is not listed any more is not picked any more.
     function keepPicked() {
+        if (pickedCount === 0) { return }
         const still = {}
         let n = 0
         for (const clip of clips) {
@@ -211,12 +279,22 @@ Item {
     function targets(clip) {
         return clip && !picked[clip.id] ? [clip] : pickedCount > 0 ? pickedClips : clip ? [clip] : []
     }
+    // Pointer actions can leave a hidden current index. Only the explicit
+    // selection or a visible keyboard cursor can be a shortcut target.
+    function keyboardTargets() {
+        if (pickedCount) { return pickedClips }
+        if (!byKeys || current < 0 || !grid.activeFocus) { return [] }
+        const row = rowOf(current)
+        const top = grid.tops[row] + rows[row].headH
+        return top < grid.contentY + grid.height && top + grid.cardHeight > grid.contentY ? [clips[current]] : []
+    }
     function idsOf(list) { return JSON.stringify(list.map(c => c.id)) }
     function clipsWord(n) { return n === 1 ? "1 clip" : n + " clips" }
 
     // A card was clicked: with Ctrl, Shift, or while clips are being
     // picked, it is picked; otherwise it opens.
     function press(index, modifiers) {
+        if (loading) { return }
         byKeys = false
         grid.forceActiveFocus()
         if (modifiers & Qt.ShiftModifier) { pickRange(index) }
@@ -227,14 +305,24 @@ Item {
     function favorite(list) {
         if (list.length === 0) { return }
         const on = !list.every(c => c.favorite)
-        Library.setFavorites(idsOf(list), on)
+        const error = Library.setFavorites(idsOf(list), on)
+        if (error) { say(error); return }
         refresh(true)
         if (list.length > 1) { say(clipsWord(list.length) + (on ? " added to favourites." : " removed from favourites.")) }
     }
-    function copy(list) {
+    function copy(list, approval) {
         if (list.length === 0) { return }
-        Library.copyToClipboard(list.map(c => c.path).join("\n"))
-        say(list.length === 1 ? "Copied. Paste it into a chat to upload it." : clipsWord(list.length) + " copied. Paste them into a chat to upload them.")
+        const result = JSON.parse(Library.copyOriginals(idsOf(list), approval || "", false))
+        if (result.review) {
+            originalCopy.list = list
+            originalCopy.review = result.review
+            originalCopy.changed = result.changed
+            originalCopy.recovery = result.recovery || null
+            originalCopy.show()
+            return
+        }
+        if (result.error) { say(result.error); return }
+        say(list.length === 1 ? "Copied the original recording." : "Copied " + list.length + " original recordings.")
     }
     // A few clips go at once, since that can be taken back; many are
     // asked about first.
@@ -251,6 +339,7 @@ Item {
     }
     function undoTrash() {
         const n = Library.undoTrash()
+        if (n < 0) { offerUndo("Could not restore the clips. Try Undo again."); return }
         refresh()
         say(n === 0 ? "There was nothing to bring back." : n === 1 ? "The clip is back." : n + " clips are back.")
     }
@@ -291,7 +380,8 @@ Item {
     }
 
     // What is indexed shows at once; the folder is read on another thread.
-    Component.onCompleted: { refresh(); Library.finishOldTrash(); Library.rescanStart() }
+    Component.onCompleted: { refresh(); if (total === 0) { games = JSON.parse(Settings.gamesFound()) } Library.finishOldTrash(); Library.rescanStart() }
+    Timer { interval: 11000; running: true; repeat: true; onTriggered: Library.finishOldTrash() }
     function relist() { grid.contentY = 0; current = -1; anchor = -1; refresh(true) }
     onPlaceChanged: relist()
     onTagChanged: relist()
@@ -304,14 +394,17 @@ Item {
         interval: 4000
         running: page.visible
         repeat: true
-        onTriggered: Library.rescanStart()
+        onTriggered: Library.pollFolders()
     }
     Connections {
         target: Library
+        function onListed(serial, text) {
+            if (serial === page.listSerial) { page.acceptList(JSON.parse(text)) }
+        }
         function onRescanFinished(changed) {
-            // The recorder adds its clips to the index itself, so the
-            // shelves are compared too.
-            if (changed > 0 || Library.shelves() !== page.shelvesText) { page.refresh() }
+            // The recorder also writes directly to the index. Comparing the
+            // SQLite version avoids regrouping the whole library on idle polls.
+            if (page.readProblem || changed > 0 || page.version < 0 || Library.dataVersion() !== page.version) { page.refresh() }
         }
         // Only said when some files could not be moved to the trash.
         function onTrashed(kept, problem) {
@@ -331,11 +424,11 @@ Item {
     // Everything under a sheet waits for it: no key or Tab reaches it.
     Item {
         anchors.fill: parent
-        enabled: !detailsSheet.open && !moveSheet.open && !sure.open
+        enabled: !originalCopy.open && !detailsSheet.open && !moveSheet.open && !sure.open
 
         Rectangle {
             id: side
-            width: 248
+            width: page.width < 1080 ? 172 : 248
             anchors.top: parent.top
             anchors.bottom: parent.bottom
             color: Theme.bg
@@ -432,7 +525,7 @@ Item {
                     text: page.tag !== "" ? "#" + page.tag : page.place === "" ? "All clips" : page.place === "★" ? "Favourites" : page.place
                     color: Theme.accentWords
                     font.family: Theme.titleFamily
-                    font.pixelSize: 46
+                    font.pixelSize: page.width < 1080 ? 30 : 46
                     font.capitalization: Font.AllUppercase
                 }
                 Row {
@@ -444,7 +537,7 @@ Item {
                         id: search
                         // Narrower in a small window, so the title keeps some room.
                         implicitWidth: Math.max(150, Math.min(260, bar.width - 444))
-                        placeholder: "Search clips, tags, notes"
+                        placeholder: width < 205 ? "Search" : "Search clips, tags, notes"
                         onTextChanged: searching.restart()
                     }
                     Segmented {
@@ -515,6 +608,7 @@ Item {
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
+                enabled: !page.readProblem
                 rows: page.rows
                 gap: 20
                 base: grid.cardHeight
@@ -522,7 +616,7 @@ Item {
                 endSpace: 20 + page.lift
 
                 readonly property int inner: width - 56
-                readonly property int columns: Math.max(1, Math.floor((inner + 20) / 400))
+                readonly property int columns: Math.max(1, Math.floor((inner + 20) / (page.width < 1080 ? 330 : 400)))
                 // A card's width goes in steps of 8, and what is left over goes
                 // between the cards. So a window being sized mostly moves the
                 // cards apart, which costs nothing, and only now and then has
@@ -547,7 +641,9 @@ Item {
                 }
                 Accessible.role: Accessible.List
                 Accessible.name: "Clips"
-                Keys.onPressed: event => {
+                Keys.onPressed: event => handleKey(event)
+                function handleKey(event) {
+                    if (page.loading) { return }
                     const ctrl = event.modifiers & Qt.ControlModifier
                     const shift = event.modifiers & Qt.ShiftModifier
                     const here = page.current >= 0 ? page.clips[page.current] : null
@@ -565,11 +661,11 @@ Item {
                     else if (event.key === Qt.Key_Escape && page.pickedCount > 0) { page.clearPicked() }
                     else if (event.key === Qt.Key_Space && here) { page.byKeys = true; page.togglePicked(page.current) }
                     else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && here) { page.openClip(here) }
-                    else if (event.key === Qt.Key_Delete) { page.trash(page.targets(here)) }
-                    else if (event.key === Qt.Key_C && ctrl) { page.copy(page.targets(here)) }
-                    else if (event.key === Qt.Key_F && !ctrl) { page.favorite(page.targets(here)) }
-                    else if ((event.key === Qt.Key_E && !ctrl) || event.key === Qt.Key_F2) { page.details(page.targets(here)) }
-                    else if (event.key === Qt.Key_M && !ctrl) { page.move(page.targets(here)) }
+                    else if (event.key === Qt.Key_Delete) { page.trash(page.keyboardTargets()) }
+                    else if (event.key === Qt.Key_C && ctrl) { page.copy(page.keyboardTargets()) }
+                    else if (event.key === Qt.Key_F && !ctrl) { page.favorite(page.keyboardTargets()) }
+                    else if ((event.key === Qt.Key_E && !ctrl) || event.key === Qt.Key_F2) { page.details(page.keyboardTargets()) }
+                    else if (event.key === Qt.Key_M && !ctrl) { page.move(page.keyboardTargets()) }
                     else { event.accepted = false }
                 }
 
@@ -703,7 +799,7 @@ Item {
                 spacing: 10
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: search.text !== "" ? "No clip matches “" + search.text + "”"
+                    text: page.readProblem ? "Library unavailable" : page.loading ? "Loading clips" : search.text !== "" ? "No clip matches “" + search.text + "”"
                         : page.place === "★" ? "No favourites yet"
                         : "No clips yet"
                     color: Theme.text
@@ -714,13 +810,23 @@ Item {
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
                     horizontalAlignment: Text.AlignHCenter
-                    text: search.text !== "" ? "Try another word, a tag, or a game's name."
+                    width: Math.min(540, Math.max(100, grid.width - 144))
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    text: page.readProblem ? "Retrying automatically" : page.loading ? "" : search.text !== "" ? "Try another word, a tag, or a game's name."
                         : page.place === "★" ? "Star a clip to keep it here."
-                        : page.firstWords()
+                        : page.firstWords(page.recorder)
                     color: Theme.textDim
                     font.family: Theme.family
                     font.pixelSize: Theme.body
                     lineHeight: 1.3
+                }
+                Btn {
+                    visible: search.text === "" && page.place === "" && (page.games.count === 0 || page.recorder.state === "consent")
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    implicitHeight: 34
+                    text: page.recorder.state === "consent" ? "Settings" : "Game settings"
+                    onClicked: page.settingsWanted()
                 }
                 // A recorder that is not running is started from here.
                 Btn {
@@ -730,8 +836,7 @@ Item {
                     icon: "play"
                     text: "Start the recorder"
                     onClicked: {
-                        const wrong = Settings.startRecorder()
-                        if (wrong !== "") { page.say(wrong) }
+                        Settings.startRecorder()
                         Recorder.poll()
                     }
                 }
@@ -774,11 +879,37 @@ Item {
         }
     }
 
+    Sheet {
+        id: originalCopy
+        title: "Copy original recordings?"
+        property var list: []
+        property string review: ""
+        property bool changed: false
+        property var recovery: null
+        function reviewPrevious() { close(); page.details([recovery]) }
+        function confirm() { close(); page.copy(list, review) }
+        Text {
+            width: parent.width
+            wrapMode: Text.Wrap
+            color: Theme.text
+            text: (originalCopy.changed ? "The selection changed since you last reviewed it. " : "") +
+                  (originalCopy.recovery ? "Previous edits are available to review. " : "") +
+                  "Originals include removed footage and muted audio. Open each clip and use Export to share its edited version."
+        }
+        actions: Row {
+            spacing: 10
+            Btn { text: "Cancel"; primary: true; onClicked: originalCopy.close() }
+            Btn { visible: !!originalCopy.recovery; text: "Review edits"; onClicked: originalCopy.reviewPrevious() }
+            Btn { text: "Copy originals"; onClicked: originalCopy.confirm() }
+        }
+        onClosed: grid.forceActiveFocus()
+    }
+
     ClipDetails {
         id: detailsSheet
         onSaved: problem => {
+            if (problem !== "") { page.say(problem); return }
             page.refresh()
-            if (problem !== "") { page.say(problem) }
             grid.forceActiveFocus()
         }
         onClosed: grid.forceActiveFocus()

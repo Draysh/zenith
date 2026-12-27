@@ -10,21 +10,17 @@ FocusScope {
     signal closed()
     signal say(string message)
 
-    // The settings, changed and saved as on the settings page.
-    property var cfg: JSON.parse(Settings.load())
-    function set(section, key, value) {
-        const next = JSON.parse(JSON.stringify(cfg))
-        next[section][key] = value
-        cfg = next
-        saver.restart()
+    readonly property alias saveBlocked: draft.open
+    readonly property alias cfg: draft.cfg
+    function discardSettings() { draft.discard() }
+    function set(section, key, value) { draft.set(section, key, value) }
+    function flush() { return draft.flush() }
+    SettingsDraft {
+        id: draft
+        onSay: message => page.say(message)
+        onLeave: page.closed()
     }
-    function save() {
-        const kept = JSON.parse(Settings.save(JSON.stringify(cfg)))
-        if (kept.error) { page.say(kept.error) }
-        if (kept.capture) { delete kept.error; cfg = kept }
-    }
-    function flush() { if (saver.running) { saver.stop(); save() } }
-    Timer { id: saver; interval: 500; onTriggered: page.save() }
+
     Component.onDestruction: flush()
 
     // What the recorder says about itself: whether it runs, and on Linux
@@ -52,6 +48,7 @@ FocusScope {
     // The steps there are: the first only while something is wrong. It is
     // decided once, when the check has answered, so steps do not come and
     // go under the person while they read.
+    readonly property bool needsConsent: !cfg.recordingAllowed
     property bool fixFirst: false
     property bool decided: false
     readonly property var steps: (fixFirst ? ["ready"] : []).concat(["key", "record"])
@@ -67,8 +64,10 @@ FocusScope {
 
     function next() {
         if (at < steps.length - 1) { at += 1; flick.contentY = 0 }
-        else { flush(); Settings.welcomeDone(); page.closed() }
+        else if (draft.allowRecording()) { page.closed() }
     }
+    function reviewOptions() { flick.contentY = flick.atYEnd ? 0 : Math.max(0, flick.contentHeight - flick.height) }
+    readonly property bool audioInView: flick.atYEnd
     function back() { if (at > 0) { at -= 1; flick.contentY = 0 } }
 
     function lengthWords(seconds) {
@@ -80,6 +79,19 @@ FocusScope {
     // The key a clip is saved with, as the person will press it.
     readonly property string key: page.cfg.capture.hotkey || "Alt+F9"
 
+    Connections {
+        target: page.Window.window
+        function onActiveFocusItemChanged() {
+            const item = page.Window.window.activeFocusItem
+            const view = flick
+            for (let p = item; p; p = p.parent) {
+                if (p !== view.contentItem) { continue }
+                const top = item.mapToItem(view.contentItem, 0, 0).y
+                view.contentY = Math.max(0, Math.min(top - 10, Math.max(view.contentY, top + item.height + 10 - view.height)))
+                return
+            }
+        }
+    }
     focus: true
     Keys.onEscapePressed: back()
 
@@ -89,7 +101,8 @@ FocusScope {
     Flickable {
         id: flick
         anchors.fill: parent
-        contentHeight: body.implicitHeight + 96
+        anchors.bottomMargin: 80
+        contentHeight: body.implicitHeight + 76
         clip: true
         boundsBehavior: Flickable.StopAtBounds
 
@@ -196,7 +209,7 @@ FocusScope {
                 visible: page.step === "key"
                 width: parent.width
                 SettingRow {
-                    label: "Clip key"
+                    label: page.status.hotkey ? "Active clip key" : "Preferred clip key"
                     note: keyPicker.problem !== "" ? keyPicker.problem
                         : !page.linux ? (page.status.detail && /hotkey|key/i.test(page.status.detail) ? page.status.detail : "Click it and press the key you want.")
                         : !page.status.running ? "The recorder is not running, so the desktop cannot be asked for a key yet."
@@ -259,12 +272,8 @@ FocusScope {
                     label: "When to record"
                     note: page.cfg.capture.activation === "always"
                         ? "All the time, whatever is on screen."
-                        : page.games.count > 0
-                            ? "While a game runs. Zenith finds your games through " + page.games.from + ": " + page.games.count
-                              + (page.games.count === 1 ? " game here" : " games here") + ", like " + page.games.names.join(", ")
-                              + ". Any other game can be added in the settings."
-                            : "While a game runs. Zenith finds games through " + page.games.from
-                              + " and found none on this computer: add yours in the settings, or record always."
+                        : "May buffer your entire display during games and for 30 seconds after exit. "
+                            + (page.games.count > 0 ? "Found " + page.games.count + " games." : "No games found. Add one in Settings.")
                     Segmented {
                         options: [{ key: "game", label: "During games" }, { key: "always", label: "Always" }]
                         value: page.cfg.capture.activation
@@ -286,22 +295,32 @@ FocusScope {
                 }
                 SettingRow {
                     label: "Game sound"
-                    note: "Everything the game plays, on its own track."
-                    Toggle { on: page.cfg.audio.game; onToggled: on => page.set("audio", "game", on) }
+                    note: "Records other apps playing on this output too."
+                    Toggle { Accessible.name: "Game sound"; on: page.cfg.audio.game; onToggled: on => page.set("audio", "game", on) }
                 }
                 SettingRow {
-                    label: "Voice chat"
-                    note: "Discord and the other voice apps, on a track of their own, so they can be turned down or muted afterwards."
-                    Toggle { on: page.cfg.audio.chat; onToggled: on => page.set("audio", "chat", on) }
+                    label: "Separate voice chat"
+                    note: page.cfg.audio.chat ? "Splits detected voice apps. Check the mix before sharing." : "Voices on the selected output stay in game sound when it is on."
+                    Toggle { Accessible.name: "Separate voice chat"; on: page.cfg.audio.chat; onToggled: on => page.set("audio", "chat", on) }
                 }
                 SettingRow {
                     label: "Your microphone"
                     note: "Your own voice, on its own track. Off if you would rather it was never in a clip."
-                    Toggle { on: page.cfg.audio.microphone; onToggled: on => page.set("audio", "microphone", on) }
+                    Toggle { Accessible.name: "Your microphone"; on: page.cfg.audio.microphone; onToggled: on => page.set("audio", "microphone", on) }
                 }
             }
 
-            Row {
+        }
+    }
+    Rectangle {
+        width: parent.width
+        height: 80
+        color: Theme.bg
+        anchors.bottom: parent.bottom
+        Rectangle { width: parent.width; height: 1; color: Theme.line }
+        Row {
+                anchors.verticalCenter: parent.verticalCenter
+                x: body.x
                 spacing: 10
                 Btn {
                     visible: page.at > 0
@@ -314,9 +333,35 @@ FocusScope {
                     implicitHeight: 42
                     text: page.step === "checking" ? "Skip the check"
                         : page.step === "ready" && checks.report.worst === "problem" ? "Continue anyway"
-                        : page.at === page.steps.length - 1 ? "Open my clips"
+                        : page.at === page.steps.length - 1 ? (page.needsConsent ? "Allow recording" : "Open my clips")
                         : "Continue"
                     onClicked: page.step === "checking" ? page.decided = true : page.next()
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: page.step === "record"
+                    text: "Game audio " + (page.cfg.audio.game ? "on" : "off")
+                        + "  ·  Chat track " + (page.cfg.audio.chat ? "on" : "off")
+                        + "\nMicrophone " + (page.cfg.audio.microphone ? "on" : "off")
+                    color: page.cfg.audio.microphone ? Theme.warnWords : Theme.textDim
+                    font.family: Theme.family
+                    font.pixelSize: Theme.small
+                    lineHeight: 1.3
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+                Btn {
+                    visible: page.step === "record" && flick.contentHeight > flick.height + 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: flick.atYEnd ? "Review capture" : "Review audio"
+                    onClicked: page.reviewOptions()
+                }
+                Btn {
+                    visible: page.step === "record" && page.needsConsent
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Not now"
+                    tip: "Open the library without recording. Finish setup later in Settings."
+                    onClicked: if (page.flush()) { page.closed() }
                 }
                 Btn {
                     visible: page.step === "ready"
@@ -328,4 +373,3 @@ FocusScope {
             }
         }
     }
-}

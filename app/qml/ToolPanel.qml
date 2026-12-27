@@ -9,10 +9,15 @@ import Zenith
 Item {
     id: panel
     property var entry: null
+    // A rename through this window does not change SQLite data_version.
+    // Bind the open row to the same committed title as the editor.
+    required property string currentTitle
+    readonly property alias feedView: feed
     // The editor's state, for whether anything is changed.
     property var edit: null
 
     signal say(string message)
+    signal copyOriginal()
     // The frame that is showing is to be kept as a picture.
     signal frameWanted()
     // Another clip is to be opened in this one's place.
@@ -22,9 +27,31 @@ Item {
     property bool favorite: entry ? !!entry.favorite : false
     // The library's clips, newest first.
     property var clips: []
-    Component.onCompleted: clips = JSON.parse(Library.clips("{}"))
+    property var version: -1
+    function refresh() {
+        version = Library.dataVersion()
+        Library.listAsync("{}", -1)
+    }
+    Component.onCompleted: refresh()
+    Timer {
+        interval: 4000
+        running: panel.visible
+        repeat: true
+        onTriggered: if (panel.version !== Library.dataVersion()) { panel.refresh() }
+    }
+    Connections {
+        target: Library
+        function onListed(serial, text) {
+            if (serial !== -1) { return }
+            const list = JSON.parse(text)
+            if (list.error) { panel.say(list.error) } else { panel.clips = list }
+        }
+    }
 
     // A tall panel has room: its lines, words and buttons are bigger.
+    // With a result visible at the minimum window size, replace the
+    // facts card by one line so the clip list still has room to scroll.
+    readonly property bool compact: height < 390
     readonly property bool tall: height >= 620
     readonly property int row: tall ? 40 : 30
     readonly property int pad: 14
@@ -34,14 +61,28 @@ Item {
     Column {
         id: own
         width: parent.width
-        PanelTitle { text: "Clip" }
-        Item { width: 1; height: 10 }
+        PanelTitle { visible: !panel.compact; text: "Clip" }
+        Item { visible: !panel.compact; width: 1; height: 10 }
+        Text {
+            visible: panel.compact
+            x: panel.pad
+            width: parent.width - 2 * panel.pad
+            height: 26
+            verticalAlignment: Text.AlignVCenter
+            color: Theme.textDim
+            font.family: Theme.family
+            font.pixelSize: Theme.small
+            elide: Text.ElideRight
+            text: panel.entry ? panel.entry.width + "×" + panel.entry.height + "  ·  " + Math.round(panel.entry.fps)
+                + " fps  ·  " + Theme.timecode(panel.entry.seconds) + "  ·  " + Theme.size(panel.entry.bytes) : ""
+        }
         // What it is, on a card as a group of settings is. The game and
         // the day are over the picture already, and what is kept is
         // beside the playhead's time.
         Rectangle {
             x: panel.pad
             width: parent.width - 2 * panel.pad
+            visible: !panel.compact
             height: facts.height
             radius: Theme.radiusLarge
             color: Theme.surface
@@ -98,14 +139,17 @@ Item {
                     icon: "star"
                     text: panel.favorite ? "Favourite ✓" : "Favourite"
                     tip: panel.favorite ? "Take it out of the favourites" : "Keep it among the favourites"
-                    onClicked: { panel.favorite = !panel.favorite; Library.setFavorite(panel.entry.id, panel.favorite) }
+                    onClicked: {
+                        const error = Library.setFavorite(panel.entry.id, !panel.favorite)
+                        if (error) { panel.say(error) } else { panel.favorite = !panel.favorite }
+                    }
                 }
                 Act { icon: "camera"; text: "Save frame"; tip: "Keep the frame that is showing as a PNG, beside the clip and on the clipboard"; onClicked: panel.frameWanted() }
-                Act { icon: "copy"; text: "Copy file"; tip: "Copy the clip as recorded, to paste as a file"; onClicked: { Library.copyToClipboard(panel.entry.path); panel.say("Copied the clip as recorded.") } }
+                Act { icon: "copy"; text: "Copy original"; tip: "Includes removed footage and original audio"; onClicked: panel.copyOriginal() }
                 Act { icon: "folder"; text: "Show folder"; tip: "Show its folder"; onClicked: Qt.openUrlExternally(Library.fileUrl(panel.entry.path.replace(/[\\/][^\\/]*$/, ""))) }
             }
         }
-        PanelTitle { text: "Library" }
+        PanelTitle { text: "Library"; height: panel.compact ? 38 : implicitHeight }
         Item { width: 1; height: 8 }
     }
 
@@ -120,11 +164,13 @@ Item {
         model: panel.clips
         readonly property int here: panel.entry ? panel.clips.findIndex(c => c.id === panel.entry.id) : -1
         onHereChanged: if (here >= 0) { positionViewAtIndex(here, ListView.Center) }
+        onHeightChanged: if (here >= 0 && !moving) { positionViewAtIndex(here, ListView.Contain) }
         delegate: Rectangle {
             id: other
             required property var modelData
             required property int index
             readonly property bool on: index === feed.here
+            readonly property string displayTitle: on ? panel.currentTitle : modelData.title
             property string thumb: ""
             x: 8
             width: feed.width - 16
@@ -139,14 +185,24 @@ Item {
                 function onThumbnailReady(path, file) { if (path === other.modelData.path) { other.thumb = file } }
             }
             activeFocusOnTab: true
+            onActiveFocusChanged: if (activeFocus) { feed.positionViewAtIndex(index, ListView.Contain) }
             Keys.onPressed: event => {
+                if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                    const next = index + (event.key === Qt.Key_Up ? -1 : 1)
+                    if (next >= 0 && next < feed.count) {
+                        feed.currentIndex = next
+                        feed.currentItem.forceActiveFocus()
+                    }
+                    event.accepted = true
+                    return
+                }
                 if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                     if (!other.on) { panel.clipWanted(other.modelData) }
                     event.accepted = true
                 }
             }
             Accessible.role: Accessible.ListItem
-            Accessible.name: modelData.title + ", " + modelData.game + ", " + Theme.duration(modelData.seconds) + (on ? ", open" : "")
+            Accessible.name: displayTitle + ", " + modelData.game + ", " + Theme.duration(modelData.seconds) + (on ? ", open" : "")
             Accessible.onPressAction: if (!other.on) { panel.clipWanted(other.modelData) }
             Rectangle { visible: other.on; width: 3; height: 18; radius: 2; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
             MouseArea {
@@ -184,7 +240,7 @@ Item {
                 Text {
                     width: parent.width
                     elide: Text.ElideRight
-                    text: other.modelData.title
+                    text: other.displayTitle
                     textFormat: Text.PlainText
                     color: other.on ? Theme.text : Theme.textDim
                     font.family: Theme.family

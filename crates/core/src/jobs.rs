@@ -52,16 +52,25 @@ impl<J: Clone + Eq + Hash> Jobs<J> {
     /// waiting behind it. A job a worker has begun is finished. Returns how
     /// many were taken back.
     pub fn withdraw(&mut self, unwanted: impl Fn(&J) -> bool) -> usize {
-        let before = self.rest.len();
-        let pending = &mut self.pending;
-        self.rest.retain(|job| {
+        Self::withdraw_from(&mut self.rest, &mut self.pending, unwanted)
+    }
+
+    /// Cancel queued work for an editor that was closed or replaced. A
+    /// running job still owns its pending slot until it reports completion.
+    pub fn withdraw_urgent(&mut self, unwanted: impl Fn(&J) -> bool) -> usize {
+        Self::withdraw_from(&mut self.urgent, &mut self.pending, unwanted)
+    }
+
+    fn withdraw_from(line: &mut VecDeque<J>, pending: &mut HashSet<J>, unwanted: impl Fn(&J) -> bool) -> usize {
+        let before = line.len();
+        line.retain(|job| {
             let drop = unwanted(job);
             if drop {
                 pending.remove(job);
             }
             !drop
         });
-        before - self.rest.len()
+        before - line.len()
     }
 
     /// The next job for a worker. It stays pending while it is made, so a
@@ -141,6 +150,23 @@ mod tests {
         jobs.done_at("thumb b", true, after(100));
         jobs.done_at("thumb c", true, after(200));
         assert_eq!(jobs.failed.len(), 1);
+    }
+
+    #[test]
+    fn replacing_an_editor_drops_waiting_work_and_shares_in_flight_batches() {
+        let mut jobs = Jobs::default();
+        assert!(jobs.ask("thumb", false));
+        assert!(jobs.ask("A waves", true));
+        assert_eq!(jobs.take(), Some("A waves"));
+        assert!(jobs.ask("A strip", true));
+        assert_eq!(jobs.withdraw_urgent(|j| j.starts_with('A')), 1);
+        assert!(!jobs.ask("A waves", true));
+        assert!(jobs.ask("B waves", true));
+        assert_eq!(jobs.take(), Some("B waves"));
+        jobs.done("A waves", true);
+        assert!(!jobs.ask("A waves", true), "failed batch has one cooldown");
+        assert_eq!(jobs.take(), Some("thumb"));
+        assert!(jobs.ask("A strip", true));
     }
 
     #[test]

@@ -54,7 +54,7 @@ Rectangle {
         Act { icon: "star"; label: bar.allFavorite ? "Unfavourite" : "Favourite"; onClicked: bar.favorite() }
         Act { icon: "tag"; label: "Tag"; onClicked: bar.tag() }
         Act { icon: "move"; label: "Move"; onClicked: bar.move() }
-        Act { icon: "copy"; label: "Copy"; onClicked: bar.copy() }
+        Act { icon: "copy"; label: "Copy originals"; onClicked: bar.copy() }
         Act { icon: "trash"; label: "Trash"; onClicked: bar.trash() }
         IconButton {
             anchors.verticalCenter: parent.verticalCenter

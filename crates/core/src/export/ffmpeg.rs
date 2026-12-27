@@ -122,7 +122,14 @@ pub fn graph(edit: &Edit, sound: Option<Sound>, picture: &Picture) -> (String, V
         }
     }
     let labels: Vec<String> = (0..outs).map(|j| format!("[ao{j}]")).collect();
-    g += &format!("{joined}concat=n={n}:v=1:a={outs}[vc]{};", labels.concat());
+    let merged: String = (0..outs).map(|j| format!("[joined{j}]")).collect();
+    g += &format!("{joined}concat=n={n}:v=1:a={outs}[vc]{merged};");
+    // concat pads intermediate stretches only. A shorter source track or
+    // negative sync offset must leave silence through the final video frame.
+    let length = secs(edit.kept());
+    for (j, label) in labels.iter().enumerate() {
+        g += &format!("[joined{j}]apad=whole_dur={length},atrim=duration={length}{label};");
+    }
     match picture {
         Picture::Fit(p) => g += &format!("[vc]scale={}:{}:flags=lanczos,fps={:.3},format=yuv420p[vo]", p.width, p.height, p.fps),
         // The encoder takes even sides only; a clip made elsewhere may have odd ones.
@@ -138,12 +145,14 @@ fn inputs(job: &Job, with_sound: bool) -> Vec<String> {
     let file = job.input.to_string_lossy().into_owned();
     let mut v = Vec::new();
     for s in &job.edit.segments {
+        v.extend(crate::media::FILES_ONLY.map(String::from));
         v.extend(["-ss".into(), secs(s.start), "-t".into(), secs(s.len()), "-i".into(), file.clone()]);
     }
     if with_sound && job.edit.audio_offset_ms != 0 {
         for s in &job.edit.segments {
             let (from, len, _) = shifted(s.start, s.len(), job.edit.audio_offset_ms);
             // The picture of these is not used; only their sound is read.
+            v.extend(crate::media::FILES_ONLY.map(String::from));
             v.extend(["-vn".into(), "-ss".into(), secs(from), "-t".into(), secs(len.max(0.001)), "-i".into(), file.clone()]);
         }
     }
@@ -278,18 +287,6 @@ fn run_one(args: &[String], cancel: &AtomicBool, mut on_seconds: impl FnMut(f64)
     Ok(())
 }
 
-/// The files beside a pass log that the encoder makes.
-fn passlog_files(passlog: &Path) -> Vec<PathBuf> {
-    ["-0.log", "-0.log.mbtree", "-0.log.temp", "-0.log.mbtree.temp"]
-        .iter()
-        .map(|end| {
-            let mut name = passlog.as_os_str().to_owned();
-            name.push(end);
-            PathBuf::from(name)
-        })
-        .collect()
-}
-
 /// Encode into `partial` until it is under the limit, or the tries run out.
 fn attempts(
     job: &Job,
@@ -348,24 +345,56 @@ fn forward_only(mut progress: impl FnMut(f64)) -> impl FnMut(f64) {
 /// is under; what is left at `job.output` is always a finished file under
 /// the limit, or nothing.
 pub fn run(job: &Job, limit: Option<u64>, cancel: &AtomicBool, progress: impl FnMut(f64)) -> Result<u64, ExportError> {
+    render(job, limit, cancel, progress, false).map(|output| output.bytes)
+}
+
+/// The UI must copy the actual final name, including any collision suffix.
+pub fn run_named(job: &Job, limit: Option<u64>, cancel: &AtomicBool, progress: impl FnMut(f64)) -> Result<(PathBuf, u64), ExportError> {
+    run_identified(job, limit, cancel, progress).map(|output| (output.path, output.bytes))
+}
+
+/// Remember the private render's identity before anyone can reuse its
+/// published name. Check it again each time a share action starts.
+pub struct PublishedExport {
+    pub path: PathBuf,
+    pub bytes: u64,
+    stamp: String,
+    sample: Vec<u8>,
+}
+
+impl PublishedExport {
+    pub fn current(&self) -> bool {
+        let path = &self.path;
+        crate::library::db::stamp(path).as_ref() == Some(&self.stamp)
+            && crate::library::db::sample(path).as_ref() == Some(&self.sample)
+            && crate::library::db::stamp(path).as_ref() == Some(&self.stamp)
+    }
+}
+
+pub fn run_identified(job: &Job, limit: Option<u64>, cancel: &AtomicBool, progress: impl FnMut(f64)) -> Result<PublishedExport, ExportError> {
+    render(job, limit, cancel, progress, true)
+}
+
+fn render(job: &Job, limit: Option<u64>, cancel: &AtomicBool, progress: impl FnMut(f64), numbered: bool) -> Result<PublishedExport, ExportError> {
     let mut progress = forward_only(progress);
-    if let Some(dir) = job.output.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written beside the result and renamed when done: a half-made file is
-    // never at the result's name. The names are this process's and this
-    // call's own, so two exports to one name do not write each other's files.
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let own = format!("{}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed));
-    let partial = job.output.with_extension(format!("{own}.part.mp4"));
-    let passlog = job.output.with_extension(format!("{own}.passlog"));
-    let made = attempts(job, &partial, &passlog, limit, cancel, &mut progress)
-        .and_then(|bytes| std::fs::rename(&partial, &job.output).map(|_| bytes).map_err(ExportError::from));
-    // Whatever happened, nothing of the making is left behind.
-    let _ = std::fs::remove_file(&partial);
-    for file in passlog_files(&passlog) {
-        let _ = std::fs::remove_file(file);
-    }
+    let dir = job.output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let work = tempfile::Builder::new().prefix(".zenith-render-").tempdir_in(dir)?;
+    let partial = work.path().join("clip.part.mp4");
+    let passlog = work.path().join("passlog");
+    let made = attempts(job, &partial, &passlog, limit, cancel, &mut progress).and_then(|bytes| {
+        if cancel.load(Ordering::Relaxed) { return Err(ExportError::Cancelled); }
+        let unavailable = || std::io::Error::other("Could not verify the rendered file.");
+        let stamp = crate::library::db::stamp(&partial).ok_or_else(unavailable)?;
+        let sample = crate::library::db::sample(&partial).ok_or_else(unavailable)?;
+        let name = if numbered {
+            crate::library::publish(&partial, &job.output)?
+        } else {
+            crate::library::rename_new(&partial, &job.output)?;
+            job.output.clone()
+        };
+        Ok(PublishedExport { path: name, bytes, stamp, sample })
+    });
     if made.is_ok() {
         progress(1.0);
     }
@@ -390,7 +419,7 @@ mod tests {
         assert_eq!(labels, ["[ao0]"]);
         assert!(g.contains("[0:a:0]volume=1.000[m0_0];"), "{g}");
         assert!(g.contains("[m0_0][m0_1][m0_2]amix=inputs=3:normalize=0:duration=longest,alimiter=level=0:limit=0.98[a0];"), "{g}");
-        assert!(g.contains("[0:v][a0]concat=n=1:v=1:a=1[vc][ao0];"), "{g}");
+        assert!(g.contains("[0:v][a0]concat=n=1:v=1:a=1[vc][joined0];"), "{g}");
         assert!(g.ends_with("[vc]scale=1280:720:flags=lanczos,fps=30.000,format=yuv420p[vo]"), "{g}");
     }
 
@@ -419,8 +448,8 @@ mod tests {
         let cmds = commands(&j, Path::new("/c/log"));
         assert_eq!(cmds.len(), 2);
         let second = cmds[1].join(" ");
-        assert!(second.contains("-ss 0.000 -t 10.000 -i /c/in.mp4 -ss 20.000 -t 40.000 -i /c/in.mp4"), "{second}");
-        assert!(second.contains("[0:v][t0_0][t0_1][1:v][t1_0][t1_1]concat=n=2:v=1:a=2[vc][ao0][ao1];"), "{second}");
+        assert!(second.contains("-ss 0.000 -t 10.000 -i /c/in.mp4 -protocol_whitelist file -ss 20.000 -t 40.000 -i /c/in.mp4"), "{second}");
+        assert!(second.contains("[0:v][t0_0][t0_1][1:v][t1_0][t1_1]concat=n=2:v=1:a=2[vc][joined0][joined1];"), "{second}");
         assert!(second.contains("-map [vo] -map [ao0] -map [ao1]"), "{second}");
         assert!(second.contains("-pass:v 2") && second.contains("-b:v 2000k") && second.ends_with("-movflags +faststart /c/out.mp4"));
         let first = cmds[0].join(" ");
@@ -438,14 +467,14 @@ mod tests {
         // Later by 250 ms: the sound for 0 s is silence, for 20 s it is what the file has at 19.75 s.
         e.set_audio_offset(250);
         let cmd = commands(&job(e.clone(), Picture::Full, Sound::Mixed), Path::new("/c/log"))[0].join(" ");
-        assert!(cmd.contains("-ss 20.000 -t 40.000 -i /c/in.mp4 -vn -ss 0.000 -t 9.750 -i /c/in.mp4 -vn -ss 19.750 -t 40.000 -i /c/in.mp4"), "{cmd}");
+        assert!(cmd.contains("-ss 20.000 -t 40.000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 0.000 -t 9.750 -i /c/in.mp4 -protocol_whitelist file -vn -ss 19.750 -t 40.000 -i /c/in.mp4"), "{cmd}");
         assert!(cmd.contains("[2:a:0]adelay=250:all=1,volume=1.000[a0];[3:a:0]volume=1.000[a1];"), "{cmd}");
-        assert!(cmd.contains("[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[vc][ao0];"), "{cmd}");
+        assert!(cmd.contains("[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[vc][joined0];"), "{cmd}");
         // Earlier: read from further on, with nothing put before it.
         e.set_audio_offset(-250);
         let cmds = commands(&job(e, fit(), Sound::Mixed), Path::new("/c/log"));
         let second = cmds[1].join(" ");
-        assert!(second.contains("-vn -ss 0.250 -t 10.000 -i /c/in.mp4 -vn -ss 20.250 -t 40.000 -i /c/in.mp4") && !second.contains("adelay"), "{second}");
+        assert!(second.contains("-vn -ss 0.250 -t 10.000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 20.250 -t 40.000 -i /c/in.mp4") && !second.contains("adelay"), "{second}");
         assert!(!cmds[0].join(" ").contains("-vn"), "the first pass reads no sound");
     }
 

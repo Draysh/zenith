@@ -177,6 +177,19 @@ pub fn room_to_go_on(free: Option<u64>) -> Result<(), String> {
     }
 }
 
+/// Keep the rolling window and, during a save, the exact pieces referenced
+/// by the join list. The latter must outlive even a very slow reader.
+fn maintain_ring(dir: &Path, container: ring::Container, buffer_secs: u32, pinned: &[u64], free: Option<u64>) -> Result<Vec<u64>, String> {
+    let indices = ring::indices(dir);
+    for index in ring::expired(&indices, buffer_secs) {
+        if pinned.binary_search(index).is_err() {
+            let _ = std::fs::remove_file(dir.join(ring::piece_name(*index, container)));
+        }
+    }
+    room_to_go_on(free)?;
+    Ok(indices)
+}
+
 /// Whether a clip of `bytes` fits where `free` bytes are left.
 pub fn room_for_clip(bytes: u64, free: Option<u64>) -> Result<(), String> {
     // The index and the container's own words, beside the pieces.
@@ -300,6 +313,9 @@ fn choose_video(ffmpeg: &Path, has: &Abilities, options: &Options) -> Result<Cho
 
 /// A running ffmpeg and what is known about it.
 struct Running {
+    // Older pieces can belong to a different target. Confirm a completed
+    // piece from this process before the daemon advertises its new target.
+    unconfirmed_from: Option<u64>,
     child: Child,
     started: Instant,
     /// The last lines it wrote, for when it ends.
@@ -553,7 +569,6 @@ impl Recorder {
             None => {
                 note!("{} is now {}x{} and cannot be recorded as before: choosing how to record over again", monitor.name, monitor.size.0, monitor.size.1);
                 self.choose_again()?;
-                say_way(&self.video, self.options.buffer_secs);
             }
         }
         Ok(())
@@ -591,6 +606,7 @@ impl Recorder {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        note!("buffer-state starting");
         self.look_at_the_monitor()?;
         let first = ring::next_start(&ring::indices(&self.ring));
         let args = ffmpeg::record_args(&self.video, self.tracks(), &self.ring, first, self.audio_offset_ms);
@@ -612,7 +628,8 @@ impl Recorder {
             sink.connect(pipe);
         }
         note!("ffmpeg is process {}, writing pieces from number {first}", child.id());
-        self.running = Some(Running { child, started: Instant::now(), tail });
+        say_way(&self.video, self.options.buffer_secs);
+        self.running = Some(Running { unconfirmed_from: Some(first), child, started: Instant::now(), tail });
         self.progressed = Instant::now();
         Ok(())
     }
@@ -699,7 +716,6 @@ impl Recorder {
         self.kill();
         self.video = video;
         self.target = target;
-        say_way(&self.video, self.options.buffer_secs);
         // Now, or as soon as it can be: `look_after_ffmpeg` gives up when it cannot.
         self.restart_at = Some(Instant::now());
         self.short_runs = 0;
@@ -708,6 +724,7 @@ impl Recorder {
     /// Stop ffmpeg now. Its pieces need no finishing, so it is simply killed.
     fn kill(&mut self) {
         if let Some(mut running) = self.running.take() {
+            note!("buffer-state starting");
             let _ = running.child.kill();
             let _ = running.child.wait();
         }
@@ -720,19 +737,16 @@ impl Recorder {
     /// Notice ffmpeg having ended or got stuck, and start it again when it
     /// is time. `Err` when it will not stay up.
     fn look_after_ffmpeg(&mut self) -> Result<(), String> {
-        let indices = ring::indices(&self.ring);
+        let free = if self.disk_looked.elapsed() >= DISK_EVERY {
+            self.disk_looked = Instant::now();
+            sys::free_bytes(&self.ring)
+        } else {
+            None
+        };
+        let indices = maintain_ring(&self.ring, self.video.container(), self.options.buffer_secs, &[], free)?;
         if indices.last().copied() != self.newest {
             self.newest = indices.last().copied();
             self.progressed = Instant::now();
-        }
-        for index in ring::expired(&indices, self.options.buffer_secs) {
-            let _ = std::fs::remove_file(self.ring.join(ring::piece_name(*index, self.video.container())));
-        }
-        if self.disk_looked.elapsed() >= DISK_EVERY {
-            self.disk_looked = Instant::now();
-            // Said and ended here: left to itself a full disk is an ffmpeg
-            // that ends as it starts, over and over, and says nothing clear.
-            room_to_go_on(sys::free_bytes(&self.ring))?;
         }
         self.try_better();
         // Owed more sound than is worth writing as silence (the machine
@@ -745,6 +759,14 @@ impl Recorder {
             }
             return Ok(());
         };
+        if let Some(first) = running.unconfirmed_from
+            && let [.., completed, _open] = indices.as_slice()
+            && *completed >= first
+            && std::fs::metadata(self.ring.join(ring::piece_name(*completed, self.video.container()))).is_ok_and(|m| m.len() > 0)
+        {
+            running.unconfirmed_from = None;
+            note!("buffer-state ready");
+        }
         let ran = running.started.elapsed();
         // A window that shows nothing new gives no pieces, unless this
         // ffmpeg fills in for it: no reason to wait long for it.
@@ -806,13 +828,17 @@ impl Recorder {
 
     /// The pieces of a clip saved now: wait for the piece being written to
     /// be finished, so the clip reaches up to this moment.
-    fn pieces_for_clip(&mut self) -> Vec<u64> {
+    fn pieces_for_clip(&mut self, stop: &AtomicBool) -> Vec<u64> {
         let open = ring::indices(&self.ring).last().copied();
         let began = Instant::now();
         let alive = |r: &mut Recorder| r.running.as_mut().is_some_and(|run| matches!(run.child.try_wait(), Ok(None)));
         // The piece is finished when ffmpeg has begun the next one. A dead
         // ffmpeg begins nothing: what it left is all there will be.
         while alive(self) && began.elapsed() < PIECE_WAIT && ring::indices(&self.ring).last().copied() == open {
+            if stop.load(Ordering::Relaxed) {
+                self.kill();
+                break;
+            }
             std::thread::sleep(Duration::from_millis(40));
         }
         let indices = ring::indices(&self.ring);
@@ -830,9 +856,9 @@ impl Recorder {
     }
 
     /// Write the buffer out as one MP4 and give its path.
-    fn save(&mut self) -> Result<PathBuf, String> {
+    fn save(&mut self, stop: &AtomicBool, gave_up: &mut Option<String>) -> Result<PathBuf, String> {
         let began = Instant::now();
-        let pieces = self.pieces_for_clip();
+        let pieces = self.pieces_for_clip(stop);
         let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
             return Err("nothing has been recorded yet".into());
         };
@@ -848,7 +874,25 @@ impl Recorder {
         // Written under another name and renamed: nobody sees half a clip.
         let partial = self.out_dir.join(format!("{name}.part"));
         // A long buffer is a big clip, and is given the time to be written.
-        let joined = ffmpeg::run_quietly(&self.ffmpeg, &ffmpeg::join_args(&list, &partial, self.video.encoder.codec), ffmpeg::join_limit(size));
+        // The capture and join are distinct processes. Off may arrive
+        // while the join runs for minutes. Retire only the capture now.
+        let args = ffmpeg::join_args(&list, &partial, self.video.encoder.codec);
+        let mut next_check = Instant::now();
+        let joined = ffmpeg::run_while(&self.ffmpeg.clone(), &args, ffmpeg::join_limit(size), || {
+            if self.running.is_none() { return; }
+            if stop.load(Ordering::Relaxed) {
+                self.kill();
+            } else if Instant::now() >= next_check {
+                next_check = Instant::now() + LOOK_EVERY;
+                let free = sys::free_bytes(&self.ring);
+                if let Err(why) = maintain_ring(&self.ring, container, self.options.buffer_secs, &pieces, free) {
+                    // Stop producing new segments now, but let the join
+                    // return its result before reporting the full disk.
+                    self.kill();
+                    *gave_up = Some(why);
+                }
+            }
+        });
         let _ = std::fs::remove_file(&list);
         if let Err(err) = joined {
             let _ = std::fs::remove_file(&partial);
@@ -870,11 +914,14 @@ impl Recorder {
 }
 
 /// Send each word on stdin down `words`; the end of stdin is a `Stop`.
-fn listen(words: mpsc::Sender<Word>) {
+fn listen(words: mpsc::Sender<Word>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match word(&line) {
                 Some(word) => {
+                    if word == Word::Stop {
+                        stop.store(true, Ordering::Relaxed);
+                    }
                     if words.send(word).is_err() {
                         return;
                     }
@@ -884,6 +931,7 @@ fn listen(words: mpsc::Sender<Word>) {
             }
         }
         note!("stdin ended: whoever started this recorder is gone");
+        stop.store(true, Ordering::Relaxed);
         let _ = words.send(Word::Stop);
     });
 }
@@ -926,7 +974,6 @@ pub fn run(options: Options) -> ExitCode {
         Ok(chosen) => chosen,
         Err(err) => return failed(&err),
     };
-    say_way(&video, options.buffer_secs);
     let follow = match Follow::possible(&options, &has, std::env::var("ZENITH_REC_CAPTURE").ok().as_deref()) {
         Ok(rules) => {
             let keeps_flowing = ffmpeg::capture_keeps_flowing(&ffmpeg);
@@ -997,10 +1044,11 @@ pub fn run(options: Options) -> ExitCode {
         progressed: Instant::now(),
     };
     let (words_in, words) = mpsc::channel();
-    listen(words_in);
+    listen(words_in, stop.clone());
     let mut code = ExitCode::SUCCESS;
     let mut gave_up = None;
     if recorder.waiting.is_some() {
+        note!("buffer-state waiting");
         note!("nothing is recorded until the game's window is on screen (for {} s at most)", WINDOW_WAIT.as_secs());
     }
     // Waiting, there is no ffmpeg yet: `follow_game` starts it.
@@ -1014,7 +1062,7 @@ pub fn run(options: Options) -> ExitCode {
                     // The one thing ever written to stdout is the answer to
                     // a `save`: the clip's path, which the daemon reads as
                     // the clip, or why there is none.
-                    let answer = match recorder.save() {
+                    let answer = match recorder.save(&stop, &mut gave_up) {
                         Ok(path) => path.display().to_string(),
                         Err(err) => {
                             note!("save failed: {err}");
@@ -1024,6 +1072,11 @@ pub fn run(options: Options) -> ExitCode {
                     let mut stdout = std::io::stdout().lock();
                     let _ = writeln!(stdout, "{answer}");
                     let _ = stdout.flush();
+                    if let Some(why) = &gave_up {
+                        code = failed(why);
+                        break;
+                    }
+                    if stop.load(Ordering::Relaxed) { break; }
                 }
                 Ok(Word::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1118,6 +1171,21 @@ mod tests {
         assert!(err.starts_with(NO_ROOM) && err.contains("the most one may"), "{err}");
         // The longest buffer the app offers, at a bitrate above any it sets.
         assert_eq!(room_to_begin(ring_bytes(150_000, 3, 600), Some(u64::MAX)), Ok(()));
+    }
+
+    #[test]
+    fn a_join_preserves_its_segments_and_detects_a_full_disk() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let container = ring::Container::MpegTs;
+        for i in 0..15 {
+            std::fs::write(dir.join(ring::piece_name(i, container)), b"segment").unwrap();
+        }
+        let err = maintain_ring(dir, container, 2, &[1, 2], Some(LEAST_ROOM - 1)).unwrap_err();
+        assert!(err.starts_with(NO_ROOM));
+        assert_eq!(ring::indices(dir), [1, 2, 10, 11, 12, 13, 14]);
+        maintain_ring(dir, container, 2, &[], Some(LEAST_ROOM)).unwrap();
+        assert_eq!(ring::indices(dir), [10, 11, 12, 13, 14]);
     }
 
     #[test]

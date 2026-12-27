@@ -93,6 +93,11 @@ pub fn headline(status: &Status) -> String {
     match (status.state.as_str(), &status.game) {
         ("capturing" | "saving", Some(game)) => format!("Capturing {game}"),
         ("capturing" | "saving", None) => "Capturing".into(),
+        ("consent", _) => "Open Zenith to finish setup".into(),
+        ("checking", _) => "Checking capture devices".into(),
+        ("waiting", _) => "Waiting for a game window".into(),
+        ("starting", _) => "Starting capture".into(),
+        ("stopping", _) => "Finishing save and stopping capture".into(),
         ("restarting", _) => "Restarting the recorder".into(),
         ("failed", _) => format!("Capture failed: {}", status.detail.as_deref().unwrap_or("the recorder stopped")),
         _ if status.forced == Some(false) => "Capture is off".into(),
@@ -282,6 +287,7 @@ mod tests {
         for (status, says) in [
             (status("capturing", Some("STRAFE"), None, None), "Capturing STRAFE"),
             (status("saving", Some("STRAFE"), None, None), "Capturing STRAFE"),
+            (status("stopping", None, Some(false), None), "Finishing save and stopping capture"),
             (status("capturing", None, Some(true), None), "Capturing"),
             (status("idle", None, None, None), "Waiting for a game"),
             (status("idle", None, Some(false), None), "Capture is off"),
@@ -347,6 +353,7 @@ mod tests {
         };
         assert_eq!(save_enabled("capturing"), Some(true));
         assert_eq!(save_enabled("saving"), Some(true));
+        assert_eq!(save_enabled("stopping"), Some(false));
         assert_eq!(save_enabled("idle"), Some(false));
         assert_eq!(save_enabled("failed"), Some(false));
     }

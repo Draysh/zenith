@@ -8,7 +8,11 @@ Rectangle {
     id: field
     property string value: ""
     property alias text: input.text
+    property string fieldName: placeholder
     property string placeholder: ""
+    property bool elideWhenIdle: false
+    readonly property bool editing: input.activeFocus
+    readonly property bool truncated: input.contentWidth > input.width
     signal committed(string text)
     // Enter was pressed in it (after `committed`).
     signal entered()
@@ -26,20 +30,32 @@ Rectangle {
     onValueChanged: if (!input.activeFocus) { input.text = value }
     Component.onCompleted: input.text = value
 
+    Text {
+        anchors.fill: input
+        visible: field.elideWhenIdle && !field.editing && field.truncated
+        text: input.text
+        font: input.font
+        textFormat: Text.PlainText
+        color: Theme.text
+        elide: Text.ElideMiddle
+        verticalAlignment: Text.AlignVCenter
+        Accessible.ignored: true
+    }
+
     TextInput {
         id: input
         anchors.fill: parent
         anchors.leftMargin: 12
         anchors.rightMargin: 12
         verticalAlignment: TextInput.AlignVCenter
-        color: Theme.text
+        color: field.elideWhenIdle && !activeFocus && field.truncated ? "transparent" : Theme.text
         selectionColor: Theme.action
         selectedTextColor: Theme.actionInk
         selectByMouse: true
         clip: true
         font.family: Theme.family
         font.pixelSize: Theme.body
-        Accessible.name: field.placeholder
+        Accessible.name: field.fieldName
         onAccepted: field.entered()
         onEditingFinished: {
             field.committed(text)

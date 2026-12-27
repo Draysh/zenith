@@ -9,15 +9,34 @@
 # "save" with the line that says the clip could not be written), or unset
 # (work).
 out=""
+wait_for_game=no
 [ "$1" = --list-capture-options ] && { echo "DP-1|2560x1440"; echo "portal"; exit 0; }
 [ "$1" = --list-audio-devices ] && { echo "default_output|Default output"; echo "default_input|Default input"; exit 0; }
 echo "$@" > "${FAKE_GSR_ARGS:-/dev/null}"
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift ;;
+        -wait-for-game) wait_for_game="$2"; shift ;;
     esac
     shift
 done
+if [ "$FAKE_GSR_MODE" = wait-rule ] && [ "$wait_for_game" = yes ]; then
+    echo "buffer-state waiting" >&2
+    read -r order
+    exit 0
+fi
+if [ "$FAKE_GSR_MODE" = waiting ]; then
+    echo "buffer-state waiting" >&2
+    while [ ! -f "$FAKE_GSR_ARGS.window" ]; do sleep 0.05; done
+    echo "buffer-state starting" >&2
+    echo "recording with the game's window at 60 fps" >&2
+    while [ ! -f "$FAKE_GSR_ARGS.frames" ]; do sleep 0.05; done
+    echo "buffer-state ready" >&2
+    while [ ! -f "$FAKE_GSR_ARGS.minimized" ]; do sleep 0.05; done
+    echo "buffer-state starting" >&2
+    echo "recording with ddagrab at 60 fps" >&2
+fi
+echo "buffer-state ready" >&2
 trap '' USR1 INT TERM
 n=0
 while IFS= read -r line; do

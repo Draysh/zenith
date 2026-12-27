@@ -41,6 +41,22 @@ pub struct Clip {
     pub notes: String,
 }
 
+/// The values displayed when the details form was opened.
+#[derive(serde::Deserialize)]
+pub struct Details {
+    pub id: i64,
+    pub path: PathBuf,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub notes: String,
+}
+
+impl From<&Clip> for Details {
+    fn from(c: &Clip) -> Self {
+        Self { id: c.id, path: c.path.clone(), title: c.title.clone(), tags: c.tags.clone(), notes: c.notes.clone() }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Order {
     #[default]
@@ -128,12 +144,13 @@ fn keep_a_copy_before_moving_up(db: &Connection, file: &Path) {
         return;
     }
     let copy = file.with_extension(format!("v{}.db", version.max(1)));
-    let _ = std::fs::remove_file(&copy);
+    if copy.exists() { return; }
     let _ = db.execute("VACUUM INTO ?1", [copy.to_string_lossy()]);
 }
 
 pub struct Library {
     db: Connection,
+    last_scan: std::cell::RefCell<Option<Scan>>,
     /// Files a probe refused, with the size and time they had then: they
     /// are not read again until they change.
     refused: std::cell::RefCell<std::collections::HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>>,
@@ -142,9 +159,26 @@ pub struct Library {
     unread: Option<PathBuf>,
 }
 
+/// Directory changes announce additions, removals and renames. In-place
+/// writes can leave the directory unchanged, so reconcile periodically too.
+struct Scan {
+    identity: String,
+    folders: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    at: std::time::Instant,
+}
+
+impl Scan {
+    fn current(&self, dir: &Path) -> bool {
+        self.at.elapsed() < std::time::Duration::from_secs(60)
+            && self.folders.first().is_some_and(|(path, _)| path == dir)
+            && root_identity(dir).is_ok_and(|id| id == self.identity)
+            && self.folders.iter().all(|(path, saved)| saved.is_some() && *saved == path.metadata().and_then(|m| m.modified()).ok())
+    }
+}
+
 /// The layout of the index. An older index is moved up to it when it is
 /// opened, one step at a time, keeping every row.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The index as version 1 had it (Zenith 0.1 to 0.5). It stays as it was:
 /// a new index is made this way and then moved up like any other, so there
@@ -207,6 +241,27 @@ fn migrate(db: &Connection) -> Result<i64> {
     for step in STEPS.iter().skip((version - 1) as usize) {
         all.execute_batch(step)?;
     }
+    if version < 3 {
+        // Preserve IDs during migration, including imports from older daemons.
+        // AUTOINCREMENT prevents the next insert from reusing a deleted ID.
+        all.execute_batch("ALTER TABLE clips RENAME TO old_clips;
+            DROP INDEX IF EXISTS clips_by_time;
+            DROP INDEX IF EXISTS clips_by_game;")?;
+        all.execute_batch(&SCHEMA_V1.replace("INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT"))?;
+        all.execute_batch(STEPS[0])?;
+        all.execute_batch("INSERT INTO clips SELECT * FROM old_clips;
+            DROP TABLE old_clips;
+            ALTER TABLE clips ADD COLUMN stamp TEXT;
+            ALTER TABLE clips ADD COLUMN sample BLOB;
+            ALTER TABLE clips ADD COLUMN claimed_at INTEGER;
+            UPDATE clips SET tracks=(SELECT json_group_array('unknown') FROM json_each(clips.tracks))
+              WHERE CASE WHEN json_valid(tracks) THEN json_array_length(tracks)>3 ELSE 0 END;
+            CREATE TABLE replaced_clips AS SELECT * FROM clips WHERE 0;")?;
+    }
+    if version < 4 {
+        all.execute_batch("CREATE TABLE library_roots(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
+                           CREATE INDEX clips_by_trash ON clips(trashed_at) WHERE trashed_at IS NOT NULL;")?;
+    }
     if version < SCHEMA_VERSION {
         all.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -237,14 +292,63 @@ fn matches(clip: &Clip, words: &[String]) -> bool {
     })
 }
 
-/// The tracks a clip most likely has when nothing recorded which they are.
+/// A stream count tells us nothing about the sources behind it.
 pub fn guess_tracks(count: u32) -> Vec<Track> {
-    match count {
-        0 => vec![],
-        1 => vec![Track::Game],
-        2 => vec![Track::Game, Track::Microphone],
-        n => [Track::Game, Track::Chat, Track::Microphone].into_iter().cycle().take(n as usize).collect(),
+    vec![Track::Unknown; count as usize]
+}
+
+// Stable across a rename, cheap enough to check on every refresh.
+pub fn stamp(path: &Path) -> Option<String> {
+    let m = path.metadata().ok()?;
+    let time = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos());
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let file = time(m.created().ok()?)?.to_string();
+    Some(format!("{file}:{}:{}", m.len(), time(m.modified().ok()?)?))
+}
+
+/// Corroborate moves with a bounded sample. Never infer identity from length.
+pub(crate) fn sample(path: &Path) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; len.min(4096) as usize];
+    for offset in [0, len.saturating_sub(4096) / 2, len.saturating_sub(4096)] {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        hash.update(&buf);
     }
+    Some(hash.finalize().to_vec())
+}
+
+// A mount point can still be readable after the volume goes away. Directory
+// timestamps for modification change on every save, so never use them here.
+fn root_identity(dir: &Path) -> std::io::Result<String> {
+    let m = dir.metadata()?;
+    if !m.is_dir() { return Err(std::io::Error::other("The library path is not a folder.")); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!("{}:{}", m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(format!("{:?}", m.created()?))
+    }
+}
+
+fn offline(dir: &Path) -> LibraryError {
+    std::io::Error::other(format!("The original library at {} is unavailable. Reconnect it or choose a different folder in Settings.", dir.display())).into()
+}
+
+fn changed(count: usize) -> Result<()> {
+    if count == 1 { Ok(()) } else { Err(LibraryError::Missing) }
 }
 
 fn clip(row: &rusqlite::Row) -> rusqlite::Result<Clip> {
@@ -292,10 +396,22 @@ impl Library {
 
     fn with(db: Connection, unread: Option<PathBuf>) -> Result<Self> {
         // The daemon writes while the app reads.
-        db.pragma_update(None, "journal_mode", "WAL")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Simultaneous first opens can both hold read locks while switching
+        // to WAL. SQLite returns BUSY immediately in that case, bypassing
+        // the busy handler. Drop the statement and give the other opener time.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match db.pragma_update(None, "journal_mode", "WAL") {
+                Ok(()) => break,
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         migrate(&db)?;
-        Ok(Self { db, refused: Default::default(), unread })
+        Ok(Self { db, refused: Default::default(), last_scan: Default::default(), unread })
     }
 
     /// Called before a clip's edit or tags are written over. What is kept
@@ -320,35 +436,242 @@ impl Library {
         }
     }
 
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.db.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    fn known_root(&self, dir: &Path) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT identity FROM library_roots WHERE path=?1",
+            [dir.to_string_lossy()], |r| r.get(0)).optional()?)
+    }
+
+    // Choosing an existing path does not mean the underlying drive is back.
+    pub fn select_root(&self, dir: &Path) -> Result<()> {
+        self.select_root_with(dir, || Ok(()))
+    }
+
+    /// Keep a new root binding only if Settings can persist the change.
+    pub fn select_root_with(&self, dir: &Path, save: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
+        let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        self.prepare_root(dir)?;
+        save()?;
+        all.commit()?;
+        Ok(())
+    }
+
+    /// Cover nested roots too. A connected parent cannot vouch for a
+    /// mount below it, even when the mount point has substitute files.
+    fn root_states(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut roots = self.db.prepare("SELECT path,identity FROM library_roots")?;
+        let bindings = roots.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, String>(1)?)))?;
+        let (mut online, mut offline) = (Vec::new(), Vec::new());
+        for binding in bindings {
+            let (path, id) = binding?;
+            if root_identity(&path).ok() == Some(id) {
+                online.push(path);
+            } else {
+                offline.push(path);
+            }
+        }
+        Ok((online, offline))
+    }
+
+    /// Verify every bound ancestor of the actual destination. A connected
+    /// library root alone does not establish that its game folder is online.
+    pub fn check_destination(&self, path: &Path) -> Result<()> {
+        for root in path.ancestors() {
+            if let Some(id) = self.known_root(root)? && root_identity(root).ok().as_ref() != Some(&id) {
+                return Err(offline(root));
+            }
+        }
+        Ok(())
+    }
+
+    // Before the first scan of a pre-v4 index, a directory containing only
+    // unrelated files cannot prove that the old clips have been deleted.
+    fn can_bind(&self, dir: &Path) -> Result<bool> {
+        // A newly selected parent has no authority over already bound
+        // subdirectories. They are checked separately on every scan.
+        let mut roots = self.db.prepare("SELECT path FROM library_roots")?;
+        let nested = roots.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
+            .filter(|root| root != dir && root.starts_with(dir)).collect::<Vec<_>>();
+        let belongs = |p: &Path| p.starts_with(dir) && !nested.iter().any(|root| p.starts_with(root));
+        let mut stmt = self.db.prepare("SELECT path,stamp,sample FROM clips")?;
+        let mut rows = stmt.query([])?;
+        let mut has_clips = false;
+        let mut candidates = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let path = PathBuf::from(row.get::<_,String>(0)?);
+            if belongs(&path) {
+                has_clips = true;
+                let old = row.get::<_, Option<String>>(1)?;
+                let data = row.get::<_, Option<Vec<u8>>>(2)?;
+                if let Some(actual) = stamp(&path)
+                    && old.as_ref().is_none_or(|key| key == &actual)
+                    && data.as_ref().is_none_or(|saved| sample(&path).as_ref() == Some(saved)) {
+                    return Ok(true);
+                }
+                if let (Some(key), Some(data)) = (old, data) {
+                    candidates.entry(key).or_insert_with(Vec::new).push(data);
+                }
+            }
+        }
+        if !has_clips { return Ok(true); }
+        // On upgrade every file may have moved. Use the same evidence as
+        // move reconciliation, never just a matching name or byte count.
+        Ok(!candidates.is_empty() && super::files_with_dirs(dir, belongs).into_iter().any(|p| {
+            stamp(&p).and_then(|key| candidates.get(&key))
+                .is_some_and(|matches| sample(&p).is_some_and(|data| matches.contains(&data)))
+        }))
+    }
+
+    /// Check before creating any folders. Never rebind an absent drive to
+    /// the writable directory underneath it on the next recorder startup.
+    pub fn prepare_root(&self, dir: &Path) -> Result<()> {
+        self.check_destination(dir)?;
+        if self.known_root(dir)?.is_none() {
+            let before = root_identity(dir).ok();
+            if !self.can_bind(dir)? { return Err(offline(dir)); }
+            std::fs::create_dir_all(dir)?;
+            let identity = root_identity(dir)?;
+            if before.is_some_and(|id| id != identity) { return Err(offline(dir)); }
+            self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
+                params![dir.to_string_lossy(), identity])?;
+        }
+        if self.known_root(dir)? != Some(root_identity(dir)?) { return Err(offline(dir)); }
+        Ok(())
+    }
+
+    /// Reserve pending paths even when an external move has left them
+    /// physically vacant. A slow OS Trash call may still be using the name.
+    pub fn export_path(&self, wanted: &Path) -> Result<PathBuf> {
+        let mut stmt = self.db.prepare("SELECT path FROM clips WHERE trashed_at IS NOT NULL")?;
+        let reserved = stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        Ok(super::free_path_except(wanted, |p| reserved.contains(p)))
+    }
+
     /// Add a clip file, or bring its details up to date. What the user set
     /// (title, favourite, edit) is kept. `tracks` is what the caller knows
     /// the file's audio tracks to be, and replaces an earlier guess.
     pub fn add(&self, path: &Path, game: &str, saved_at: i64, meta: &Meta, tracks: &[Track]) -> Result<i64> {
-        self.put(path, game, saved_at, meta, tracks, true)
+        self.check_destination(path)?;
+        let current = stamp(path);
+        let data = sample(path);
+        let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        if current != stamp(path) { return Err(LibraryError::Missing); }
+        // An authoritative recorder/export registration must follow the
+        // same replacement rules as a scan. Never rewrite a batch's stamp.
+        let prior = all.query_row("SELECT id, stamp, sample, trashed_at IS NOT NULL, claimed_at IS NOT NULL
+            FROM clips WHERE path=?1", [path.to_string_lossy()], |r| Ok((
+                r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,Option<Vec<u8>>>(2)?,
+                r.get::<_,bool>(3)?, r.get::<_,bool>(4)?))).optional()?;
+        if let Some((id, old, sample, pending, claimed)) = prior {
+            let same = old == current && (sample.is_none() || sample == data);
+            if claimed || (pending && same) || (current.is_none() && old.is_some()) {
+                return Err(LibraryError::Missing);
+            }
+            if !same {
+                all.execute("INSERT INTO replaced_clips SELECT * FROM clips WHERE id=?1", [id])?;
+                all.execute("DELETE FROM clips WHERE id=?1", [id])?;
+            }
+        }
+        let id = self.put(path, game, saved_at, meta, Some(tracks), (current, data))?;
+        all.commit()?;
+        Ok(id)
     }
 
-    /// Add a file found in the folder, whose tracks can only be guessed
-    /// from their number. A clip already known keeps the tracks it has.
-    fn add_found(&self, path: &Path, game: &str, saved_at: i64, meta: &Meta) -> Result<i64> {
-        self.put(path, game, saved_at, meta, &guess_tracks(meta.audio_tracks), false)
-    }
-
-    fn put(&self, path: &Path, game: &str, saved_at: i64, meta: &Meta, tracks: &[Track], known: bool) -> Result<i64> {
+    // Scan results carry the identity read before taking the write lock.
+    // Recorder metadata takes precedence over an inferred stream count.
+    fn put(
+        &self, path: &Path, game: &str, saved_at: i64, meta: &Meta, known: Option<&[Track]>,
+        (stamp, sample): (Option<String>, Option<Vec<u8>>),
+    ) -> Result<i64> {
+        let guessed;
+        let tracks = match known {
+            Some(tracks) => tracks,
+            None => {
+                guessed = guess_tracks(meta.audio_tracks);
+                &guessed
+            }
+        };
         let tracks = serde_json::to_string(tracks).expect("tracks serialize");
-        let also = if known { ", tracks = ?9" } else { "" };
+        let also = if known.is_some() { ", tracks = ?9" } else { "" };
         self.db.execute(
             &format!(
-                "INSERT INTO clips (path, game, saved_at, seconds, width, height, fps, bytes, tracks)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT (path) DO UPDATE SET game = ?2, seconds = ?4, width = ?5, height = ?6, fps = ?7, bytes = ?8{also}"
+                "INSERT INTO clips (path, game, saved_at, seconds, width, height, fps, bytes, tracks, stamp, sample)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT (path) DO UPDATE SET game = ?2, seconds = ?4, width = ?5, height = ?6, fps = ?7, bytes = ?8, stamp = ?10, sample = ?11{also}"
             ),
-            params![path.to_string_lossy(), game, saved_at, meta.seconds, meta.width, meta.height, meta.fps, meta.bytes as i64, tracks],
+            params![path.to_string_lossy(), game, saved_at, meta.seconds, meta.width, meta.height, meta.fps, meta.bytes as i64, tracks, stamp, sample],
         )?;
         Ok(self.db.query_row("SELECT id FROM clips WHERE path = ?1", [path.to_string_lossy()], |r| r.get(0))?)
     }
 
+    pub fn by_path(&self, path: &Path) -> Result<Option<Clip>> {
+        Ok(self.db.query_row(&format!("SELECT {COLUMNS} FROM clips WHERE path=?1 AND trashed_at IS NULL"), [path.to_string_lossy()], clip).optional()?)
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<Clip>> {
         Ok(self.db.query_row(&format!("SELECT {COLUMNS} FROM clips WHERE id = ?1"), [id], clip).optional()?)
+    }
+
+    /// Recheck before a file operation, even if a rescan has not happened yet.
+    pub fn live(&self, id: i64) -> Result<Clip> {
+        let c = self.get(id)?.ok_or(LibraryError::Missing)?;
+        let saved: Option<String> = self.db.query_row("SELECT stamp FROM clips WHERE id=?1 AND trashed_at IS NULL", [id], |r| r.get(0))?;
+        let actual = stamp(&c.path).ok_or_else(|| std::io::Error::other("Clip unavailable. Refresh the library."))?;
+        if saved.is_some_and(|s| s != actual) { return Err(LibraryError::Missing); }
+        Ok(c)
+    }
+
+    /// Look up possible timestamp-only changes in one pass over the
+    /// archive. Even matching samples cannot prove the whole file is the
+    /// same, so the user must explicitly confirm before anything is restored.
+    pub fn recoverable(&self) -> Result<std::collections::HashMap<i64, i64>> {
+        let mut stmt = self.db.prepare("SELECT c.id, r.id, c.stamp, r.stamp
+            FROM replaced_clips r JOIN clips c ON c.path = r.path
+            WHERE r.trashed_at IS NULL AND c.trashed_at IS NULL AND r.id < c.id
+            AND c.stamp != r.stamp AND c.sample = r.sample AND c.bytes = r.bytes
+            AND c.width = r.width AND c.height = r.height AND c.seconds = r.seconds AND c.fps = r.fps
+            AND CASE WHEN json_valid(c.tracks) AND json_valid(r.tracks) THEN json_array_length(c.tracks) = json_array_length(r.tracks) ELSE 0 END
+            AND c.edit IS NULL AND c.title IS NULL AND c.tags = '[]' AND c.notes = '' AND NOT c.favorite
+            AND (r.edit IS NOT NULL OR r.title IS NOT NULL OR r.tags != '[]' OR r.notes != '' OR r.favorite)
+            ORDER BY r.id")?;
+        let mut rows = stmt.query([])?;
+        let mut offers = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let current: String = row.get(2)?;
+            let previous: String = row.get(3)?;
+            // Everything before the last separator is native identity and length.
+            if let Some((key, _)) = current.rsplit_once(':')
+                && previous.rsplit_once(':').is_some_and(|(old, _)| old == key) {
+                offers.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        Ok(offers)
+    }
+
+    /// Restore the exact previous row only while the newly indexed clip
+    /// remains untouched. Recheck the file and offer inside the transaction.
+    pub fn restore_previous(&self, id: i64, previous: i64) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let current = self.live(id)?;
+        self.check_destination(&current.path)?;
+        if self.recoverable()?.get(&id) != Some(&previous) {
+            return Err(std::io::Error::other("The clip has changed. Reopen its details to review it.").into());
+        }
+        let (key, saved): (String, Vec<u8>) = tx.query_row("SELECT stamp, sample FROM clips WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if sample(&current.path) != Some(saved) || stamp(&current.path).as_ref() != Some(&key) {
+            return Err(LibraryError::Missing);
+        }
+        changed(tx.execute("DELETE FROM clips WHERE id=?1", [id])?)?;
+        changed(tx.execute("INSERT INTO clips SELECT * FROM replaced_clips WHERE id=?1", [previous])?)?;
+        changed(tx.execute("UPDATE clips SET stamp=?1 WHERE id=?2", params![key, previous])?)?;
+        changed(tx.execute("DELETE FROM replaced_clips WHERE id=?1", [previous])?)?;
+        Ok(tx.commit()?)
     }
 
     /// The clips a filter asks for. One in the trash, waiting for the
@@ -387,23 +710,52 @@ impl Library {
     }
 
     pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<()> {
-        self.db.execute("UPDATE clips SET favorite = ?2 WHERE id = ?1", params![id, favorite])?;
-        Ok(())
+        changed(self.db.execute("UPDATE clips SET favorite = ?2 WHERE id = ?1", params![id, favorite])?)
     }
 
     /// Give a clip a name of its own; an empty one goes back to the file's.
     pub fn set_title(&self, id: i64, title: &str) -> Result<()> {
         let title = Some(title.trim()).filter(|t| !t.is_empty());
-        self.db.execute("UPDATE clips SET title = ?2 WHERE id = ?1", params![id, title])?;
-        Ok(())
+        changed(self.db.execute("UPDATE clips SET title = ?2 WHERE id = ?1", params![id, title])?)
     }
 
     /// Keep a clip's edit; `None` clears it, and the clip is one not edited yet.
     pub fn set_edit(&self, id: i64, edit: Option<&Edit>) -> Result<()> {
         let json = edit.map(|e| serde_json::to_string(e).expect("an edit serializes"));
         self.keep_what_cannot_be_read(id, "edit", |kept| serde_json::from_str::<Edit>(kept).is_ok());
-        self.db.execute("UPDATE clips SET edit = ?2 WHERE id = ?1", params![id, json])?;
-        Ok(())
+        changed(self.db.execute("UPDATE clips SET edit = ?2 WHERE id = ?1", params![id, json])?)
+    }
+
+    /// Merge edits to independent fields. Check for conflicts under the
+    /// same lock as the write, before touching the file or changing any row.
+    pub fn set_details(&self, before: &Details, title: &str, tags: &[String], notes: &str, with_file: bool) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let id = before.id;
+        let current = self.live(id)?;
+        let (title, notes) = (title.trim(), notes.trim());
+        let tags = tags_from(&tags.join(","));
+        let naming = with_file || title != before.title;
+        if (naming && current.title != before.title && current.title != title)
+            || (with_file && current.path != before.path)
+            || (tags != before.tags && current.tags != before.tags && current.tags != tags)
+            || (notes != before.notes && current.notes != before.notes && current.notes != notes) {
+            return Err(std::io::Error::other("These details changed elsewhere. Reopen the form to review them.").into());
+        }
+        if tags != before.tags { self.set_tags(id, &tags)?; }
+        if notes != before.notes { self.set_notes(id, notes)?; }
+        if with_file { return self.rename_locked(tx, &current, title).map(|_| ()); }
+        if naming { self.set_title(id, title)?; }
+        Ok(tx.commit()?)
+    }
+
+    pub fn save_edit(&self, expected: &Clip, edit: &Edit) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let current = self.live(expected.id)?;
+        if current.edit != expected.edit || current.tracks != expected.tracks {
+            return Err(std::io::Error::other("This clip changed elsewhere. Reopen it before editing.").into());
+        }
+        self.set_edit(expected.id, Some(edit))?;
+        Ok(tx.commit()?)
     }
 
     /// Every tag in use and how many clips have it, the most used first.
@@ -425,15 +777,14 @@ impl Library {
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<()> {
         let tags = serde_json::to_string(&tags_from(&tags.join(","))).unwrap_or_else(|_| "[]".into());
         self.keep_what_cannot_be_read(id, "tags", |kept| serde_json::from_str::<Vec<String>>(kept).is_ok());
-        self.db.execute("UPDATE clips SET tags = ?2 WHERE id = ?1", params![id, tags])?;
-        Ok(())
+        changed(self.db.execute("UPDATE clips SET tags = ?2 WHERE id = ?1", params![id, tags])?)
     }
 
     /// Give every one of `ids` the tags in `tags`, beside the ones it has.
     pub fn add_tags(&self, ids: &[i64], tags: &[String]) -> Result<()> {
         let all = self.db.unchecked_transaction()?;
         for id in ids {
-            let Some(clip) = self.get(*id)? else { continue };
+            let clip = self.get(*id)?.ok_or(LibraryError::Missing)?;
             let both: Vec<String> = clip.tags.into_iter().chain(tags.iter().cloned()).collect();
             self.set_tags(*id, &both)?;
         }
@@ -441,8 +792,7 @@ impl Library {
     }
 
     pub fn set_notes(&self, id: i64, notes: &str) -> Result<()> {
-        self.db.execute("UPDATE clips SET notes = ?2 WHERE id = ?1", params![id, notes.trim()])?;
-        Ok(())
+        changed(self.db.execute("UPDATE clips SET notes = ?2 WHERE id = ?1", params![id, notes.trim()])?)
     }
 
     /// Mark or unmark every one of `ids` as a favourite, in one write.
@@ -457,18 +807,70 @@ impl Library {
     /// Put clips in the trash as far as the library goes: they are not
     /// listed any more, and their files stay where they are until
     /// `in_trash` is acted on. `restore` before then is the undo.
-    pub fn trash(&self, ids: &[i64], now: i64) -> Result<()> {
-        let all = self.db.unchecked_transaction()?;
+    pub fn trash(&self, ids: &[i64], now_ms: i64) -> Result<i64> {
+        let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let batch: i64 = all.query_row("SELECT max(?1, coalesce(max(trashed_at)+1,?1)) FROM clips", [now_ms], |r| r.get(0))?;
         for id in ids {
-            self.db.execute("UPDATE clips SET trashed_at = ?2 WHERE id = ?1", params![id, now])?;
+            changed(all.execute("UPDATE clips SET trashed_at = ?2 WHERE id = ?1 AND trashed_at IS NULL", params![id,batch])?)?;
         }
-        Ok(all.commit()?)
+        all.commit()?;
+        Ok(batch)
+    }
+
+    pub fn undo_batch(&self, batch: i64) -> Result<usize> {
+        Ok(self.db.execute("UPDATE clips SET trashed_at=NULL WHERE trashed_at=?1 AND claimed_at IS NULL", [batch])?)
+    }
+
+    /// The owner may commit its own batch. Startup recovery leaves a margin
+    /// beyond the seven-second toast. A crashed worker's lease eventually expires.
+    pub fn claim_trash(&self, batch: Option<i64>, now_ms: i64) -> Result<Vec<Clip>> {
+        let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let mut ready = Vec::new();
+        let mut stmt = all.prepare(&format!("SELECT {COLUMNS}, stamp FROM clips WHERE
+            ((?1 IS NULL AND trashed_at <= ?2 - 10000) OR trashed_at=?1)
+            AND (claimed_at IS NULL OR claimed_at < ?2 - 600000)"))?;
+        for row in stmt.query_map(params![batch,now_ms], |r| Ok((clip(r)?, r.get::<_,Option<String>>(15)?)))? {
+            let (c, saved) = row?;
+            if saved.is_none() || saved != stamp(&c.path) {
+                // A missing volume, legacy row or replacement is never safe to delete.
+                all.execute("UPDATE clips SET trashed_at=NULL, claimed_at=NULL WHERE id=?1", [c.id])?;
+                continue;
+            }
+            all.execute("UPDATE clips SET claimed_at=?2 WHERE id=?1", params![c.id,now_ms])?;
+            ready.push(c);
+        }
+        drop(stmt);
+        all.commit()?;
+        Ok(ready)
+    }
+
+    /// Recheck both the worker lease and the actual file just before
+    /// dispatch. Earlier groups in a large batch may have taken minutes.
+    pub fn claimed_file(&self, c: &Clip, lease: i64) -> Result<bool> {
+        let saved = self.db.query_row("SELECT stamp,sample FROM clips
+            WHERE id=?1 AND path=?2 AND claimed_at=?3 AND trashed_at IS NOT NULL",
+            params![c.id,c.path.to_string_lossy(),lease],
+            |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
+        Ok(matches!(saved, Some((Some(old), Some(data))) if stamp(&c.path).as_ref() == Some(&old)
+            && sample(&c.path).as_ref() == Some(&data)))
+    }
+
+    pub fn finish_claim(&self, id: i64, lease: i64, gone: bool) -> Result<()> {
+        let sql = if gone { "DELETE FROM clips WHERE id=?1 AND claimed_at=?2" }
+            else { "UPDATE clips SET trashed_at=NULL, claimed_at=NULL WHERE id=?1 AND claimed_at=?2" };
+        self.db.execute(sql, params![id,lease])?;
+        Ok(())
+    }
+
+    pub fn trash_due(&self, now: i64) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE trashed_at<=?1-10000
+            AND (claimed_at IS NULL OR claimed_at<?1-600000))", [now], |r| r.get(0))?)
     }
 
     /// Bring back every clip `trash` took out that still has its row.
     /// Returns how many came back.
     pub fn restore(&self) -> Result<u32> {
-        Ok(self.db.execute("UPDATE clips SET trashed_at = NULL WHERE trashed_at IS NOT NULL", [])? as u32)
+        Ok(self.db.execute("UPDATE clips SET trashed_at = NULL WHERE trashed_at IS NOT NULL AND claimed_at IS NULL", [])? as u32)
     }
 
     /// Bring back only `ids`: the ones whose files could not be moved to
@@ -476,7 +878,7 @@ impl Library {
     pub fn restore_some(&self, ids: &[i64]) -> Result<()> {
         let all = self.db.unchecked_transaction()?;
         for id in ids {
-            self.db.execute("UPDATE clips SET trashed_at = NULL WHERE id = ?1", [id])?;
+            self.db.execute("UPDATE clips SET trashed_at = NULL, claimed_at=NULL WHERE id = ?1", [id])?;
         }
         Ok(all.commit()?)
     }
@@ -496,53 +898,62 @@ impl Library {
     /// left alone. When another file has the name already, a number is
     /// added to this one.
     pub fn rename_file(&self, id: i64, title: &str) -> Result<PathBuf> {
-        let clip = self.get(id)?.ok_or(LibraryError::Missing)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        self.rename_locked(tx, &self.live(id)?, title)
+    }
+
+    fn rename_locked(&self, tx: rusqlite::Transaction<'_>, clip: &Clip, title: &str) -> Result<PathBuf> {
         let Some(stem) = super::file_stem_for(title) else {
-            self.set_title(id, "")?;
-            return Ok(clip.path);
+            self.set_title(clip.id, "")?;
+            tx.commit()?;
+            return Ok(clip.path.clone());
         };
         let ext = clip.path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let wanted = clip.path.with_file_name(format!("{stem}{ext}"));
-        let target = if wanted == clip.path { wanted } else { self.move_file(id, &clip.path, &wanted)? };
-        // The file's name is the clip's name when no other is kept: one is
-        // only kept when the file could not be called exactly that
-        // (a `:` in it, or a number added).
-        let shown = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        self.set_title(id, if shown == title.trim() { "" } else { title })?;
-        Ok(target)
+        self.move_file(tx, clip, &wanted, |target| {
+            // Only keep a separate display title when the file needed a
+            // different name (a forbidden character or a number added).
+            let shown = target.file_stem().unwrap_or_default().to_string_lossy();
+            self.set_title(clip.id, if shown == title.trim() { "" } else { title })
+        })
     }
 
     /// Move a clip to another game: its file goes to that game's folder in
     /// the clip folder `dir`. Returns where the file is now.
     pub fn move_to_game(&self, id: i64, dir: &Path, game: &str) -> Result<PathBuf> {
-        let clip = self.get(id)?.ok_or(LibraryError::Missing)?;
+        self.prepare_root(dir)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let clip = self.live(id)?;
         let game = crate::games::folder_name(game);
         let Some(name) = clip.path.file_name() else { return Err(LibraryError::Missing) };
         let wanted = dir.join(&game).join(name);
-        let target = if wanted == clip.path { wanted } else { self.move_file(id, &clip.path, &wanted)? };
-        self.db.execute("UPDATE clips SET game = ?2 WHERE id = ?1", params![id, game])?;
-        Ok(target)
+        self.move_file(tx, &clip, &wanted, |_| {
+            changed(self.db.execute("UPDATE clips SET game = ?2 WHERE id = ?1", params![id, game])?)
+        })
     }
 
-    /// Move a clip's file to `wanted` (or that name with a number, when it
-    /// is taken) and point the clip at it.
-    fn move_file(&self, id: i64, from: &Path, wanted: &Path) -> Result<PathBuf> {
+    /// Keep the path and the rest of the form in one transaction. If a
+    /// later update fails, restore the original name without overwriting.
+    fn move_file(&self, tx: rusqlite::Transaction<'_>, clip: &Clip, wanted: &Path,
+        finish: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+        let from = &clip.path;
+        if from == wanted {
+            finish(from)?;
+            tx.commit()?;
+            return Ok(from.clone());
+        }
+        self.check_destination(from)?;
+        self.check_destination(wanted)?;
         if let Some(folder) = wanted.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        // The same file under a name that differs only in its capitals is
-        // not a name that is taken, where capitals do not count.
-        // Where capitals do count, that name may be another clip's file,
-        // and a rename onto it would replace it.
-        let same = wanted.parent() == from.parent()
-            && wanted.file_name().zip(from.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-            && (!wanted.exists() || same_file(from, wanted));
-        let target = if same { wanted.to_path_buf() } else { super::free_path(wanted) };
-        std::fs::rename(from, &target)?;
-        if let Err(e) = self.db.execute("UPDATE clips SET path = ?2 WHERE id = ?1", params![id, target.to_string_lossy()]) {
-            // Better back where it was than a file the index does not know.
-            let _ = std::fs::rename(&target, from);
-            return Err(e.into());
+        let target = super::publish(from, wanted)?;
+        let update = tx.execute("UPDATE clips SET path = ?2 WHERE id = ?1 AND path = ?3",
+            params![clip.id, target.to_string_lossy(), from.to_string_lossy()]).map_err(LibraryError::from)
+            .and_then(changed).and_then(|_| finish(&target)).and_then(|_| tx.commit().map_err(Into::into));
+        if let Err(e) = update {
+            super::rename_new(&target, from)?;
+            return Err(e);
         }
         Ok(target)
     }
@@ -551,6 +962,71 @@ impl Library {
     pub fn forget(&self, id: i64) -> Result<()> {
         self.db.execute("DELETE FROM clips WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Resolve a direct open without waiting for unrelated probes. A possible
+    /// move (or a legacy row with no identity) needs a normal reconciliation
+    /// to decide which row owns the file, indicated by `Ok(None)`.
+    pub fn open_clip(&self, dir: &Path, file: &Path, probe: impl FnOnce(&Path) -> std::result::Result<Meta, ProbeError>) -> Result<Option<Clip>> {
+        self.check_destination(file)?;
+        let current = stamp(file).filter(|_| file.is_file()).ok_or(LibraryError::Missing)?;
+        let indexed = || -> Result<Option<(i64, Option<String>, bool)>> {
+            Ok(self.db.query_row("SELECT id, stamp, trashed_at IS NOT NULL FROM clips WHERE path=?1",
+                [file.to_string_lossy()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+        };
+        let checked = |id, saved: Option<String>, pending| {
+            if pending { return Err(LibraryError::Missing); }
+            let Some(saved) = saved else { return Ok(None) };
+            if saved != current { return Err(LibraryError::Missing); }
+            let clip = self.live(id)?;
+            if clip.path != file { return Err(LibraryError::Missing); }
+            Ok(Some(clip))
+        };
+        if let Some((id, saved, pending)) = indexed()? {
+            return checked(id, saved, pending);
+        }
+
+        // A direct open may discover a new clip, but cannot import arbitrary
+        // files, escape the configured folder or resurrect a pending deletion.
+        let relative = file.strip_prefix(dir).map_err(|_| LibraryError::Missing)?;
+        if relative.components().count() > super::DEEPEST + 1
+            || relative.iter().any(|name| name.to_string_lossy().starts_with('.'))
+            || !file.file_name().and_then(|n| n.to_str()).is_some_and(super::is_clip_name)
+            || !file.canonicalize()?.starts_with(dir.canonicalize()?) {
+            return Err(LibraryError::Missing);
+        }
+        let identity = root_identity(dir)?;
+        if let Some(bound) = self.known_root(dir)? {
+            if bound != identity { return Err(offline(dir)); }
+        } else if !self.can_bind(dir)? {
+            return Err(offline(dir));
+        }
+        let data = sample(file);
+        let meta = probe(file).map_err(std::io::Error::other)?;
+        let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        self.check_destination(file)?;
+        if root_identity(dir)? != identity { return Err(offline(dir)); }
+        all.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)", params![dir.to_string_lossy(),identity])?;
+        if self.known_root(dir)?.as_ref() != Some(&identity) { return Err(offline(dir)); }
+        if stamp(file).as_ref() != Some(&current) { return Err(LibraryError::Missing); }
+        // The recorder or a scanner may have indexed this file during the probe.
+        if let Some((id, saved, pending)) = indexed()? { return checked(id, saved, pending); }
+        if all.query_row("SELECT EXISTS(SELECT 1 FROM clips WHERE stamp=?1 AND sample=?2)",
+            params![current,data], |r| r.get::<_,bool>(0))? { return Ok(None); }
+        let id = self.put(file, &super::game_of(dir, file), super::saved_at(file), &meta, None, (Some(current), data))?;
+        all.commit()?;
+        self.live(id).map(Some)
+    }
+
+    /// Fast idle check for the library window. Explicit imports and refreshes
+    /// always use `rescan`. Files that failed while still being written can
+    /// change without touching their parent directory, so check those too.
+    pub fn rescan_if_due(&self, dir: &Path, probe: impl Fn(&Path) -> std::result::Result<Meta, ProbeError>) -> Result<Changes> {
+        if self.last_scan.borrow().as_ref().is_some_and(|scan| scan.current(dir))
+            && self.refused.borrow().iter().all(|(p, key)| p.metadata().is_ok_and(|m| (m.len(), m.modified().ok()) == *key)) {
+            return Ok(Changes::default());
+        }
+        self.rescan(dir, probe)
     }
 
     /// Bring the index in line with the clip folder: files that are gone
@@ -570,50 +1046,110 @@ impl Library {
     /// large folder takes minutes of them: the recorder must be able to add
     /// the clip it has just saved all through that.
     pub fn rescan(&self, dir: &Path, probe: impl Fn(&Path) -> std::result::Result<Meta, ProbeError>) -> Result<Changes> {
-        let Ok(mut entries) = std::fs::read_dir(dir) else {
-            return Ok(Changes::default());
+        self.last_scan.take();
+        let Ok(identity) = root_identity(dir) else { return Ok(Changes::default()) };
+        if std::fs::read_dir(dir).is_err() { return Ok(Changes::default()); }
+        let (online_roots, offline_roots) = self.root_states()?;
+        let connected = |p: &Path| !offline_roots.iter().any(|root| p.starts_with(root));
+        if !connected(dir) { return Ok(Changes::default()); }
+        if self.known_root(dir)?.is_none() {
+            if !self.can_bind(dir)? { return Ok(Changes::default()); }
+            self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
+                params![dir.to_string_lossy(), identity])?;
+        }
+        if self.known_root(dir)?.as_ref() != Some(&identity) { return Ok(Changes::default()); }
+        let mut scan = Scan { identity: identity.clone(), folders: Vec::new(), at: std::time::Instant::now() };
+        let on_disk = super::files_with_dirs(dir, |p| {
+            if !connected(p) { return false; }
+            scan.folders.push((p.to_owned(), p.metadata().and_then(|m| m.modified()).ok()));
+            true
+        });
+        let mut retry = false;
+        struct Entry {
+            id: i64, bytes: u64, stamp: Option<String>, sample: Option<Vec<u8>>, pending: bool,
+        }
+        let known: std::collections::HashMap<PathBuf, Entry> = {
+            let mut stmt = self.db.prepare("SELECT id, path, bytes, stamp, sample, trashed_at IS NOT NULL FROM clips")?;
+            stmt.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(1)?), Entry {
+                id: r.get(0)?, bytes: r.get::<_, i64>(2)? as u64, stamp: r.get(3)?, sample: r.get(4)?, pending: r.get(5)?,
+            })))?.collect::<rusqlite::Result<_>>()?
         };
-        // A clip folder with nothing in it at all is what is left where a
-        // drive was mounted: someone who deleted their clips has the
-        // games' folders still.
-        let bare = entries.next().is_none();
-        let on_disk = super::files(dir);
-        let known: Vec<(i64, PathBuf, u64)> = {
-            let mut stmt = self.db.prepare("SELECT id, path, bytes FROM clips")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?), r.get::<_, i64>(2)? as u64)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let indexed: std::collections::HashSet<&Path> = known.iter().map(|(_, path, _)| path.as_path()).collect();
-        // Clips whose file is not where it was, until a new file claims one.
-        let mut gone: Vec<(i64, &Path, u64)> = known.iter().filter(|(_, path, _)| !path.is_file()).map(|(id, path, bytes)| (*id, path.as_path(), *bytes)).collect();
-        // What there is to write: clips whose file has a new place (from,
-        // to), and files that are new.
-        let mut moved: Vec<(i64, &Path, &Path)> = Vec::new();
-        let mut found: Vec<(&Path, Meta)> = Vec::new();
-        for file in on_disk.iter().filter(|file| !indexed.contains(file.as_path())) {
-            // The same number of bytes under a new name is the file that went missing.
-            let stamp = std::fs::metadata(file).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
-            let size = stamp.0;
-            if let Some(at) = gone.iter().position(|(_, _, bytes)| size > 0 && *bytes == size) {
-                let (id, from, _) = gone.remove(at);
-                moved.push((id, from, file));
+        use std::collections::{HashMap, HashSet};
+        let present: HashSet<_> = on_disk.iter().collect();
+        self.refused.borrow_mut().retain(|p, _| present.contains(p));
+        // A pre-v4 row outside this scan is unverified until its original
+        // root is bound. A readable placeholder cannot establish deletion.
+        let mut gone: HashMap<_,_> = known.iter().filter(|(p, e)| !e.pending && !present.contains(p)
+            && connected(p) && (p.starts_with(dir) || online_roots.iter().any(|root| p.starts_with(root)))
+            && p.try_exists().is_ok_and(|yes| !yes) && says_gone(dir, p)).collect();
+        drop(present);
+        // Index missing rows once. Both pieces of evidence must agree, and
+        // a duplicate source is as ambiguous as a duplicate destination.
+        let mut sources = HashMap::new();
+        for (&path, &entry) in &gone {
+            if let (Some(key), Some(data)) = (&entry.stamp, &entry.sample) {
+                sources.entry((key.clone(), data.clone())).or_insert_with(Vec::new).push((path, entry));
+            }
+        }
+        // A move may replace an indexed destination. Count every matching
+        // path, including previously seen hard links, before choosing a name.
+        let mut destinations = HashMap::new();
+        let mut new_stamps = HashMap::new();
+        if !sources.is_empty() {
+            let keys: HashSet<_> = sources.keys().map(|(key, _)| key.as_str()).collect();
+            for file in &on_disk {
+                if let Some(key) = stamp(file) {
+                    if keys.contains(key.as_str()) {
+                        *destinations.entry(key.clone()).or_insert(0usize) += 1;
+                    }
+                    new_stamps.insert(file, key);
+                }
+            }
+        }
+        let mut moved = Vec::new();
+        let mut found = Vec::new();
+        let mut legacy = Vec::new();
+        for file in &on_disk {
+            let Some(current) = new_stamps.remove(file).or_else(|| stamp(file)) else { continue };
+            let old = known.get(file);
+            if let Some(entry) = old {
+                if entry.pending || entry.stamp.as_ref() == Some(&current) { continue; }
+                if entry.stamp.is_none() && file.metadata().is_ok_and(|m| m.len() == entry.bytes) {
+                    legacy.push((entry.id, file, current, sample(file)));
+                    continue;
+                }
+            }
+            let key = file.metadata().map(|m| (m.len(), m.modified().ok())).unwrap_or_default();
+            if !destinations.contains_key(&current) && self.refused.borrow().get(file) == Some(&key) { continue; }
+            let data = sample(file);
+            if destinations.get(&current) == Some(&1) && let Some(data) = &data
+                && let Some(matches) = sources.remove(&(current.clone(), data.clone()))
+                && let [(from, entry)] = matches.as_slice() {
+                gone.remove(*from);
+                moved.push((entry.id, *from, file, current, old));
+                self.refused.borrow_mut().remove(file);
                 continue;
             }
-            // Refused before and not changed since: it would be refused again.
-            if self.refused.borrow().get(file) == Some(&stamp) {
-                continue;
-            }
-            let Ok(meta) = probe(file) else {
-                self.refused.borrow_mut().insert(file.clone(), stamp);
-                continue;
+            let meta = match probe(file) {
+                Ok(meta) => meta,
+                Err(ProbeError::Spawn(_)) => { retry = true; continue; }
+                Err(ProbeError::Invalid(_)) => {
+                    self.refused.borrow_mut().insert(file.clone(), key);
+                    continue;
+                }
             };
             self.refused.borrow_mut().remove(file);
-            found.push((file, meta));
+            found.push((file, meta, current, old, data));
         }
-        let forgotten: Vec<(i64, &Path)> = gone.into_iter().filter(|(_, path, _)| says_gone(dir, bare, path)).map(|(id, path, _)| (id, path)).collect();
+        // An online root outside this walk can supply a move source, but
+        // only a scan of its own folders can discover its other new names.
+        // Never discard an unmatched row from a folder we did not visit.
+        let scanned: HashSet<_> = scan.folders.iter().map(|(p, _)| p.as_path()).collect();
+        let forgotten: Vec<_> = gone.into_iter().filter(|(p, _)|
+            p.parent().is_some_and(|folder| scanned.contains(folder))).collect();
         let mut changes = Changes::default();
-        if moved.is_empty() && found.is_empty() && forgotten.is_empty() {
-            // Nothing to write: the index is not locked at all.
+        if moved.is_empty() && found.is_empty() && forgotten.is_empty() && legacy.is_empty() {
+            if !retry { self.last_scan.replace(Some(scan)); }
             return Ok(changes);
         }
         // One write to the index, however many clips changed. It is taken
@@ -622,73 +1158,92 @@ impl Library {
         // as it is written: the recorder or another window may have changed
         // it since it was read above.
         let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-        for (id, from, to) in moved {
-            // Only a clip that is still where it was read to be, and only
-            // to a name no clip has taken meanwhile.
-            let done = self.db.execute(
-                "UPDATE OR IGNORE clips SET path = ?3, game = ?4 WHERE id = ?1 AND path = ?2",
-                params![id, from.to_string_lossy(), to.to_string_lossy(), super::game_of(dir, to)],
+        // The drive may have changed during a long probe.
+        if root_identity(dir).ok().as_ref() != Some(&identity) || self.known_root(dir)?.as_ref() != Some(&identity)
+            || self.root_states()?.1.iter().any(|p| connected(p)) {
+            return Ok(Changes::default());
+        }
+        for (id, path, current, data) in legacy {
+            if stamp(path).as_ref() == Some(&current) {
+                all.execute("UPDATE clips SET stamp=?1, sample=?2 WHERE id=?3 AND path=?4 AND stamp IS NULL",
+                    params![current,data,id,path.to_string_lossy()])?;
+            }
+        }
+        // Retire only the exact row seen before probing. Preserve its
+        // metadata even if a different connection edited it in the meantime.
+        let archive = |path: &Path, entry: &Entry| -> Result<bool> {
+            let saved = all.execute("INSERT INTO replaced_clips SELECT * FROM clips
+                WHERE id=?1 AND path=?2 AND stamp IS ?3 AND trashed_at IS NULL",
+                params![entry.id,path.to_string_lossy(),entry.stamp])?;
+            if saved == 0 { return Ok(false); }
+            all.execute("DELETE FROM clips WHERE id=?1", [entry.id])?;
+            Ok(true)
+        };
+        for (id, from, to, current, old) in moved {
+            if !matches!(from.try_exists(), Ok(false)) || stamp(to).as_ref() != Some(&current) { continue; }
+            if let Some(entry) = old {
+                // Check both sides under the write lock before freeing an
+                // occupied name. Never displace a newly registered clip.
+                let source = all.query_row("SELECT EXISTS(SELECT 1 FROM clips
+                    WHERE id=?1 AND path=?2 AND stamp=?3 AND trashed_at IS NULL)",
+                    params![id,from.to_string_lossy(),current], |r| r.get::<_,bool>(0))?;
+                if !source || !archive(to, entry)? { continue; }
+                changes.removed += 1;
+            }
+            let done = all.execute(
+                "UPDATE OR IGNORE clips SET path = ?3, game = ?4 WHERE id = ?1 AND path = ?2 AND trashed_at IS NULL AND stamp=?5",
+                params![id, from.to_string_lossy(), to.to_string_lossy(), super::game_of(dir, to), current],
             )?;
+            if old.is_some() { changed(done)?; }
             changes.moved += done as u32;
         }
-        for (file, meta) in found {
+        for (file, meta, current, old, data) in found {
+            if stamp(file).as_ref() != Some(&current) { continue; }
+            if let Some(entry) = old {
+                if !archive(file, entry)? { continue; }
+                changes.removed += 1;
+            }
             // Added meanwhile by the recorder, which knows more about it
             // (its tracks, when it was saved) than can be read from the file.
             let there: bool = self.db.query_row("SELECT EXISTS (SELECT 1 FROM clips WHERE path = ?1)", [file.to_string_lossy()], |r| r.get(0))?;
             if there {
                 continue;
             }
-            self.add_found(file, &super::game_of(dir, file), super::saved_at(file), &meta)?;
+            self.put(file, &super::game_of(dir, file), super::saved_at(file), &meta, None, (Some(current), data))?;
             changes.added += 1;
         }
-        for (id, path) in forgotten {
+        for (path, entry) in forgotten {
             // A file that is back, or a clip that points somewhere else
             // now, is not forgotten.
-            if path.is_file() {
+            if !matches!(path.try_exists(), Ok(false)) {
                 continue;
             }
-            changes.removed += self.db.execute("DELETE FROM clips WHERE id = ?1 AND path = ?2", params![id, path.to_string_lossy()])? as u32;
+            // Ambiguous hard links cannot safely inherit a mute or notes.
+            // Archive their source now so further scans cannot lose it.
+            if entry.stamp.as_ref().is_some_and(|key| destinations.contains_key(key)) {
+                changes.removed += u32::from(archive(path, entry)?);
+            } else {
+                changes.removed += all.execute("DELETE FROM clips WHERE id = ?1 AND path = ?2 AND stamp IS ?3 AND trashed_at IS NULL",
+                    params![entry.id, path.to_string_lossy(), entry.stamp])? as u32;
+            }
         }
         all.commit()?;
+        if !retry { self.last_scan.replace(Some(scan)); }
         Ok(changes)
     }
 }
 
 /// Whether a clip's file not being at `path` means the clip is gone, and
-/// not only out of reach. `dir` is the clip folder, `bare` whether it has
-/// nothing in it at all.
-fn says_gone(dir: &Path, bare: bool, path: &Path) -> bool {
+/// not only out of reach. The current root's identity was checked above.
+fn says_gone(dir: &Path, path: &Path) -> bool {
     let Some(folder) = path.parent() else { return false };
     if path.starts_with(dir) {
-        // An empty clip folder is a drive that is not there. A folder that
-        // is there but cannot be looked into (not allowed) says nothing; one
-        // that is not there any more was deleted with its clips.
-        !bare && (!folder.exists() || std::fs::read_dir(folder).is_ok())
+        matches!(folder.try_exists(), Ok(false)) || std::fs::read_dir(folder).is_ok()
     } else {
         // A clip from another clip folder, kept from before: gone when the
         // folder it was in is still there without it. That folder missing
         // too is a drive that is not plugged in.
         std::fs::read_dir(folder).is_ok()
-    }
-}
-
-/// Whether two names are the same file (where capitals do not count, a
-/// file answers to its name in any capitals).
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
     }
 }
 
@@ -741,13 +1296,70 @@ mod tests {
         let lib = Library::in_memory().unwrap();
         let path = Path::new("/c/CS2/a.mp4");
         let two = Meta { audio_tracks: 2, ..meta(30.0) };
-        let id = lib.add_found(path, "CS2", 100, &two).unwrap();
-        assert_eq!(lib.get(id).unwrap().unwrap().tracks, [Track::Game, Track::Microphone]);
+        let id = lib.put(path, "CS2", 100, &two, None, (None, None)).unwrap();
+        assert_eq!(lib.get(id).unwrap().unwrap().tracks, [Track::Unknown; 2]);
         // The recorder says what they really are.
         lib.add(path, "CS2", 100, &two, &[Track::Game, Track::Chat]).unwrap();
         assert_eq!(lib.get(id).unwrap().unwrap().tracks, [Track::Game, Track::Chat]);
-        lib.add_found(path, "CS2", 100, &two).unwrap();
+        lib.put(path, "CS2", 100, &two, None, (None, None)).unwrap();
         assert_eq!(lib.get(id).unwrap().unwrap().tracks, [Track::Game, Track::Chat]);
+    }
+
+    #[test]
+    fn probe_timeouts_are_retried_without_touching_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("clip.mp4"), b"the clip").unwrap();
+        let db = Library::in_memory().unwrap();
+        db.rescan(dir.path(), |_| Err(ProbeError::Spawn(std::io::ErrorKind::TimedOut.into()))).unwrap();
+        assert_eq!(db.rescan(dir.path(), real_size).unwrap().added, 1);
+    }
+
+    #[test]
+    fn ambiguous_hard_links_never_inherit_the_wrong_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, id, edit) = one_clip(dir.path());
+        let original = db.live(id).unwrap().path;
+        for name in ["a.mp4", "b.mp4"] { std::fs::hard_link(&original, dir.path().join(name)).unwrap(); }
+        std::fs::remove_file(original).unwrap();
+        assert_eq!(db.rescan(dir.path(), real_size).unwrap().moved, 0);
+        drop(db);
+        let db = Library::open(&dir.path().join("index/library.db")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(db.rescan(dir.path(), real_size).unwrap(), Changes::default());
+            assert_eq!(db.list(&Filter::default()).unwrap().len(), 2);
+            let archived = db.db.query_row(&format!("SELECT {COLUMNS} FROM replaced_clips WHERE id=?1"), [id], clip).unwrap();
+            assert_eq!(archived.edit.as_ref(), Some(&edit));
+            assert_eq!(archived.notes, "no hits taken");
+            for name in ["a.mp4", "b.mp4"] {
+                assert!(db.by_path(&dir.path().join(name)).unwrap().unwrap().edit.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn moving_over_an_indexed_file_keeps_the_source_and_archives_the_displaced_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, id, mut edit) = one_clip(dir.path());
+        edit.set_muted(2, true);
+        db.set_edit(id, Some(&edit)).unwrap();
+        db.set_title(id, "Original").unwrap();
+        let mut source = db.live(id).unwrap();
+        let target = dir.path().join("Hades/occupied.mp4");
+        std::fs::write(&target, b"the clip").unwrap();
+        db.rescan(dir.path(), real_size).unwrap();
+        let displaced = db.by_path(&target).unwrap().unwrap().id;
+        db.set_notes(displaced, "displaced").unwrap();
+        std::fs::rename(&source.path, &target).unwrap();
+        assert_eq!(db.rescan(dir.path(), |_| panic!("already indexed")).unwrap(),
+            Changes { moved: 1, removed: 1, added: 0 });
+        drop(db);
+        let db = Library::open(&dir.path().join("index/library.db")).unwrap();
+        assert_eq!(db.rescan(dir.path(), real_size).unwrap(), Changes::default());
+        source.path = target;
+        assert_eq!(db.live(id).unwrap(), source);
+        assert!(db.get(displaced).unwrap().is_none());
+        let notes: String = db.db.query_row("SELECT notes FROM replaced_clips WHERE id=?1", [displaced], |r| r.get(0)).unwrap();
+        assert_eq!(notes, "displaced");
     }
 
     #[test]
@@ -769,6 +1381,42 @@ mod tests {
         std::fs::write(&broken, b"now a video").unwrap();
         assert_eq!(lib.rescan(d, probe).unwrap(), Changes { added: 1, ..Default::default() });
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn migrating_a_v2_library_preserves_ids_and_removes_invented_track_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("library.db");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(SCHEMA_V1).unwrap();
+        db.execute_batch(STEPS[0]).unwrap();
+        db.execute_batch("PRAGMA user_version=2;
+            INSERT INTO clips(id,path,game,saved_at,seconds,width,height,fps,bytes,tracks,notes)
+            VALUES (47,'old.mp4','Game',1,5,320,240,30,1,'[\"game\",\"chat\",\"microphone\",\"game\"]','mine');").unwrap();
+        drop(db);
+        let db = Library::open(&file).unwrap();
+        let old = db.get(47).unwrap().unwrap();
+        assert_eq!(old.tracks, [Track::Unknown; 4]);
+        assert_eq!(old.notes, "mine");
+        db.forget(47).unwrap();
+        assert!(db.add(Path::new("new.mp4"), "Game", 2, &meta(5.0), &[]).unwrap() > 47);
+        assert!(file.with_extension("v2.db").exists());
+    }
+
+    #[test]
+    fn simultaneous_first_opens_all_see_the_same_schema() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("library.db");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let db = Library::open(&file).unwrap();
+                    assert!(db.list(&Filter::default()).unwrap().is_empty());
+                });
+            }
+        });
     }
 
     #[test]
@@ -969,6 +1617,75 @@ mod tests {
     }
 
     #[test]
+    fn wheel_gain_round_trips_before_the_next_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, id, mut edit) = one_clip(dir.path());
+        let mut expected = lib.live(id).unwrap();
+        // Five wheel notches down from unity. The editor keeps this exact
+        // float as its guard against a second window changing the clip.
+        edit.set_volume(0, 95.0 * 0.01);
+        lib.save_edit(&expected, &edit).unwrap();
+        expected.edit = Some(edit.clone());
+        assert_eq!(lib.live(id).unwrap().edit, expected.edit);
+        edit.set_muted(0, true);
+        lib.save_edit(&expected, &edit).unwrap();
+        assert!(lib.save_edit(&expected, &edit).is_err());
+        assert_eq!(lib.live(id).unwrap().edit, Some(edit));
+    }
+
+    #[test]
+    fn failed_details_roll_back_and_stale_edits_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, id, mut edit) = one_clip(dir.path());
+        let before = lib.live(id).unwrap();
+        lib.db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF notes ON clips BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+        assert!(lib.set_details(&Details::from(&before), "new", &[], "new notes", true).is_err());
+        assert_eq!(lib.live(id).unwrap(), before);
+        edit.split(7.0);
+        lib.save_edit(&before, &edit).unwrap();
+        assert!(lib.save_edit(&before, &Edit::new(12.0, 3)).is_err());
+        assert_eq!(lib.live(id).unwrap().edit, Some(edit));
+    }
+
+    #[test]
+    fn concurrent_forms_merge_independent_fields_and_reject_conflicts_before_renaming() {
+        let home = tempfile::tempdir().unwrap();
+        let (db, id, _) = one_clip(home.path());
+        let other = Library::open(&home.path().join("index/library.db")).unwrap();
+        let before = Details::from(&db.live(id).unwrap());
+        other.set_details(&before, &before.title, &["new".into()], "new notes", false).unwrap();
+        db.set_details(&before, "my title", &before.tags, &before.notes, false).unwrap();
+        let current = db.live(id).unwrap();
+        assert_eq!(current.title, "my title");
+        assert_eq!(current.tags, ["new"]);
+        assert_eq!(current.notes, "new notes");
+        let later = Details::from(&current);
+        other.set_notes(id, "newest").unwrap();
+        assert!(db.set_details(&later, "unsafe", &[], "conflict", true).is_err());
+        assert!(db.set_details(&before, "stale", &before.tags, &before.notes, false).is_err());
+        assert!(db.set_details(&before, &before.title, &[], &before.notes, false).is_err());
+        assert!(current.path.exists());
+        assert_eq!(db.live(id).unwrap().notes, "newest");
+        db.set_details(&later, "safe", &later.tags, &later.notes, true).unwrap();
+        let renamed = other.live(id).unwrap();
+        assert!(renamed.path.ends_with("safe.mp4"));
+        assert_eq!(renamed.notes, "newest");
+        assert_eq!(renamed.tags, ["new"]);
+        assert!(other.set_details(&later, "safe", &later.tags, &later.notes, true).is_err());
+    }
+
+    #[test]
+    fn a_failed_details_transaction_rolls_back_the_file_rename() {
+        let home = tempfile::tempdir().unwrap();
+        let (db, id, _) = one_clip(home.path());
+        let before = db.live(id).unwrap();
+        db.db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF title ON clips BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+        assert!(db.set_details(&Details::from(&before), "moved", &[], "changed", true).is_err());
+        assert_eq!(db.live(id).unwrap(), before);
+        assert!(!before.path.with_file_name("moved.mp4").exists());
+    }
+
+    #[test]
     fn renaming_a_clip_can_rename_its_file() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -1107,7 +1824,7 @@ mod tests {
         assert_eq!(lib.rescan(d, probe).unwrap(), Changes::default(), "nothing new the second time");
         let clip = &lib.list(&Filter::default()).unwrap()[0];
         assert_eq!((clip.game.as_str(), clip.seconds), ("Hades", 12.0));
-        assert_eq!(clip.tracks, [Track::Game, Track::Chat, Track::Microphone]);
+        assert_eq!(clip.tracks, [Track::Unknown; 3]);
         std::fs::remove_file(&a).unwrap();
         assert_eq!(lib.rescan(d, probe).unwrap(), Changes { removed: 1, ..Default::default() });
         assert!(lib.list(&Filter::default()).unwrap().is_empty());
@@ -1134,6 +1851,192 @@ mod tests {
         std::fs::rename(&away, &d).unwrap();
         assert_eq!(lib.rescan(&d, real_size).unwrap(), Changes::default());
         assert_eq!(lib.get(id).unwrap().unwrap().title, "Kept");
+    }
+
+    #[test]
+    fn offline_staging_does_not_drop_edits_or_bind_the_wrong_volume() {
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path().join("Clips");
+        let p = d.join("Game/a.mp4");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"recording").unwrap();
+        let file = home.path().join("library.db");
+        let db = Library::open(&file).unwrap();
+        db.rescan(&d, real_size).unwrap();
+        let id = db.by_path(&p).unwrap().unwrap().id;
+        db.set_title(id, "Important").unwrap();
+        db.set_notes(id, "Keep").unwrap();
+        let mut edit = Edit::new(12.0, 3);
+        edit.set_muted(2, true);
+        db.set_edit(id, Some(&edit)).unwrap();
+        let saved = db.live(id).unwrap();
+        drop(db);
+        let away = home.path().join("away");
+        std::fs::rename(&d, &away).unwrap();
+        let db = Library::open(&file).unwrap();
+        assert!(db.prepare_root(&d).is_err());
+        assert!(!d.exists());
+        std::fs::create_dir_all(d.join(".incoming-example")).unwrap();
+        for f in [".hidden", "unrelated", "new.mp4"] {
+            std::fs::write(d.join(f), b"unrelated").unwrap();
+            assert!(db.prepare_root(&d).is_err());
+            assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        }
+        // Upgrade with no recorded volume identity while offline.
+        db.db.execute("DELETE FROM library_roots", []).unwrap();
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        assert!(db.prepare_root(&d).is_err());
+        std::fs::rename(&d, home.path().join("placeholder")).unwrap();
+        std::fs::rename(&away, &d).unwrap();
+        db.prepare_root(&d).unwrap();
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        assert_eq!(db.live(id).unwrap(), saved);
+        std::fs::remove_file(p).unwrap();
+        assert_eq!(db.rescan(&d, real_size).unwrap().removed, 1);
+    }
+
+    #[test]
+    fn imports_require_the_bound_game_drive_even_under_a_connected_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("Media");
+        let game = root.join("Imported");
+        let drive = home.path().join("Away");
+        let src = home.path().join("new.mp4");
+        let wanted = game.join("new.mp4");
+        std::fs::write(&src, b"video").unwrap();
+        let db = Library::in_memory().unwrap();
+        db.select_root(&game).unwrap();
+        db.select_root(&root).unwrap();
+        std::fs::rename(&game, &drive).unwrap();
+        std::fs::create_dir(&game).unwrap();
+        assert!(db.check_destination(&wanted).is_err());
+        assert!(db.import(&root, "Imported", &src).is_err());
+        assert_eq!(std::fs::read_dir(&game).unwrap().count(), 0);
+        std::fs::write(&wanted, b"wrong drive").unwrap();
+        assert!(db.import(&root, "Other", &wanted).is_err());
+        std::fs::rename(&game, home.path().join("Placeholder")).unwrap();
+        std::fs::rename(&drive, &game).unwrap();
+        assert_eq!(db.import(&root, "Imported", &src).unwrap(), wanted);
+        assert_eq!(db.rescan(&root, real_size).unwrap().added, 1);
+        assert_eq!(db.rescan(&root, real_size).unwrap(), Changes::default());
+        assert_eq!(std::fs::read(&wanted).unwrap(), b"video");
+        assert!(db.by_path(&wanted).unwrap().is_some());
+    }
+
+    #[test]
+    fn selecting_an_offline_folder_or_its_parent_preserves_all_clip_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = home.path().join("Media");
+        let d = parent.join("Clips");
+        let p = d.join("Game/a.mp4");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"recording").unwrap();
+        let db = Library::open(&home.path().join("library.db")).unwrap();
+        db.rescan(&d, real_size).unwrap();
+        let id = db.by_path(&p).unwrap().unwrap().id;
+        db.set_title(id, "Important").unwrap();
+        db.set_notes(id, "Keep").unwrap();
+        let mut edit = Edit::new(12.0, 3);
+        edit.set_muted(2, true);
+        db.set_edit(id, Some(&edit)).unwrap();
+        let saved = db.live(id).unwrap();
+
+        let away = home.path().join("away");
+        std::fs::rename(&d, &away).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let other = home.path().join("Other");
+        db.select_root(&other).unwrap();
+        assert_eq!(db.rescan(&other, real_size).unwrap(), Changes::default());
+        assert!(db.select_root_with(&d, || panic!("cannot persist an offline selection")).is_err());
+        assert!(db.select_root(&d.join("Game")).is_err());
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        db.select_root(&parent).unwrap();
+        assert_eq!(db.rescan(&parent, real_size).unwrap(), Changes::default());
+        // A same-named substitute cannot replace the original row either.
+        std::fs::write(&p, b"unrelated").unwrap();
+        assert_eq!(db.rescan(&parent, |_| panic!("offline media was probed")).unwrap(), Changes::default());
+        assert!(db.open_clip(&parent, &p, real_size).is_err());
+        assert!(db.add(&p, "Game", 1, &meta(12.0), &[]).is_err());
+        std::fs::rename(&d, home.path().join("placeholder")).unwrap();
+        std::fs::rename(&away, &d).unwrap();
+        db.select_root(&d).unwrap();
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        assert_eq!(db.live(id).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_failed_settings_write_does_not_bind_a_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path().join("Clips");
+        let db = Library::in_memory().unwrap();
+        assert!(db.select_root_with(&d, || {
+            assert!(d.is_dir());
+            Err(std::io::Error::other("settings unavailable"))
+        }).is_err());
+        assert!(db.known_root(&d).unwrap().is_none());
+    }
+
+    #[test]
+    fn migrating_an_all_renamed_v3_library_needs_matching_file_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let d = home.path().join("Clips");
+        let p = d.join("Game/a.mp4");
+        let new = d.join("Game/b.mp4");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"recording").unwrap();
+        let file = home.path().join("library.db");
+        let db = Library::open(&file).unwrap();
+        db.rescan(&d, real_size).unwrap();
+        let id = db.by_path(&p).unwrap().unwrap().id;
+        db.set_title(id, "Important").unwrap();
+        db.set_notes(id, "Keep").unwrap();
+        let mut saved = db.live(id).unwrap();
+        db.db.execute_batch("DROP TABLE library_roots; DROP INDEX clips_by_trash; PRAGMA user_version=3;").unwrap();
+        drop(db);
+
+        std::fs::rename(&p, &new).unwrap();
+        let away = home.path().join("away");
+        std::fs::rename(&d, &away).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"unrelated").unwrap();
+        let db = Library::open(&file).unwrap();
+        assert!(db.prepare_root(&d).is_err());
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes::default());
+        assert!(db.known_root(&d).unwrap().is_none());
+        std::fs::remove_file(&p).unwrap();
+        let other = home.path().join("Other");
+        db.select_root(&other).unwrap();
+        assert_eq!(db.rescan(&other, real_size).unwrap(), Changes::default());
+        assert_eq!(db.get(id).unwrap().as_ref(), Some(&saved));
+        std::fs::rename(&d, home.path().join("placeholder")).unwrap();
+        std::fs::rename(&away, &d).unwrap();
+        db.prepare_root(&d).unwrap();
+        assert_eq!(db.rescan(&d, real_size).unwrap(), Changes { moved: 1, ..Changes::default() });
+        saved.path = new;
+        assert_eq!(db.live(id).unwrap(), saved);
+    }
+
+    #[test]
+    fn direct_registration_never_transfers_an_old_batch_or_edit() {
+        for pending in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (db, id, _) = one_clip(home.path());
+            let other = Library::open(&home.path().join("index/library.db")).unwrap();
+            let path = db.live(id).unwrap().path;
+            let batch = pending.then(|| db.trash(&[id], 1000).unwrap());
+            if pending { assert!(other.add(&path, "Game", 2, &meta(12.0), &[]).is_err()); }
+            std::fs::rename(&path, home.path().join("old")).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            let tracks = [Track::Unknown; 8];
+            let fresh = other.add(&path, "Game", 2, &real_size(&path).unwrap(), &tracks).unwrap();
+            assert_ne!(id, fresh);
+            assert!(db.claim_trash(batch, 12000).unwrap().is_empty());
+            let c = db.live(fresh).unwrap();
+            assert!(c.notes.is_empty() && c.edit.is_none() && !c.favorite && c.tags.is_empty());
+            assert_eq!(c.tracks, tracks);
+            assert_eq!(db.db.query_row("SELECT notes FROM replaced_clips WHERE id=?1", [id], |r| r.get::<_,String>(0)).unwrap(), "no hits taken");
+            assert_eq!(db.rescan(home.path(), real_size).unwrap(), Changes::default());
+        }
     }
 
     #[test]
@@ -1164,6 +2067,37 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_scans_keep_edits_until_the_original_folder_can_reconcile_moves() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Old");
+        let new = home.path().join("New");
+        let (db, id, mut edit) = one_clip(&old);
+        edit.set_muted(2, true);
+        db.set_edit(id, Some(&edit)).unwrap();
+        let mut saved = db.live(id).unwrap();
+        db.select_root(&new).unwrap();
+        let renamed = old.join("Hades/renamed.mp4");
+        std::fs::rename(&saved.path, &renamed).unwrap();
+        assert_eq!(db.rescan(&new, real_size).unwrap(), Changes::default());
+        drop(db);
+        let db = Library::open(&old.join("index/library.db")).unwrap();
+        assert_eq!(db.rescan(&new, real_size).unwrap(), Changes::default());
+        assert_eq!(db.get(id).unwrap(), Some(saved.clone()));
+        db.select_root(&old).unwrap();
+        assert_eq!(db.rescan(&old, real_size).unwrap().moved, 1);
+        saved.path = renamed;
+        saved.title = "renamed".into();
+        assert_eq!(db.live(id).unwrap(), saved);
+
+        // A verified, unique cross-root move can still be reconciled.
+        let target = new.join("again.mp4");
+        std::fs::rename(saved.path, &target).unwrap();
+        assert_eq!(db.rescan(&new, real_size).unwrap().moved, 1);
+        assert_eq!(db.live(id).unwrap().path, target);
+        assert_eq!(db.live(id).unwrap().edit, Some(edit));
+    }
+
+    #[test]
     fn a_clip_from_another_clip_folder_is_kept_while_that_folder_is_away() {
         let dir = tempfile::tempdir().unwrap();
         let (old, new) = (dir.path().join("Old"), dir.path().join("New"));
@@ -1179,10 +2113,14 @@ mod tests {
         let away = dir.path().join("away");
         std::fs::rename(&old, &away).unwrap();
         assert_eq!(lib.rescan(&new, real_size).unwrap(), Changes::default());
-        // Back, and the clip deleted from it: now it is gone.
+        std::fs::create_dir_all(old.join("Hades")).unwrap();
+        assert_eq!(lib.rescan(&new, real_size).unwrap(), Changes::default());
+        std::fs::rename(&old, dir.path().join("placeholder")).unwrap();
+        // Back, and the clip deleted from it: only scanning Old confirms it.
         std::fs::rename(&away, &old).unwrap();
         std::fs::remove_file(old.join("Hades/a.mp4")).unwrap();
-        assert_eq!(lib.rescan(&new, real_size).unwrap().removed, 1);
+        assert_eq!(lib.rescan(&new, real_size).unwrap(), Changes::default());
+        assert_eq!(lib.rescan(&old, real_size).unwrap().removed, 1);
     }
 
     #[cfg(unix)]
@@ -1224,6 +2162,249 @@ mod tests {
         assert_eq!(std::fs::read(d.join("Hades/ace.mp4")).unwrap(), b"the second one");
         // Its own name in other capitals is still just a rename.
         assert_eq!(lib.rename_file(first, "ACE (2)").unwrap(), d.join("Hades/ACE (2).mp4"));
+    }
+
+    #[test]
+    fn a_second_window_cannot_settle_a_live_undo() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path();
+        let writer = Library::open(&folder.join("db")).unwrap();
+        std::fs::write(folder.join("video.mp4"), b"video").unwrap();
+        writer.rescan(folder, real_size).unwrap();
+        let id = writer.list(&Filter::default()).unwrap()[0].id;
+        let batch = writer.trash(&[id], 1000).unwrap();
+        let other = Library::open(&folder.join("db")).unwrap();
+        assert!(other.claim_trash(None, 8000).unwrap().is_empty());
+        assert_eq!(writer.undo_batch(batch).unwrap(), 1);
+        assert_eq!(writer.undo_batch(batch).unwrap(), 0);
+        let batch = writer.trash(&[id], 9000).unwrap();
+        assert_eq!(other.claim_trash(None, 20000).unwrap().len(), 1);
+        assert!(writer.claim_trash(Some(batch), 20001).unwrap().is_empty());
+        assert_eq!(writer.undo_batch(batch).unwrap(), 0);
+        writer.restore_some(&[id]).unwrap();
+        let batch = writer.trash(&[id], 30000).unwrap();
+        std::fs::write(folder.join("video.mp4"), b"different").unwrap();
+        assert!(writer.claim_trash(Some(batch), 40000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claimed_path_stays_reserved_and_an_expired_worker_cannot_delete_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (db, id, _) = one_clip(home.path());
+        let batch = db.trash(&[id], 1000).unwrap();
+        assert!(!db.trash_due(10999).unwrap());
+        assert!(db.trash_due(11000).unwrap());
+        let c = db.claim_trash(Some(batch), 11000).unwrap().remove(0);
+        assert!(db.claimed_file(&c, 11000).unwrap());
+        assert!(!db.trash_due(611000).unwrap());
+        assert!(db.trash_due(611001).unwrap());
+        let next = db.claim_trash(None, 611001).unwrap().remove(0);
+        db.finish_claim(id, 11000, true).unwrap();
+        assert!(!db.claimed_file(&c, 11000).unwrap());
+        assert!(db.claimed_file(&next, 611001).unwrap());
+        std::fs::rename(&c.path, home.path().join("old")).unwrap();
+        assert_ne!(db.export_path(&c.path).unwrap(), c.path);
+        std::fs::write(&c.path, b"another export").unwrap();
+        assert!(db.add(&c.path, "new", 7, &real_size(&c.path).unwrap(), &[]).is_err());
+        assert!(!db.claimed_file(&next, 611001).unwrap());
+        db.finish_claim(id, 611001, false).unwrap();
+        db.rescan(home.path(), real_size).unwrap();
+        let fresh = db.by_path(&c.path).unwrap().unwrap();
+        assert_ne!(fresh.id, id);
+        assert!(fresh.edit.is_none());
+        assert!(db.in_trash().unwrap().is_empty());
+    }
+
+    fn touch(file: &Path) {
+        let modified = file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn timestamp_changes_offer_explicit_recovery_after_reopening_and_protect_new_work() {
+        let home = tempfile::tempdir().unwrap();
+        let (db, id, mut edit) = one_clip(home.path());
+        edit.set_muted(2, true);
+        db.set_edit(id, Some(&edit)).unwrap();
+        let original = db.live(id).unwrap();
+        touch(&original.path);
+        db.rescan(home.path(), real_size).unwrap();
+        let fresh = db.by_path(&original.path).unwrap().unwrap();
+        assert_ne!(fresh.id, id);
+        assert!(fresh.edit.is_none());
+        assert_eq!(db.recoverable().unwrap().get(&fresh.id), Some(&id));
+        assert!(db.restore_previous(fresh.id, id + 123).is_err());
+        let other = Library::open(&home.path().join("index/library.db")).unwrap();
+        other.set_notes(fresh.id, "new work").unwrap();
+        assert!(db.restore_previous(fresh.id, id).is_err());
+        assert_eq!(db.live(fresh.id).unwrap().notes, "new work");
+        other.set_notes(fresh.id, "").unwrap();
+        other.restore_previous(fresh.id, id).unwrap();
+        assert!(db.recoverable().unwrap().is_empty());
+        assert_eq!(db.rescan(home.path(), real_size).unwrap(), Changes::default());
+        assert_eq!(db.live(id).unwrap(), original);
+    }
+
+    #[test]
+    fn same_length_replacements_and_stale_recovery_requests_keep_their_own_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let (db, id, _) = one_clip(home.path());
+        let path = db.live(id).unwrap().path;
+        touch(&path);
+        db.rescan(home.path(), real_size).unwrap();
+        let fresh = db.by_path(&path).unwrap().unwrap();
+        std::fs::write(&path, b"not same").unwrap();
+        touch(&path);
+        assert!(db.restore_previous(fresh.id, id).is_err());
+        db.rescan(home.path(), real_size).unwrap();
+        assert!(db.recoverable().unwrap().is_empty());
+        let unrelated = db.by_path(&path).unwrap().unwrap();
+        assert!(unrelated.edit.is_none() && unrelated.notes.is_empty());
+        // Even identical bytes at the same path on another inode are not
+        // enough to authorize recovery.
+        std::fs::rename(&path, home.path().join("away")).unwrap();
+        std::fs::write(&path, b"the clip").unwrap();
+        touch(&path);
+        db.rescan(home.path(), real_size).unwrap();
+        assert!(db.recoverable().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacements_do_not_reuse_clip_identity_or_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Clips");
+        std::fs::create_dir(&folder).unwrap();
+        let a = folder.join("a.mp4");
+        let b = folder.join("b.mp4");
+        std::fs::write(&a, b"one").unwrap();
+        let db = Library::in_memory().unwrap();
+        db.rescan(&folder, real_size).unwrap();
+        let first = db.list(&Filter::default()).unwrap()[0].id;
+        db.set_notes(first, "old notes").unwrap();
+        std::fs::rename(&a, root.path().join("away")).unwrap();
+        std::fs::write(&b, b"two").unwrap();
+        assert_eq!(db.rescan(&folder, real_size).unwrap().moved, 0);
+        let next = db.list(&Filter::default()).unwrap().remove(0);
+        assert!(next.notes.is_empty());
+        std::fs::write(&b, b"longer").unwrap();
+        assert!(db.live(next.id).is_err());
+        db.rescan(&folder, real_size).unwrap();
+        let last = db.list(&Filter::default()).unwrap().remove(0);
+        assert_eq!(last.bytes, 6);
+        assert_ne!(last.id, next.id);
+        db.forget(last.id).unwrap();
+        db.rescan(&folder, real_size).unwrap();
+        assert!(db.set_title(last.id, "stale").is_err());
+    }
+
+    #[test]
+    fn a_direct_open_does_not_wait_for_an_unrelated_probe() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Clips");
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = home.path().join("library.db");
+        let scanner = Library::open(&db_path).unwrap();
+        let indexed = dir.join("indexed.mp4");
+        std::fs::write(&indexed, b"indexed").unwrap();
+        scanner.rescan(&dir, real_size).unwrap();
+        let slow = dir.join("slow.mp4");
+        std::fs::write(&slow, b"slow").unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let root = &dir;
+            scope.spawn(move || {
+                scanner.rescan(root, |p| {
+                    assert_eq!(p, slow);
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    real_size(p)
+                }).unwrap();
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let db = Library::open(&db_path).unwrap();
+            let clip = db.open_clip(&dir, &indexed, |_| panic!("already indexed")).unwrap().unwrap();
+            assert_eq!(clip.path, indexed);
+            let new = dir.join("new.mp4");
+            std::fs::write(&new, b"new").unwrap();
+            let clip = db.open_clip(&dir, &new, |p| {
+                assert_eq!(p, new);
+                // The recorder finishes registration during discovery.
+                db.add(p, "Recorded", 123, &meta(9.0), &[Track::Chat]).unwrap();
+                real_size(p)
+            }).unwrap().unwrap();
+            assert_eq!((clip.saved_at, clip.tracks), (123, vec![Track::Chat]));
+            resume.send(()).unwrap();
+        });
+    }
+
+    #[test]
+    fn direct_opens_reject_missing_replaced_and_unavailable_files() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Clips");
+        let file = dir.join("clip.mp4");
+        let db = Library::in_memory().unwrap();
+        assert!(db.open_clip(&dir, &file, |_| panic!("missing")).is_err());
+        assert!(!dir.exists());
+        std::fs::create_dir(&dir).unwrap();
+        let outside = home.path().join("outside.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+        assert!(db.open_clip(&dir, &outside, |_| panic!("outside")).is_err());
+        std::fs::write(&file, b"clip").unwrap();
+        let clip = db.open_clip(&dir, &file, real_size).unwrap().unwrap();
+        db.set_notes(clip.id, "private").unwrap();
+        let renamed = dir.join("renamed.mp4");
+        std::fs::rename(&file, &renamed).unwrap();
+        assert!(db.open_clip(&dir, &renamed, real_size).unwrap().is_none());
+        db.rescan(&dir, real_size).unwrap();
+        assert_eq!(db.open_clip(&dir, &renamed, real_size).unwrap().unwrap().notes, "private");
+        std::fs::write(&renamed, b"replacement").unwrap();
+        assert!(db.open_clip(&dir, &renamed, real_size).is_err());
+        std::fs::rename(&dir, home.path().join("Disconnected")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"unrelated").unwrap();
+        assert!(db.open_clip(&dir, &file, |_| panic!("different drive")).is_err());
+    }
+
+    #[test]
+    fn idle_polls_notice_subfolders_retry_probes_and_eventually_reconcile_in_place_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("Game");
+        std::fs::create_dir(&folder).unwrap();
+        let db = Library::in_memory().unwrap();
+        db.rescan_if_due(root, real_size).unwrap();
+        let file = folder.join("new.mp4");
+        std::fs::write(&file, b"new").unwrap();
+        // Make the changed directory time deterministic on coarse filesystems.
+        db.last_scan.borrow_mut().as_mut().unwrap().folders[1].1 = Some(std::time::UNIX_EPOCH);
+        db.rescan_if_due(root, |_| Err(ProbeError::Spawn(std::io::ErrorKind::TimedOut.into()))).unwrap();
+        assert_eq!(db.rescan_if_due(root, real_size).unwrap().added, 1);
+        let first = db.last_scan.borrow().as_ref().unwrap().at;
+        std::fs::write(&file, b"changed in place").unwrap();
+        db.rescan_if_due(root, |_| panic!("idle poll did not need a full walk")).unwrap();
+        assert_eq!(db.last_scan.borrow().as_ref().unwrap().at, first);
+        db.last_scan.borrow_mut().as_mut().unwrap().at -= std::time::Duration::from_secs(61);
+        assert_eq!(db.rescan_if_due(root, real_size).unwrap().added, 1);
+        assert_eq!(db.by_path(&file).unwrap().unwrap().bytes, 16);
+    }
+
+    #[test]
+    fn a_bulk_move_of_clips_with_identical_samples_preserves_each_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Old");
+        let new = dir.path().join("New");
+        std::fs::create_dir(&old).unwrap();
+        for i in 0..256 { std::fs::write(old.join(format!("{i}.mp4")), b"same").unwrap(); }
+        let db = Library::in_memory().unwrap();
+        db.rescan(dir.path(), real_size).unwrap();
+        let before = db.list(&Filter::default()).unwrap();
+        std::fs::rename(old, &new).unwrap();
+        let changes = db.rescan(dir.path(), |_| panic!("a move does not require probing")).unwrap();
+        assert_eq!(changes, Changes { moved: 256, ..Default::default() });
+        for clip in before {
+            assert_eq!(db.live(clip.id).unwrap().path, new.join(clip.path.file_name().unwrap()));
+        }
     }
 
     #[test]
@@ -1350,9 +2531,9 @@ mod tests {
     }
 
     #[test]
-    fn tracks_are_guessed_from_their_number() {
+    fn imports_do_not_invent_track_sources() {
         assert_eq!(guess_tracks(0), []);
-        assert_eq!(guess_tracks(2), [Track::Game, Track::Microphone]);
-        assert_eq!(guess_tracks(3), [Track::Game, Track::Chat, Track::Microphone]);
+        assert_eq!(guess_tracks(2), [Track::Unknown; 2]);
+        assert_eq!(guess_tracks(3), [Track::Unknown; 3]);
     }
 }

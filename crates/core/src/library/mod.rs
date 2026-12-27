@@ -4,7 +4,7 @@
 pub mod db;
 pub mod probe;
 
-pub use db::{Changes, Clip, Filter, Library, LibraryError, Order, Shelf, TagCount, tags_from};
+pub use db::{Changes, Clip, Details, Filter, Library, LibraryError, Order, Shelf, TagCount, tags_from};
 pub use probe::{Meta, probe};
 
 use crate::games::{DESKTOP, folder_name};
@@ -31,11 +31,15 @@ pub fn clip_path(dir: &Path, game: &str, when: DateTime<Local>) -> PathBuf {
 
 /// `path`, or the same name with a number when a file is already there.
 pub fn free_path(path: &Path) -> PathBuf {
+    free_path_except(path, |_| false)
+}
+
+fn free_path_except(path: &Path, reserved: impl Fn(&Path) -> bool) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut candidate = path.to_path_buf();
     let mut n = 2;
-    while candidate.exists() {
+    while reserved(&candidate) || std::fs::symlink_metadata(&candidate).is_ok() {
         candidate = path.with_file_name(format!("{stem} ({n}){ext}"));
         n += 1;
     }
@@ -94,16 +98,23 @@ pub fn is_clip_name(name: &str) -> bool {
 /// Every clip file under the clip folder, in whatever folders the user
 /// sorted them into. Hidden files and folders are left alone.
 pub fn files(dir: &Path) -> Vec<PathBuf> {
-    fn videos(dir: &Path, deeper: usize, out: &mut Vec<PathBuf>) {
+    files_with_dirs(dir, |_| true)
+}
+
+fn files_with_dirs(dir: &Path, mut visit: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
+    fn videos(dir: &Path, deeper: usize, out: &mut Vec<PathBuf>, visit: &mut impl FnMut(&Path) -> bool) {
+        if !visit(dir) { return; }
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            // Directory entries often already carry their type. Keep following
+            // symlinks as before, within the same depth limit.
+            if entry.file_type().map_or_else(|_| path.is_dir(), |t| t.is_dir() || (t.is_symlink() && path.is_dir())) {
                 if deeper > 0 {
-                    videos(&path, deeper - 1, out);
+                    videos(&path, deeper - 1, out, visit);
                 }
             } else if is_clip_name(&name) {
                 out.push(path);
@@ -111,7 +122,7 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    videos(dir, DEEPEST, &mut out);
+    videos(dir, DEEPEST, &mut out, &mut visit);
     out.sort();
     out
 }
@@ -126,41 +137,103 @@ pub fn file_stem_for(title: &str) -> Option<String> {
     Some(folder_name(trimmed))
 }
 
-/// Bring a video made elsewhere into the clip folder, under `game`: a copy,
-/// so the file the user dropped stays where it was. A file already in the
-/// clip folder is left where it is. The copy keeps the file's own time, so
-/// the clip sits in the library at the day it was made.
-pub fn import(dir: &Path, game: &str, file: &Path) -> std::io::Result<PathBuf> {
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if !is_clip_name(&name) || !file.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{name} is not a video Zenith plays")));
-    }
-    if file.starts_with(dir) {
-        return Ok(file.to_path_buf());
-    }
-    let folder = dir.join(folder_name(game));
-    std::fs::create_dir_all(&folder)?;
-    let target = free_path(&folder.join(&name));
-    // Under an unfinished file's name until every byte is there, so a
-    // rescan in the middle does not take half a video for a clip.
-    let part = target.with_extension(format!("part.{}", target.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()));
-    let copied = std::fs::copy(file, &part).and_then(|_| {
-        if let Ok(modified) = std::fs::metadata(file).and_then(|m| m.modified()) {
-            // Without it the clip is dated today: not worth refusing the file for.
-            let _ = std::fs::File::options().write(true).open(&part).and_then(|f| f.set_modified(modified));
+impl Library {
+    /// Copy an external video into the chosen game folder, keeping its time.
+    /// A file already under the library is left in place. Check nested roots
+    /// on both paths, including after a long copy, before publishing it.
+    pub fn import(&self, dir: &Path, game: &str, file: &Path) -> Result<PathBuf, LibraryError> {
+        self.prepare_root(dir)?;
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if !is_clip_name(&name) || !file.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{name} is not a video Zenith plays")).into());
         }
-        std::fs::rename(&part, &target)
-    });
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
+        if file.starts_with(dir) {
+            self.check_destination(file)?;
+            return Ok(file.to_path_buf());
+        }
+        let folder = dir.join(folder_name(game));
+        let wanted = folder.join(name.as_ref());
+        self.check_destination(&wanted)?;
+        std::fs::create_dir_all(&folder)?;
+        let part = copy_part(file, &wanted)?;
+        self.check_destination(&wanted)?;
+        Ok(publish(&part, &wanted)?)
     }
-    Ok(target)
+}
+
+/// Atomic publication. Never emulate this with exists() followed by rename().
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (src, dst) = (wide(from), wide(to));
+        // SAFETY: both paths are live, nul-terminated UTF-16 buffers.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)?;
+    }
+    Ok(())
+}
+
+pub fn publish(from: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+    let mut name = wanted.to_path_buf();
+    for _ in 0..100 {
+        match rename_new(from, &name) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => name = free_path(wanted),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+pub fn copy_to_new(from: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+    publish(&copy_part(from, wanted)?, wanted)
+}
+
+fn copy_part(from: &Path, wanted: &Path) -> std::io::Result<tempfile::TempPath> {
+    let mut input = std::fs::File::open(from)?;
+    let mut part = tempfile::Builder::new().prefix(".zenith-copy-").tempfile_in(wanted.parent().unwrap_or(Path::new(".")))?;
+    std::io::copy(&mut input, &mut part)?;
+    if let Ok(modified) = input.metadata()?.modified() {
+        let _ = part.as_file().set_modified(modified);
+    }
+    part.as_file().sync_all()?;
+    Ok(part.into_temp_path())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_publication_preserves_every_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let wanted = dir.path().join("clip.mp4");
+        std::fs::write(&wanted, "other").unwrap();
+        let jobs: Vec<_> = (0..5).map(|i| {
+            let path = wanted.clone();
+            std::thread::spawn(move || {
+                let tmp = path.with_extension(i.to_string());
+                std::fs::write(&tmp, [i]).unwrap();
+                let actual = publish(&tmp, &path).unwrap();
+                assert_eq!(std::fs::read(actual).unwrap(), [i]);
+            })
+        }).collect();
+        for job in jobs { job.join().unwrap(); }
+        assert_eq!(std::fs::read(wanted).unwrap(), b"other");
+    }
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> DateTime<Local> {
         Local.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
@@ -262,18 +335,19 @@ mod tests {
         let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
 
-        let first = import(&clips, "Hades: II", &source).unwrap();
+        let db = Library::in_memory().unwrap();
+        let first = db.import(&clips, "Hades: II", &source).unwrap();
         assert_eq!(first, clips.join("Hades II/ace.mp4"));
         assert_eq!(std::fs::read(&first).unwrap(), b"a video");
         assert!(source.is_file(), "the dropped file stays where it was");
         assert_eq!(saved_at(&first), 1_700_000_000, "and the copy keeps its day");
         // The same name again sits beside the first; nothing unfinished is left.
-        assert_eq!(import(&clips, "Hades: II", &source).unwrap(), clips.join("Hades II/ace (2).mp4"));
+        assert_eq!(db.import(&clips, "Hades: II", &source).unwrap(), clips.join("Hades II/ace (2).mp4"));
         assert_eq!(files(&clips).len(), 2);
         assert_eq!(std::fs::read_dir(clips.join("Hades II")).unwrap().count(), 2);
         // Already in the library: left where it is.
-        assert_eq!(import(&clips, "Other", &first).unwrap(), first);
-        assert!(import(&clips, "Hades", &elsewhere.join("notes.txt")).is_err());
-        assert!(import(&clips, "Hades", &elsewhere.join("gone.mp4")).is_err());
+        assert_eq!(db.import(&clips, "Other", &first).unwrap(), first);
+        assert!(db.import(&clips, "Hades", &elsewhere.join("notes.txt")).is_err());
+        assert!(db.import(&clips, "Hades", &elsewhere.join("gone.mp4")).is_err());
     }
 }

@@ -49,28 +49,60 @@ Window {
     // clip folder, asking the recorder) is not cut off half way.
     Timer { id: leaving; property int code: 0; interval: 600; onTriggered: Qt.exit(code) }
     function leave(words, code) { console.log("zenith-clips: " + words); leaving.code = code; leaving.start() }
+    // On Windows Ready only means downloaded. Launch the verified offer
+    // while this process still owns it and report exactly what completed.
+    function finishCommandUpdate(windows, version, launch) {
+        if (!windows) { return { message: "version " + version + " is in place", code: 0 } }
+        const error = launch()
+        return error ? { message: error, code: 1 }
+                     : { message: "started installer for version " + version, code: 0 }
+    }
     onUpdatesChanged: {
         if (!updateAndQuit || leaving.running) { return }
         if (updates.state === "available") {
             if (updates.here === "portable") { Updates.install() } else { leave("version " + updates.latest + " is out; this copy does not update itself", 0) }
-        } else if (updates.state === "ready") { leave("version " + updates.latest + " is in place", 0) }
+        } else if (updates.state === "ready") {
+            const result = finishCommandUpdate(Qt.platform.os === "windows", updates.latest, () => Updates.restart())
+            leave(result.message, result.code)
+        }
         else if (updates.state === "current") { leave("this is the newest version", 0) }
         else if (updates.state === "failed") { leave(updates.error, 1) }
     }
     Timer { interval: 20 * 1000; running: true; onTriggered: Updates.check(false) }
     Timer { interval: 6 * 60 * 60 * 1000; running: true; repeat: true; onTriggered: Updates.check(false) }
     // Ten seconds of running is a good start: a version on trial is kept.
-    Timer { interval: 10 * 1000; running: true; onTriggered: Updates.startedWell() }
+    // Only a working window that has drawn and opened its library can
+    // retire a trial backup. The recorder may intentionally be stopped.
+    function confirmStart() {
+        if (firstFrame && !library.loading && !library.readProblem) { Updates.startedWell() }
+    }
+    Timer { interval: 10 * 1000; running: true; onTriggered: window.confirmStart() }
 
     // Start the new version in this one's place. Zenith only closes when
     // that was begun; when it could not be, it stays and says why.
-    function restartToFinish() {
-        const why = Updates.restart()
-        if (why === "") { Qt.quit() } else { say(why) }
+    // The title bar and Settings share the same exit checks. Losing focus
+    // commits text still in a field before flush inspects pending changes.
+    function restartToFinish(launch) {
+        if (Editor.exportBusy()) { say("Finish or cancel the export before restarting."); return }
+        if (window.activeFocusItem) { window.activeFocusItem.focus = false }
+        if (editor.item && editor.item.flush && !editor.item.flush()) { return }
+        const why = launch ? launch() : Updates.restart()
+        if (why === "") { Library.handoffTrash(); Qt.quit() } else { say(why) }
     }
 
+    Connections {
+        target: Settings
+        function onRecorderStarted(problem) {
+            if (problem) { window.say(problem) }
+            Recorder.poll()
+        }
+        function onReloadFailed(message) { window.say("Saved locally. Recorder could not apply settings. " + message) }
+    }
     function say(message) {
-        settleTrash()
+        if (toast.undo) {
+            toast.text = message + "\n" + toast.deletion
+            return
+        }
         toast.text = message
         toast.shown = true
         toastTimer.interval = 3200
@@ -80,6 +112,7 @@ Window {
     // clips that went to the trash can be brought back until then.
     function offerUndo(message) {
         toast.text = message
+        toast.deletion = message
         toast.undo = true
         toast.shown = true
         toastTimer.interval = 7000
@@ -96,12 +129,20 @@ Window {
         toast.undo = false
         library.finishTrash()
     }
-    // Closing while an export runs is asked about first: it would stop
-    // the export. Otherwise (or once that is answered) closing leaves
-    // nothing half done: no clips half way to the trash, no setting changed
-    // a moment ago and not kept yet, no last steps of a clip's sync unkept.
-    // (What is still running then, an export that was to be stopped, is
-    // seen to an end after the window has gone: see `main.rs`.)
+    // Flush pending settings and edits before leaving. A closing window
+    // hands off a persisted Undo batch without waiting for OS Trash.
+    function leaveEditor(clip) {
+        if (Editor.exportBusy()) {
+            say("Export in progress. Finish or cancel it before leaving.")
+            return
+        }
+        if (editor.item && editor.item.flush && editor.item.flush() === false) { return }
+        Qt.callLater(() => {
+            editor.source = ""
+            if (clip) { editor.setSource("EditorPage.qml", { entry: clip }) }
+            else { library.refresh() }
+        })
+    }
     property bool closeAnyway: false
     onClosing: close => {
         if (Editor.exportBusy() && !closeAnyway) {
@@ -109,13 +150,16 @@ Window {
             closeSheet.show()
             return
         }
+        if (editor.item && editor.item.flush && editor.item.flush() === false) {
+            close.accepted = false
+            return
+        }
         toast.undo = false
-        Library.finishTrashNow()
-        if (editor.item && editor.item.flush) { editor.item.flush() }
+        Library.handoffTrash()
         Editor.settle()
         // Closed by its user is a start that went well, however short: a
         // version on trial is not taken back for being closed quickly.
-        Updates.startedWell()
+        confirmStart()
     }
 
     Rectangle { anchors.fill: parent; color: Theme.bg }
@@ -245,6 +289,7 @@ Window {
         onSay: message => window.say(message)
         onOfferUndo: message => window.offerUndo(message)
         onUndoAsked: window.undo()
+        onSettingsWanted: editor.setSource("SettingsPage.qml", {})
         onOpenClip: clip => editor.setSource("EditorPage.qml", { entry: clip })
     }
 
@@ -258,23 +303,50 @@ Window {
         anchors.topMargin: window.ownFrame ? top.height : 0
         focus: true
         onLoaded: item.forceActiveFocus()
+        onSourceChanged: window.pendingClip = ""
     }
     Connections {
         target: editor.item
         // Not every page has every one of these to say.
         ignoreUnknownSignals: true
-        function onClosed() { editor.source = ""; library.refresh() }
+        function onClosed() { window.leaveEditor(null) }
+        function onRestartRequested() { window.restartToFinish() }
         // From one clip to another: once the page that asked is done with
         // asking, it goes and the other clip's comes.
-        function onOpenClip(clip) { Qt.callLater(() => { editor.source = ""; editor.setSource("EditorPage.qml", { entry: clip }) }) }
+        function onOpenClip(clip) { window.leaveEditor(clip) }
         function onSay(message) { window.say(message) }
         // From the settings: the first steps once more.
         function onWelcome() { Qt.callLater(() => { editor.source = ""; editor.setSource("WelcomePage.qml", {}) }) }
     }
 
+    property string pendingClip: ""
+    Timer {
+        interval: 200
+        running: window.pendingClip !== ""
+        onTriggered: {
+            if (!toast.shown && window.pendingClip) {
+                toast.text = qsTr("Opening clip…")
+                toast.shown = true
+            }
+        }
+    }
+    onPendingClipChanged: {
+        if (!pendingClip && toast.text === qsTr("Opening clip…")) { toast.shown = false }
+    }
+    Connections {
+        target: Library
+        function onClipOpened(path, entry, problem) {
+            if (path !== window.pendingClip) { return }
+            window.pendingClip = ""
+            if (problem) { window.say(problem); return }
+            editor.setSource("EditorPage.qml", { entry: JSON.parse(entry) })
+        }
+    }
+
     // `--edit` opens the newest clip in the editor at once; `--size
     // 2560x1400` opens the window that big, for a look at a large screen.
     Component.onCompleted: {
+        if (window.updates.recoveryError) { window.say(window.updates.recoveryError) }
         const size = Qt.application.arguments.indexOf("--size")
         if (size >= 0) {
             const wanted = (Qt.application.arguments[size + 1] || "").split("x").map(n => parseInt(n))
@@ -289,15 +361,15 @@ Window {
         }
         const open = Qt.application.arguments.indexOf("--open")
         if (open >= 0) {
-            Library.rescan()
-            const wanted = Qt.application.arguments[open + 1]
-            const found = JSON.parse(Library.clips("{}")).find(c => c.path === wanted)
-            if (found) { editor.setSource("EditorPage.qml", { entry: found }) }
+            pendingClip = Qt.application.arguments[open + 1] || ""
+            if (pendingClip) { Library.openClip(pendingClip) }
+            else { window.say("Choose a clip to open.") }
         }
         if (Qt.application.arguments.indexOf("--edit") >= 0) {
             // A library not read yet (a test's fresh one) has its clips first.
             Library.rescan()
             const clips = JSON.parse(Library.clips("{}"))
+            if (clips.error) { window.say(clips.error); return }
             const pick = clips.find(c => c.game !== "Desktop") || clips[0]
             if (pick) { editor.setSource("EditorPage.qml", { entry: pick }) }
         }
@@ -305,6 +377,7 @@ Window {
 
     Rectangle {
         id: toast
+        property string deletion: ""
         property bool shown: false
         property alias text: toastText.text
         // "Undo" is offered beside the words.
@@ -450,14 +523,108 @@ Window {
         interval: 1500
         running: Qt.application.arguments.indexOf("--selftest") >= 0
         onTriggered: {
+            if (Qt.application.arguments.includes("--close-on-undo")) {
+                if (library.clips.length !== 8) { Qt.exit(1); return }
+                library.trashNow([library.clips[0]])
+                if (!toast.undo) { Qt.exit(1); return }
+                window.close()
+                return
+            }
             const page = editor.item
             if (!page) { console.log("selftest: no clip to edit"); Qt.quit(); return }
+            // Write a different window's choice through the same bridge,
+            // leaving this page and its baseline untouched.
+            function setOtherMic(enabled) {
+                const seen = Settings.load()
+                const other = JSON.parse(seen)
+                other.audio.microphone = enabled
+                const kept = JSON.parse(Settings.save(seen, JSON.stringify(other)))
+                return !!kept.audio && kept.audio.microphone === enabled
+            }
+            if (Qt.application.arguments.includes("--welcome")) {
+                if (page.step !== "record" || !page.needsConsent || page.audioInView) { Qt.exit(1); return }
+                page.reviewOptions()
+                if (!page.audioInView || Settings.recordingAllowed()) { Qt.exit(1); return }
+                if (page.cfg.audio.microphone || !setOtherMic(true)) { Qt.exit(1); return }
+                page.next()
+                if (!page.saveBlocked || !page.cfg.audio.microphone || Settings.recordingAllowed()) { Qt.exit(1); return }
+                page.discardSettings()
+                page.set("audio", "microphone", false)
+                if (!page.flush() || JSON.parse(Settings.load()).audio.microphone) { Qt.exit(1); return }
+                console.log("selftest: stale untouched setup blocked and choices reviewed")
+                if (!Qt.application.arguments.includes("--defer-consent")) {
+                    // Opposite order. Another setup window queued a change
+                    // just before this one approved the unchanged config.
+                    const seen = Settings.load()
+                    const queued = JSON.parse(seen)
+                    queued.audio.microphone = true
+                    page.next()
+                    const late = JSON.parse(Settings.save(seen, JSON.stringify(queued)))
+                    if (!late.conflict || JSON.parse(Settings.load()).audio.microphone) { Qt.exit(1); return }
+                    console.log("selftest: consent invalidates a queued microphone change")
+                }
+                console.log("selftest: compact setup reviewed, recording allowed", Settings.recordingAllowed())
+                Qt.quit()
+                return
+            }
             if (page.cfg) {
+                // Exercise the real restart guard with an uncommitted invalid
+                // path. The fake launcher must not be reached on save failure.
+                if (page.folderField) {
+                    const oldFolder = page.cfg.library.dir
+                    if (Qt.application.arguments.includes("--close-settings")) {
+                        page.folderField.edit()
+                        page.folderField.text = oldFolder + "/Before close"
+                        window.close()
+                        return
+                    }
+                    let launches = 0
+                    const install = () => { launches++; return "" }
+                    if (finishCommandUpdate(false, "2", install).code || launches
+                        || finishCommandUpdate(true, "2", install).message !== "started installer for version 2"
+                        || launches !== 1 || finishCommandUpdate(true, "2", () => "failed").code !== 1) {
+                        console.error("selftest: command update handoff"); Qt.exit(1); return
+                    }
+                    console.log("selftest: command update handoff passed")
+                    page.folderField.edit()
+                    page.folderField.text = oldFolder + "/Typed"
+                    if (!page.flush() || JSON.parse(Settings.load()).library.dir !== oldFolder + "/Typed") {
+                        console.error("selftest: lost a focused folder"); Qt.exit(1); return
+                    }
+                    page.folderField.edit()
+                    page.folderField.text = oldFolder
+                    if (!page.flush() || JSON.parse(Settings.load()).library.dir !== oldFolder) { Qt.exit(1); return }
+                    page.folderField.edit()
+                    page.folderField.text = "invalid-relative"
+                    page.leave()
+                    if (!page.saveBlocked || JSON.parse(Settings.load()).library.dir !== oldFolder) { Qt.exit(1); return }
+                    page.discardSettings()
+                    console.log("selftest: focused settings exit passed")
+                    page.folderField.edit()
+                    page.folderField.text = "relative-folder"
+                    let calls = 0
+                    const launch = () => { calls++; return "Test launch" }
+                    window.restartToFinish(launch)
+                    if (calls || !page.saveBlocked) { console.error("selftest: restart bypassed settings"); Qt.exit(1); return }
+                    page.discardSettings()
+                    if (page.cfg.library.dir !== oldFolder || page.saveBlocked) { Qt.exit(1); return }
+                    window.restartToFinish(launch)
+                    const mics = page.withChosen([], "USB", true)
+                    if (calls !== 1 || mics[0].name !== "default_input" || !mics[1].label.includes("Paused")) { Qt.exit(1); return }
+                    console.log("selftest: restart guard and missing input passed")
+                    page.set("audio", "microphone", true)
+                    if (!page.flush() || !setOtherMic(false)) { Qt.exit(1); return }
+                    page.set("capture", "fps", 30)
+                    if (page.flush() || !page.saveBlocked || page.cfg.audio.microphone
+                        || JSON.parse(Settings.load()).audio.microphone) { Qt.exit(1); return }
+                    page.discardSettings()
+                    console.log("selftest: stale settings cannot re-enable the microphone")
+                }
                 // The settings page: change three things and keep them.
                 page.set("capture", "fps", 30)
                 page.set("capture", "buffer_secs", 90)
                 page.set("capture", "resolution", "1920x1080")
-                page.save()
+                if (!page.flush()) { Qt.exit(1); return }
                 console.log("selftest: settings", JSON.stringify(page.cfg.capture), JSON.stringify(page.estimate))
                 Qt.quit()
                 return
@@ -469,7 +636,13 @@ Window {
             page.apply(Editor.setMuted(page.edit.gains.length - 1, true))
             console.log("selftest: kept", page.edit.kept.toFixed(2), "of", d.toFixed(2), "in", page.edit.segments.length, "parts; undo", page.edit.canUndo)
             console.log("selftest: plan", Editor.plan(20))
-            Editor.exportStart(20)
+            const panel = page.exportPanel
+            panel.choice = "custom"
+            panel.sizeText = ""
+            if (panel.validSize || page.previewHeight < 155) { console.error("selftest: invalid bounds or size"); Qt.exit(1); return }
+            panel.sizeText = "100"
+            panel.choice = "discord"
+            panel.start()
         }
     }
     Connections {
@@ -479,9 +652,35 @@ Window {
             console.log("selftest: exported", path, bytes, "bytes", error === "" ? "ok" : error)
             // Every step taken back, one at a time: the clip as it was.
             const page = editor.item
-            for (let steps = 0; page.edit.canUndo && steps < 50; steps++) { page.apply(Editor.undo()) }
-            console.log("selftest: undone; the clip is", page.edit.changed ? "still changed" : "as it was")
-            Qt.quit()
+            Qt.callLater(() => {
+                if (!page.exportPanel.result) { console.error("selftest: missing current export"); Qt.exit(1); return }
+                const feed = page.clipFeed
+                if (feed.height < 50 || feed.count < 2 || feed.here < 0) {
+                    console.error("selftest: missing library after export", feed.height, feed.count, feed.here)
+                    Qt.exit(1); return
+                }
+                feed.positionViewAtIndex(feed.here, ListView.Contain)
+                feed.forceLayout()
+                const row = feed.itemAtIndex(feed.here)
+                page.rename("New highlight")
+                if (!row || row.displayTitle !== "New highlight" || !row.Accessible.name.startsWith("New highlight,")) {
+                    console.error("selftest: stale open row after rename"); Qt.exit(1); return
+                }
+                const plan = () => page.exportPanel.plan.text
+                if (!plan().includes("mixed audio")) { Qt.exit(1); return }
+                for (let i = 0; i < page.edit.gains.length; i++) { page.apply(Editor.setMuted(i, true)) }
+                if (!plan().includes("video only")) { console.error("selftest: muted plan"); Qt.exit(1); return }
+                page.apply(Editor.setVolume(0, 0))
+                page.apply(Editor.setMuted(0, false))
+                if (!plan().includes("video only")) { console.error("selftest: zero gain plan"); Qt.exit(1); return }
+                page.apply(Editor.setVolume(0, 1))
+                if (!plan().includes("mixed audio")) { Qt.exit(1); return }
+                console.log("selftest: post-export feed, rename and audio labels passed")
+                for (let steps = 0; page.edit.canUndo && steps < 50; steps++) { page.apply(Editor.undo()) }
+                if (page.exportPanel.result || page.edit.changed) { console.error("selftest: stale export or edit"); Qt.exit(1); return }
+                console.log("selftest: undone; the clip is as it was")
+                Qt.quit()
+            })
         }
     }
 
@@ -494,6 +693,10 @@ Window {
     onFrameSwapped: {
         const now = Date.now()
         if (firstFrame === 0) { firstFrame = now - born }
+        if (library.awaitingPaint) {
+            library.readyMs = now - library.listStarted
+            library.awaitingPaint = false
+        }
         if (scrollRun.running) {
             scrollTest.frames += 1
             if (scrollTest.last > 0) { scrollTest.worst = Math.max(scrollTest.worst, now - scrollTest.last) }
@@ -508,7 +711,11 @@ Window {
         property int cardsAtOpen: 0
         interval: 3000
         running: Qt.application.arguments.indexOf("--scrolltest") >= 0
-        onTriggered: { cardsAtOpen = library.cardsMade; scrollRun.start() }
+        onTriggered: {
+            if (library.loading || library.awaitingPaint) { restart(); return }
+            cardsAtOpen = library.cardsMade
+            scrollRun.start()
+        }
     }
     NumberAnimation {
         id: scrollRun
@@ -518,7 +725,7 @@ Window {
         to: Math.max(0, library.scroller.contentHeight - library.scroller.height)
         duration: 4000
         onFinished: {
-            console.log("scrolltest:", library.clips.length, "clips; first frame after", window.firstFrame, "ms; listed in", library.listMs, "ms, laid out in", library.drawMs, "ms;",
+            console.log("scrolltest:", library.clips.length, "clips; first frame after", window.firstFrame, "ms; listed in", library.listMs, "ms, laid out in", library.drawMs, "ms, painted in", library.readyMs, "ms;",
                 scrollTest.cardsAtOpen, "cards made at open,", library.cardsMade - scrollTest.cardsAtOpen, "more while scrolling;",
                 scrollTest.frames, "frames in 4 s, the longest wait between two", scrollTest.worst, "ms")
             Qt.quit()

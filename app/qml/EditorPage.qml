@@ -13,8 +13,12 @@ FocusScope {
     signal openClip(var clip)
     signal say(string message)
 
-    property var edit: opened()
-    property string title: entry.title
+    // The card is just an ID. Its cached path may already belong to a
+    // different recording. Resolve media and edit from one live snapshot.
+    readonly property var initial: opened()
+    readonly property var recording: initial.clip || Object.assign({}, entry, {path: ""})
+    property var edit: initial
+    property string title: recording.title
     property int revision: 0
     // The pointer is dragging the playhead or a handle: playback does not
     // jump cuts while it does.
@@ -28,9 +32,25 @@ FocusScope {
     property real stopAt: -1
     // A trim handle or a volume slider is held: nothing else edits meanwhile.
     property bool holding: false
+    property Item volumeOwner: null
+    property bool trimming: false
+    readonly property alias audioRows: timeline.audioRows
     // Where the handle being dragged has put its edge, to land on exactly.
     property real edge: -1
-    readonly property real frame: 1 / Math.max(1, entry.fps)
+    readonly property real frame: 1 / Math.max(1, recording.fps)
+    property bool unavailable: false
+    function checkSource() {
+        if (!unavailable && Editor.sourceCurrent()) { return true }
+        player.paused = true
+        unavailable = true
+        return false
+    }
+    Timer {
+        interval: 4000
+        repeat: true
+        running: page.visible && !page.initial.missing && !page.unavailable
+        onTriggered: page.checkSource()
+    }
 
     // The clip's edit. A clip that has left the library (deleted from
     // another window) gets a plain stand-in, so the page can say so and
@@ -43,10 +63,44 @@ FocusScope {
             segments: [{ start: 0, end: entry.seconds }], gains: entry.tracks.map(() => ({ volume: 1, muted: false })), audioOffsetMs: 0
         }
     }
+    readonly property real previewHeight: stage.height
+    readonly property string previewSource: player.source
+    property alias exportPanel: exporting
+    readonly property alias clipFeed: toolPanel.feedView
+    readonly property alias saveBlocked: saveProblem.open
+    property bool discardChanges: false
+    function flush() {
+        if (discardChanges) { return true }
+        // A wheel gesture can still be open when Back, a different clip
+        // or the window close button is pressed. Finish it before leaving
+        // so a conflict can keep this page and its unsaved edit alive.
+        syncRest.stop()
+        if (Editor.held()) {
+            finishHold()
+            if (!edit.error) { return true }
+        } else {
+            const state = JSON.parse(Editor.settle())
+            if (!state.error) { return true }
+            page.say(state.error)
+        }
+        saveProblem.show()
+        return false
+    }
+    Sheet {
+        id: saveProblem
+        title: "Unsaved edit"
+        Text { width: parent.width; wrapMode: Text.Wrap; color: Theme.text; text: "The last edit could not be saved. Stay to try again, or leave without it." }
+        actions: Row {
+            spacing: 12
+            Btn { text: "Stay"; primary: true; onClicked: saveProblem.close() }
+            Btn { text: "Discard and leave"; onClicked: { syncRest.stop(); Editor.discard(); page.discardChanges = true; saveProblem.close(); page.closed() } }
+        }
+    }
     function gains() { return edit.gains.map(g => g.muted ? 0 : g.volume) }
     function apply(state) {
         const parts = edit.segments.length
         edit = JSON.parse(state)
+        if (edit.error) { page.say(edit.error) }
         revision += 1
         // The parts were renumbered: what was chosen may be another part now.
         if (edit.segments.length !== parts || timeline.selected >= edit.segments.length) { timeline.selected = -1 }
@@ -68,9 +122,41 @@ FocusScope {
     function rename(name) {
         name = name.trim()
         if (name === "" || name === title) { return }
-        Library.rename(entry.id, name)
+        const error = Library.rename(recording.id, name)
+        if (error) { page.say(error); return }
         title = name
     }
+    function copySource(approval) {
+        if (!checkSource() || holding || !flush()) { return }
+        const result = JSON.parse(Library.copyOriginals(JSON.stringify([recording.id]), approval || "", edit.changed))
+        if (result.review) {
+            confirmOriginal.review = result.review
+            confirmOriginal.changed = result.changed
+            confirmOriginal.show()
+            return
+        }
+        say(result.error || "Copied the original recording.")
+    }
+    Sheet {
+        id: confirmOriginal
+        property string review: ""
+        property bool changed: false
+        title: "Copy original recording?"
+        Text {
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: (confirmOriginal.changed ? "The clip changed since you last reviewed it. " : "") +
+                  "The original includes scenes you cut and audio you muted. Choose Export to share only the edited result."
+            color: Theme.text
+        }
+        actions: Row {
+            spacing: 10
+            Btn { text: "Cancel"; primary: true; onClicked: confirmOriginal.close() }
+            Btn { text: "Copy original"; onClicked: { confirmOriginal.close(); page.copySource(confirmOriginal.review) } }
+        }
+        onClosed: page.forceActiveFocus()
+    }
+
     function outputTime(t) {
         let out = 0
         for (const s of edit.segments) {
@@ -102,6 +188,7 @@ FocusScope {
         player.paused = false
     }
     function splitHere() {
+        finishHold()
         const parts = edit.segments.length
         apply(Editor.split(player.position))
         if (edit.segments.length === parts) {
@@ -111,7 +198,13 @@ FocusScope {
     // An end of a part is held (a handle on the timeline), moved, and
     // let go: the picture follows it,
     // and the whole of it is one step to undo.
+    function finishHold() {
+        if (!holding) { return }
+        if (trimming) { edgeRelease() } else { volumeRelease(volumeOwner) }
+    }
     function edgeGrab() {
+        finishHold()
+        trimming = true
         holding = true
         scrubbing = true
         previewing = false
@@ -119,6 +212,7 @@ FocusScope {
         Editor.grab()
     }
     function edgeMove(index, start, t) {
+        if (!trimming) { return }
         edit = JSON.parse(start ? Editor.setStart(index, t) : Editor.setEnd(index, t))
         const s = edit.segments[index]
         edge = start ? s.start : Math.max(s.start, s.end - frame)
@@ -126,7 +220,9 @@ FocusScope {
         player.seek(edge, false)
     }
     function edgeRelease() {
+        if (!trimming) { return }
         apply(Editor.release())
+        trimming = false
         scrubbing = false
         holding = false
         // Now the very frame the edge is on.
@@ -135,26 +231,36 @@ FocusScope {
     }
     // While a volume slider moves, the slider, the waveform and what is
     // heard follow each step; the export plans are worked out on release.
-    function volumeGrab() {
-        // Another slider's hold is still open (the wheel's rests a moment): it ends here.
-        if (holding) { edit = JSON.parse(Editor.release()) }
+    function volumeGrab(owner = null) {
+        finishHold()
+        volumeOwner = owner
         holding = true
         Editor.grab()
     }
-    function volumeMove(track, volume) {
+    function volumeMove(track, volume, owner = null) {
+        if (!holding || trimming || owner !== volumeOwner) { return }
         edit = JSON.parse(Editor.setVolume(track, volume))
         player.setTrackGains(gains())
     }
-    function volumeRelease() {
+    function volumeRelease(owner = null) {
+        if (!holding || trimming || owner !== volumeOwner) { return }
+        if (owner) { owner.cancelWheelTimer() }
+        volumeOwner = null
         apply(Editor.release())
         holding = false
     }
-    function toggleMute(track) { apply(Editor.setMuted(track, !edit.gains[track].muted)) }
+    function toggleMute(track) {
+        finishHold()
+        apply(Editor.setMuted(track, !edit.gains[track].muted))
+    }
+    function undoEdit() { finishHold(); apply(Editor.undo()) }
+    function redoEdit() { finishHold(); apply(Editor.redo()) }
     // The sound a step later or earlier. Steps that follow one another (the
     // wheel's notches, a key held down) are one step to undo and one write
     // to the library, when they come to rest: until then only what is seen
     // and heard follows, as with a volume slider.
     function syncMove(ms) {
+        finishHold()
         edit = JSON.parse(Editor.setAudioOffset(ms))
         player.setAudioDelay((edit.audioOffsetMs || 0) / 1000)
         syncRest.restart()
@@ -163,6 +269,7 @@ FocusScope {
     // The part the playhead is in starts (or ends) where the playhead is:
     // what is before (or after) it in that part is cut away.
     function trimHere(start) {
+        finishHold()
         const at = player.position
         const index = edit.segments.findIndex(s => at >= s.start && at < s.end)
         if (index < 0) {
@@ -190,9 +297,10 @@ FocusScope {
     // Keep the frame that is showing as a picture beside the clip, and
     // put it on the clipboard to paste.
     function saveFrame() {
+        if (!checkSource()) { return "" }
         player.paused = true
-        const dir = entry.path.replace(/[\\/][^\\/]*$/, "")
-        const slash = entry.path.indexOf("\\") >= 0 ? "\\" : "/"
+        const dir = recording.path.replace(/[\\/][^\\/]*$/, "")
+        const slash = recording.path.indexOf("\\") >= 0 ? "\\" : "/"
         // The clip's name, without what a file's name cannot hold.
         const name = (title.replace(/[\\/:*?"<>|]/g, " ").trim() || "Clip") + " at " + Theme.timecode(player.position).replace(":", "-") + ".png"
         const file = dir + slash + name
@@ -207,6 +315,7 @@ FocusScope {
     // Remove a part: the one given, else the one chosen, else the one
     // the playhead is in.
     function removeSelected(given) {
+        finishHold()
         let index = given !== undefined && given >= 0 ? given : timeline.selected
         if (index < 0) {
             index = edit.segments.findIndex(s => player.position >= s.start && player.position < s.end)
@@ -235,8 +344,8 @@ FocusScope {
         interval: 1500
         running: Qt.application.arguments.indexOf("--hop") >= 0
         onTriggered: {
-            const clips = JSON.parse(Library.clips("{}"))
-            const next = clips[clips.findIndex(c => c.id === page.entry.id) + 1]
+            const clips = toolPanel.clips
+            const next = clips[clips.findIndex(c => c.id === page.recording.id) + 1]
             if (next) { page.openClip(next) }
         }
     }
@@ -267,6 +376,7 @@ FocusScope {
         if (at >= 0) { Qt.callLater(() => timeline.zoomTo(parseFloat(Qt.application.arguments[at + 1]), 300)) }
     }
     Keys.onPressed: event => {
+        if (confirmOriginal.open || saveProblem.open) { return }
         // Typing in a field: its keys are not shortcuts. Enter and Escape
         // leave the field, so the shortcuts work again.
         const focused = page.Window.activeFocusItem
@@ -277,6 +387,7 @@ FocusScope {
             }
             return
         }
+        if (volumeOwner?.wheelPending) { finishHold() }
         // A handle or slider is held: an edit now would pull the part out
         // from under the pointer, so the keys wait.
         if (page.holding) {
@@ -293,9 +404,9 @@ FocusScope {
         else if (event.key === Qt.Key_Up) { toCut(-1) }
         else if (event.key === Qt.Key_Down) { toCut(1) }
         else if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) { removeSelected() }
-        else if (event.key === Qt.Key_Z && ctrl && shift) { apply(Editor.redo()) }
-        else if (event.key === Qt.Key_Z && ctrl) { apply(Editor.undo()) }
-        else if (event.key === Qt.Key_Y && ctrl) { apply(Editor.redo()) }
+        else if (event.key === Qt.Key_Z && ctrl && shift) { redoEdit() }
+        else if (event.key === Qt.Key_Z && ctrl) { undoEdit() }
+        else if (event.key === Qt.Key_Y && ctrl) { redoEdit() }
         else if (event.key === Qt.Key_Left) { player.paused = true; shift ? player.seek(player.position - 1, true) : player.step(-1) }
         else if (event.key === Qt.Key_Right) { player.paused = true; shift ? player.seek(player.position + 1, true) : player.step(1) }
         else if (event.key === Qt.Key_Home) { go(edit.segments[0].start, true) }
@@ -318,11 +429,21 @@ FocusScope {
             tip: "Back to the library (Esc)"
             onClicked: page.closed()
         }
+        Btn {
+            id: review
+            visible: page.edit.changed
+            anchors.right: parent.right
+            anchors.rightMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+            implicitHeight: 32
+            text: "Preview edit · " + Theme.timecode(page.edit.kept || 0)
+            onClicked: { page.forceActiveFocus(); page.playResult() }
+        }
         Column {
             anchors.left: back.right
             anchors.leftMargin: 10
-            anchors.right: parent.right
-            anchors.rightMargin: 20
+            anchors.right: review.visible ? review.left : parent.right
+            anchors.rightMargin: 14
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Item {
@@ -350,6 +471,7 @@ FocusScope {
                 }
                 TextInput {
                     id: titleEdit
+                    Accessible.name: "Clip title"
                     visible: false
                     width: parent.width
                     color: Theme.text
@@ -371,7 +493,7 @@ FocusScope {
                 }
             }
             Text {
-                text: page.entry.game + "  ·  " + Theme.day(page.entry.savedAt) + " " + Theme.clock(page.entry.savedAt)
+                text: page.recording.game + "  ·  " + Theme.day(page.recording.savedAt) + " " + Theme.clock(page.recording.savedAt)
                 textFormat: Text.PlainText
                 color: Theme.textFaint
                 font.family: Theme.family
@@ -394,7 +516,8 @@ FocusScope {
         MpvPlayer {
             id: player
             anchors.fill: parent
-            source: page.entry.path
+            source: page.unavailable ? "" : page.recording.path
+            visible: !page.unavailable
             onLoadedChanged: if (loaded) { seek(page.edit.segments.length ? page.edit.segments[0].start : 0, true) }
             onPositionChanged: {
                 if (page.scrubbing || paused) { return }
@@ -423,12 +546,13 @@ FocusScope {
         // as after a window that was opened minimised is shown.)
         Timer { id: pictureWait; interval: 5000; running: !player.canDraw }
         Text {
-            visible: !player.canDraw && !pictureWait.running
+            visible: page.unavailable || (!player.canDraw && !pictureWait.running)
             anchors.centerIn: parent
             width: Math.min(parent.width - 48, 520)
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
-            text: "The picture could not be started. Zenith shows video with OpenGL, which this computer's graphics driver did not provide. The clip can still be exported."
+            text: page.unavailable ? "This recording moved or is unavailable. Reopen it from the library." :
+                  "The picture could not be started. Zenith shows video with OpenGL, which this computer's graphics driver did not provide. The clip can still be exported."
             // On black whatever the window's colour: light, always.
             color: "#EEF4F6"
             font.family: Theme.family
@@ -585,8 +709,8 @@ FocusScope {
             Row {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 2
-                IconButton { icon: "undo"; tip: "Undo (Ctrl+Z)"; enabled: !!page.edit.canUndo; onClicked: { page.forceActiveFocus(); page.apply(Editor.undo()) } }
-                IconButton { icon: "redo"; tip: "Redo (Ctrl+Shift+Z)"; enabled: !!page.edit.canRedo; onClicked: { page.forceActiveFocus(); page.apply(Editor.redo()) } }
+                IconButton { icon: "undo"; tip: "Undo (Ctrl+Z)"; enabled: !!page.edit.canUndo || !!page.volumeOwner?.wheelPending; onClicked: { page.forceActiveFocus(); page.undoEdit() } }
+                IconButton { icon: "redo"; tip: "Redo (Ctrl+Shift+Z)"; enabled: !!page.edit.canRedo && !page.holding; onClicked: { page.forceActiveFocus(); page.redoEdit() } }
                 Item { width: 6; height: 1 }
                 IconButton { icon: "startHere"; tip: "The part starts at the playhead (Q)"; onClicked: { page.forceActiveFocus(); page.trimHere(true) } }
                 IconButton { icon: "endHere"; tip: "The part ends at the playhead (W)"; onClicked: { page.forceActiveFocus(); page.trimHere(false) } }
@@ -668,12 +792,31 @@ FocusScope {
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: side.left
-        height: timeline.implicitHeight + 24
+        height: Math.min(timeline.implicitHeight + 24, page.height - 272)
         color: Theme.bg
         Rectangle { width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
 
-        Timeline {
+        Flickable {
+            id: timelineView
+            anchors.fill: parent
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            contentHeight: timeline.implicitHeight + 24
+            Connections {
+                target: page.Window.window
+                function onActiveFocusItemChanged() {
+                    const item = page.Window.window.activeFocusItem
+                    for (let p = item; p; p = p.parent) {
+                        if (p !== timeline) { continue }
+                        const top = item.mapToItem(timelineView.contentItem, 0, 0).y
+                        timelineView.contentY = Math.max(0, Math.min(top, Math.max(timelineView.contentY, top + item.height + 8 - timelineView.height)))
+                        return
+                    }
+                }
+            }
+            Timeline {
             id: timeline
+            verticalOverflow: timelineView.contentHeight > timelineView.height
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
@@ -681,7 +824,7 @@ FocusScope {
             anchors.rightMargin: 20
             anchors.topMargin: 12
             height: implicitHeight
-            entry: page.entry
+            entry: page.recording
             edit: page.edit
             position: player.position
             onScrubbed: (t, exact) => {
@@ -693,12 +836,22 @@ FocusScope {
             onHandleGrabbed: page.edgeGrab()
             onHandleMoved: (index, start, t) => page.edgeMove(index, start, t)
             onHandleReleased: page.edgeRelease()
-            onVolumeGrabbed: page.volumeGrab()
-            onVolumeMoved: (track, volume) => page.volumeMove(track, volume)
-            onVolumeReleased: page.volumeRelease()
+            onVolumeGrabbed: owner => page.volumeGrab(owner)
+            onVolumeMoved: (owner, track, volume) => page.volumeMove(track, volume, owner)
+            onVolumeReleased: owner => page.volumeRelease(owner)
             onMuteToggled: track => page.toggleMute(track)
             // The keyboard stays on the sync while its keys move it.
             onSyncMoved: ms => { if (!timeline.syncFocused) { page.forceActiveFocus() } page.syncMove(ms) }
+            }
+        }
+        Rectangle {
+            visible: timelineView.visibleArea.heightRatio < 1
+            color: Theme.textDim
+            width: 4
+            height: timelineView.visibleArea.heightRatio * parent.height
+            y: timelineView.visibleArea.yPosition * parent.height
+            anchors.right: parent.right
+            anchors.rightMargin: 4
         }
     }
 
@@ -719,7 +872,9 @@ FocusScope {
             id: exporting
             width: parent.width
             revision: page.revision
-            clipId: page.entry.id
+            clipId: page.recording.id
+            edit: page.edit
+            blocked: page.holding || page.unavailable
             title: page.title
             onRenamed: name => page.rename(name)
             onEntered: page.forceActiveFocus()
@@ -730,9 +885,11 @@ FocusScope {
             anchors.top: exporting.bottom
             anchors.bottom: parent.bottom
             width: parent.width
-            entry: page.entry
+            entry: page.recording
+            currentTitle: page.title
             edit: page.edit
             onClipWanted: clip => page.openClip(clip)
+            onCopyOriginal: page.copySource()
             onFrameWanted: page.saveFrame()
             onSay: message => page.say(message)
         }

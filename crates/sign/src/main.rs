@@ -115,12 +115,13 @@ fn manifest(version: &str, notes: &str, folder: &Path) -> Outcome<Manifest> {
     let mut files = BTreeMap::new();
     for target in TARGETS {
         let name = update::file_name(version, target);
-        if let Ok(meta) = std::fs::metadata(folder.join(&name)) {
+        if let Ok(meta) = std::fs::symlink_metadata(folder.join(&name))
+            && meta.is_file() && meta.len() > 0 {
             files.insert(target.to_string(), File { name, size: meta.len() });
         }
     }
-    if files.is_empty() {
-        return Err(format!("no release file for {version} in {}", folder.display()));
+    if files.len() != TARGETS.len() {
+        return Err(format!("expected both Linux and Windows release files for {version} in {}", folder.display()));
     }
     let published = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs().to_string()).unwrap_or_default();
     Ok(Manifest { version: version.to_string(), notes: notes.trim().to_string(), published, files })
@@ -179,9 +180,14 @@ mod tests {
         let signature = sign(&pair.sk, &dir.path().join(&name), &trusted).unwrap();
         assert_eq!(update::verify(&trusted, &signature, &name, b"the programs"), Ok(()));
 
+        assert!(manifest("0.2.0", "", dir.path()).is_err());
+        let installer = dir.path().join(update::file_name("0.2.0", "windows-x86_64"));
+        std::fs::write(&installer, b"").unwrap();
+        assert!(manifest("0.2.0", "", dir.path()).is_err());
+        std::fs::write(&installer, b"setup").unwrap();
         let made = manifest("0.2.0", "Faster.\n", dir.path()).unwrap();
         assert_eq!(made.files["linux-x86_64"], File { name, size: 12 });
-        assert_eq!((made.version.as_str(), made.notes.as_str(), made.files.len()), ("0.2.0", "Faster.", 1));
+        assert_eq!((made.version.as_str(), made.notes.as_str(), made.files.len()), ("0.2.0", "Faster.", 2));
         assert!(manifest("0.3.0", "", dir.path()).is_err(), "a release with no files is not one");
     }
 

@@ -14,10 +14,14 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 name="zenith-$version-linux-x86_64"
 to="$stage/$name"
-install -Dm755 target/release/zenith-clips target/release/zenithd -t "$to/bin"
+bin="${CARGO_TARGET_DIR:-target}/release"
+install -Dm755 "$bin/zenith-clips" "$bin/zenithd" -t "$to/bin"
 install -m755 dist/release/install.sh "$to/"
+install -m644 dist/release/restart-service.sh dist/release/legacy-zenithd.service "$to/"
 install -m644 dist/zenith-clips.desktop dist/zenithd.service dist/icons/zenith-clips.svg "$to/"
 ./dist/release/bundle-qt.sh "$to/bin/zenith-clips" "$to/lib/zenith/$version"
-mkdir -p out
-tar -czf "out/$name.tar.gz" --owner=0 --group=0 -C "$stage" "$name"
-echo "out/$name.tar.gz"
+./dist/release/notices.sh "$to/lib/zenith/$version"
+out=${ZENITH_RELEASE_OUT:-out}
+mkdir -p "$out"
+tar -czf "$out/$name.tar.gz" --owner=0 --group=0 -C "$stage" "$name"
+echo "$out/$name.tar.gz"

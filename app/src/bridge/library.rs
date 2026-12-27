@@ -62,6 +62,14 @@ pub mod ffi {
         /// `shortest`, `largest` or `smallest`.
         #[qinvokable]
         fn clips(self: &Library, filter: &QString) -> QString;
+        #[qinvokable]
+        fn list_async(self: Pin<&mut Library>, filter: &QString, serial: i32);
+        #[qsignal]
+        fn listed(self: Pin<&mut Library>, serial: i32, clips: QString);
+        #[qinvokable]
+        fn open_clip(self: Pin<&mut Library>, path: &QString);
+        #[qsignal]
+        fn clip_opened(self: Pin<&mut Library>, path: QString, entry: QString, problem: QString);
         /// The games that have clips, as a JSON array.
         #[qinvokable]
         fn shelves(self: &Library) -> QString;
@@ -77,26 +85,37 @@ pub mod ffi {
         /// clips changed. One at a time; a second ask while one runs is dropped.
         #[qinvokable]
         fn rescan_start(self: Pin<&mut Library>);
+        /// As rescanStart, skipping unchanged folders between periodic scans.
+        #[qinvokable]
+        fn poll_folders(self: Pin<&mut Library>);
         #[qsignal]
         fn rescan_finished(self: Pin<&mut Library>, changed: i32);
         #[qinvokable]
-        fn set_favorite(self: &Library, id: i64, favorite: bool);
+        fn copy_originals(self: &Library, ids: &QString, approval: &QString, edited_in_preview: bool) -> QString;
         #[qinvokable]
-        fn set_favorites(self: &Library, ids: &QString, favorite: bool);
+        fn data_version(self: &Library) -> i64;
         #[qinvokable]
-        fn rename(self: &Library, id: i64, title: &QString);
+        fn restore_previous(self: &Library, id: i64, previous: i64) -> QString;
+        #[qinvokable]
+        fn set_details(self: &Library, before: &QString, title: &QString, tags: &QString, notes: &QString, with_file: bool) -> QString;
+        #[qinvokable]
+        fn set_favorite(self: &Library, id: i64, favorite: bool) -> QString;
+        #[qinvokable]
+        fn set_favorites(self: &Library, ids: &QString, favorite: bool) -> QString;
+        #[qinvokable]
+        fn rename(self: &Library, id: i64, title: &QString) -> QString;
         /// Name a clip and give its file the same name. An error message,
         /// empty when it worked.
         #[qinvokable]
         fn rename_with_file(self: &Library, id: i64, title: &QString) -> QString;
         /// A clip's tags, as typed: `ace, clutch`.
         #[qinvokable]
-        fn set_tags(self: &Library, id: i64, tags: &QString);
+        fn set_tags(self: &Library, id: i64, tags: &QString) -> QString;
         /// Give several clips the tags typed, beside the ones they have.
         #[qinvokable]
-        fn add_tags(self: &Library, ids: &QString, tags: &QString);
+        fn add_tags(self: &Library, ids: &QString, tags: &QString) -> QString;
         #[qinvokable]
-        fn set_notes(self: &Library, id: i64, notes: &QString);
+        fn set_notes(self: &Library, id: i64, notes: &QString) -> QString;
         /// Move clips, with their files, to another game. An error
         /// message, empty when every one of them moved.
         #[qinvokable]
@@ -115,9 +134,9 @@ pub mod ffi {
         /// moved: those clips are back in the library.
         #[qinvokable]
         fn finish_trash(self: Pin<&mut Library>);
-        /// As `finishTrash`, waiting for it: for when the window closes.
+        /// Leave the durable batch with an independent worker on close.
         #[qinvokable]
-        fn finish_trash_now(self: &Library);
+        fn handoff_trash(self: &Library);
         /// As `finishTrash`, for clips a window that was closed in a hurry
         /// left behind.
         #[qinvokable]
@@ -153,26 +172,31 @@ pub use ffi::{keep_log, own_frame, use_opengl, watch_sizing};
 
 #[derive(Default)]
 pub struct LibraryRust {
-    db: OnceCell<Option<lib::Library>>,
+    db: OnceCell<lib::Library>,
     steam_roots: OnceCell<Vec<PathBuf>>,
     /// Each game's cover, looked up once: finding it reads Steam's files.
     covers: RefCell<HashMap<String, Option<String>>>,
     scanning: Arc<AtomicBool>,
+    // Requests received while reading are coalesced to the most recent filter.
+    listing: Arc<Mutex<Option<(i32, String)>>>,
+    feed: Arc<Mutex<Option<(i32, String)>>>,
     /// The library as the threads that read the clip folder have it: one
     /// connection for all of them, opened by the first. It remembers which
     /// files could not be read as videos, so a broken one in the folder is
     /// looked into once and not at every look at the folder.
     scanner: Arc<Mutex<Option<lib::Library>>>,
     /// The clips of the last `trash`, while taking it back is still offered.
-    undoable: RefCell<Vec<i64>>,
+    undoable: RefCell<Option<i64>>,
 }
 
 fn open_db() -> Option<lib::Library> {
     lib::Library::open(&paths::data_dir().join("library.db")).inspect_err(|e| eprintln!("zenith-clips: {e}")).ok()
 }
 
-fn rescan_now(db: &lib::Library) -> i32 {
-    match db.rescan(&clip_dir(), lib::probe) {
+fn rescan_now(db: &lib::Library, poll: bool) -> i32 {
+    let dir = clip_dir();
+    let result = if poll { db.rescan_if_due(&dir, lib::probe) } else { db.rescan(&dir, lib::probe) };
+    match result {
         Ok(changes) => (changes.added + changes.removed + changes.moved) as i32,
         Err(e) => {
             eprintln!("zenith-clips: {e}");
@@ -183,13 +207,13 @@ fn rescan_now(db: &lib::Library) -> i32 {
 
 /// Read the clip folder with the threads' shared library (see `scanner`),
 /// opening it when this is the first to want it.
-fn rescan_shared(scanner: &Mutex<Option<lib::Library>>) -> i32 {
+fn rescan_shared(scanner: &Mutex<Option<lib::Library>>, poll: bool) -> i32 {
     // Whoever held it last only read the folder with it.
     let mut held = scanner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if held.is_none() {
         *held = open_db();
     }
-    held.as_ref().map_or(0, rescan_now)
+    held.as_ref().map_or(0, |db| rescan_now(db, poll))
 }
 
 fn clip_dir() -> PathBuf {
@@ -198,10 +222,19 @@ fn clip_dir() -> PathBuf {
 
 impl LibraryRust {
     fn db(&self) -> Option<&lib::Library> {
-        self.db.get_or_init(open_db).as_ref()
+        if self.db.get().is_none() { let _ = self.db.set(open_db()?); }
+        self.db.get()
     }
 
     /// A game's cover, from Steam's files, when it is a Steam game.
+    fn write(&self, action: impl FnOnce(&lib::Library) -> Result<(), lib::LibraryError>) -> QString {
+        let Some(db) = self.db() else { return QString::from("The library could not be opened.") };
+        match action(db) {
+            Ok(()) => QString::default(),
+            Err(e) => QString::from(&format!("Changes were not saved. {e}")),
+        }
+    }
+
     fn cover(&self, game: &str) -> Option<String> {
         if let Some(known) = self.covers.borrow().get(game) {
             return known.clone();
@@ -225,23 +258,41 @@ fn ids(text: &QString) -> Vec<i64> {
     serde_json::from_str(&text.to_string()).unwrap_or_default()
 }
 
-/// Move the files of trashed clips to the system's trash and forget the
-/// clips. A clip whose file could not be moved comes back to the library.
-/// Returns how many came back, and why.
-fn settle_trash(db: &lib::Library, ids: Option<&[i64]>) -> (i32, String) {
-    let mut clips = db.in_trash().unwrap_or_default();
-    if let Some(ids) = ids {
-        clips.retain(|c| ids.contains(&c.id));
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Only settle a file if the lease and its identity are still current.
+fn settle_trash(db: &lib::Library, batch: Option<i64>) -> (i32, String) {
+    let lease = now_ms();
+    let clips = match db.claim_trash(batch, lease) {
+        Ok(clips) => clips,
+        Err(e) => return (1, e.to_string()),
+    };
+    let mut kept = 0;
+    let mut problem = String::new();
+    for group in clips.chunks(100) {
+        let paths: Vec<_> = group.iter().filter(|c| db.claimed_file(c, lease).unwrap_or(false))
+            .map(|c| c.path.as_path()).collect();
+        if !paths.is_empty() && let Err(e) = to_trash(&paths) { problem = e; }
+        for c in group {
+            let gone = paths.contains(&c.path.as_path()) && matches!(c.path.try_exists(), Ok(false));
+            if let Err(e) = db.finish_claim(c.id, lease, gone) { problem = e.to_string(); }
+            if !gone { kept += 1; }
+        }
     }
-    let paths: Vec<&std::path::Path> = clips.iter().map(|c| c.path.as_path()).collect();
-    let problem = to_trash(&paths).err().unwrap_or_default();
-    // Whatever the trash said, a file that is not there any more is gone.
-    let (gone, kept): (Vec<&Clip>, Vec<&Clip>) = clips.iter().partition(|c| !c.path.exists());
-    for clip in gone {
-        let _ = db.forget(clip.id);
+    (kept, if kept == 0 { String::new() } else { problem })
+}
+
+/// A closing window need not wait for a disk or keep Qt alive. The helper
+/// can only settle expired batches, even when invoked by a different user
+/// action. A failed launch leaves the row for periodic startup recovery.
+pub fn recover_trash_after_close() {
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    if let Some(db) = open_db() {
+        let (kept, why) = settle_trash(&db, None);
+        if kept > 0 { eprintln!("Zenith kept {kept} clips. {why}"); }
     }
-    let _ = db.restore_some(&kept.iter().map(|c| c.id).collect::<Vec<_>>());
-    (kept.len() as i32, if kept.is_empty() { String::new() } else { problem })
 }
 
 /// `gio trash` puts files where the file manager's trash is, so they can
@@ -250,9 +301,13 @@ fn settle_trash(db: &lib::Library, ids: Option<&[i64]>) -> (i32, String) {
 fn to_trash(paths: &[&std::path::Path]) -> Result<(), String> {
     let mut problem = None;
     for some in paths.chunks(100) {
-        match std::process::Command::new("gio").arg("trash").args(some).output() {
+        match zenith_core::media::output_within(
+            std::process::Command::new("gio").arg("trash").args(some),
+            std::time::Duration::from_secs(60),
+        ) {
             Ok(out) if out.status.success() => {}
             Ok(out) => problem = String::from_utf8_lossy(&out.stderr).lines().next().map(|l| l.trim().to_string()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => problem = Some(e.to_string()),
             // No `gio` here: Qt knows where the trash is too.
             Err(e) => {
                 if !some.iter().all(|path| ffi::move_to_trash(&QString::from(&*path.to_string_lossy()))) {
@@ -276,10 +331,12 @@ fn to_trash(paths: &[&std::path::Path]) -> Result<(), String> {
 /// the first that did not.
 fn import_now(files: &[PathBuf], game: &str) -> (i32, String) {
     let dir = clip_dir();
+    let Some(db) = open_db() else { return (0, "The library could not be opened.".into()) };
+    if let Err(e) = db.prepare_root(&dir) { return (0, e.to_string()); }
     let videos = files.iter().flat_map(|f| if f.is_dir() { lib::files(f) } else { vec![f.clone()] });
     let (mut added, mut problem) = (0, String::new());
     for video in videos {
-        match lib::import(&dir, game, &video) {
+        match db.import(&dir, game, &video) {
             Ok(_) => added += 1,
             Err(e) if problem.is_empty() => problem = e.to_string(),
             Err(_) => {}
@@ -297,7 +354,7 @@ fn some_failed(failed: usize, count: usize, what: &str, why: &str) -> String {
     }
 }
 
-fn clip_json(c: &Clip) -> Value {
+pub(super) fn clip_json(c: &Clip) -> Value {
     json!({
         "id": c.id,
         "path": c.path,
@@ -310,25 +367,83 @@ fn clip_json(c: &Clip) -> Value {
         "fps": c.fps,
         "bytes": c.bytes,
         "favorite": c.favorite,
-        "tracks": c.tracks.iter().map(|t| t.label()).collect::<Vec<_>>(),
+        "tracks": c.tracks.iter().enumerate().map(|(i, t)| match t { zenith_core::recorder::Track::Unknown => format!("Audio {}", i + 1), _ => t.label().to_string() }).collect::<Vec<_>>(),
+        "edited": c.edit.as_ref().is_some_and(|e| e.is_changed()),
+        "audioEdited": c.edit.as_ref().is_some_and(|e| e.audio_offset_ms != 0 || e.gains.iter().any(|g| g.muted || g.volume != 1.0)),
         "trimmed": c.edit.as_ref().is_some_and(|e| e.is_trimmed()),
         "tags": c.tags,
         "notes": c.notes,
     })
 }
 
+fn list_json(db: Option<&lib::Library>, filter: &str) -> String {
+    let asked: Value = serde_json::from_str(filter).unwrap_or_default();
+    let filter = Filter {
+        game: asked["game"].as_str().filter(|g| !g.is_empty()).map(String::from),
+        favorites: asked["favorites"].as_bool().unwrap_or(false),
+        tag: asked["tag"].as_str().filter(|t| !t.is_empty()).map(String::from),
+        search: asked["search"].as_str().unwrap_or_default().to_string(),
+        order: Order::named(asked["sort"].as_str().unwrap_or_default()),
+    };
+    match db.ok_or(lib::LibraryError::Missing).and_then(|db| Ok((db.list(&filter)?, db.recoverable()?))) {
+        Ok((clips, offers)) => Value::Array(clips.iter().map(|clip| {
+            let mut item = clip_json(clip);
+            if let Some(previous) = offers.get(&clip.id) { item["previous"] = json!(previous); }
+            item
+        }).collect()).to_string(),
+        Err(e) => json!({"error": format!("Cannot read the library. {e}")}).to_string(),
+    }
+}
+
 impl ffi::Library {
     fn clips(&self, filter: &QString) -> QString {
-        let asked: Value = serde_json::from_str(&filter.to_string()).unwrap_or_default();
-        let filter = Filter {
-            game: asked["game"].as_str().filter(|g| !g.is_empty()).map(String::from),
-            favorites: asked["favorites"].as_bool().unwrap_or(false),
-            tag: asked["tag"].as_str().filter(|t| !t.is_empty()).map(String::from),
-            search: asked["search"].as_str().unwrap_or_default().to_string(),
-            order: Order::named(asked["sort"].as_str().unwrap_or_default()),
-        };
-        let clips = self.db().and_then(|db| db.list(&filter).ok()).unwrap_or_default();
-        QString::from(&Value::Array(clips.iter().map(clip_json).collect()).to_string())
+        QString::from(&list_json(self.db(), &filter.to_string()))
+    }
+
+    fn open_clip(self: Pin<&mut Self>, path: &QString) {
+        let qt = self.qt_thread();
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            // Separate from the scanner connection, which can be busy probing
+            // an entirely different file when the editor is requested.
+            let resolve = || -> Result<Clip, lib::LibraryError> {
+                let db = open_db().ok_or(lib::LibraryError::Missing)?;
+                let file = PathBuf::from(&path);
+                let dir = clip_dir();
+                if let Some(clip) = db.open_clip(&dir, &file, lib::probe)? { return Ok(clip); }
+                // Only an ambiguous identity needs the other paths for context.
+                db.rescan(&dir, lib::probe)?;
+                db.open_clip(&dir, &file, lib::probe)?.ok_or(lib::LibraryError::Missing)
+            };
+            let (entry, problem) = match resolve() {
+                Ok(clip) => (clip_json(&clip).to_string(), String::new()),
+                Err(e) => {
+                    eprintln!("zenith-clips: cannot open {path}: {e}");
+                    ("null".into(), "Could not open this clip. Check its location or refresh the library.".into())
+                }
+            };
+            let _ = qt.queue(move |lib| lib.clip_opened(QString::from(&path), QString::from(&entry), QString::from(&problem)));
+        });
+    }
+
+    fn list_async(self: Pin<&mut Self>, filter: &QString, serial: i32) {
+        let pending = if serial < 0 { self.feed.clone() } else { self.listing.clone() };
+        let request = (serial, filter.to_string());
+        if pending.lock().unwrap_or_else(|e| e.into_inner()).replace(request).is_some() { return; }
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let db = open_db();
+            loop {
+                let Some((id, filter)) = pending.lock().unwrap_or_else(|e| e.into_inner()).clone() else { break };
+                let result = list_json(db.as_ref(), &filter);
+                let mut locked = pending.lock().unwrap_or_else(|e| e.into_inner());
+                if locked.as_ref().is_some_and(|(next, _)| *next == id) {
+                    *locked = None;
+                    let _ = qt.queue(move |lib| lib.listed(id, QString::from(&result)));
+                    break;
+                }
+            }
+        });
     }
 
     fn shelves(&self) -> QString {
@@ -347,10 +462,18 @@ impl ffi::Library {
     }
 
     fn rescan(&self) -> i32 {
-        self.db().map_or(0, rescan_now)
+        self.db().map_or(0, |db| rescan_now(db, false))
     }
 
     fn rescan_start(self: Pin<&mut Self>) {
+        self.scan(false);
+    }
+
+    fn poll_folders(self: Pin<&mut Self>) {
+        self.scan(true);
+    }
+
+    fn scan(self: Pin<&mut Self>, poll: bool) {
         let scanning = self.scanning.clone();
         if scanning.swap(true, Ordering::SeqCst) {
             return;
@@ -359,28 +482,73 @@ impl ffi::Library {
         let scanner = self.scanner.clone();
         std::thread::spawn(move || {
             // Not the window's connection, which stays on the window's thread.
-            let changed = rescan_shared(&scanner);
+            let changed = rescan_shared(&scanner, poll);
             scanning.store(false, Ordering::SeqCst);
             let _ = qt.queue(move |library| library.rescan_finished(changed));
         });
     }
 
-    fn set_favorite(&self, id: i64, favorite: bool) {
-        if let Some(db) = self.db() {
-            let _ = db.set_favorite(id, favorite);
-        }
+    fn data_version(&self) -> i64 {
+        self.db().and_then(|db| db.data_version().ok()).unwrap_or(-1)
     }
 
-    fn rename(&self, id: i64, title: &QString) {
-        if let Some(db) = self.db() {
-            let _ = db.set_title(id, &title.to_string());
-        }
+    // Never use cached cards to decide whether originals are safe to copy.
+    // A confirmation applies only to the same selection, files and edits.
+    fn copy_originals(&self, clips: &QString, approval: &QString, edited_in_preview: bool) -> QString {
+        let run = || -> Result<Value, lib::LibraryError> {
+            let db = self.db().ok_or(lib::LibraryError::Missing)?;
+            let before = db.data_version()?;
+            let live = ids(clips).into_iter().map(|id| db.live(id)).collect::<Result<Vec<_>, _>>()?;
+            if live.is_empty() || live.iter().any(|c| c.path.to_str().is_none_or(|s| s.contains(['\n', '\r']))) {
+                return Ok(json!({"error": "The original files could not be copied."}));
+            }
+            let approval = approval.to_string();
+            let offers = db.recoverable()?;
+            let recovery = live.iter().find_map(|c| {
+                let previous = offers.get(&c.id)?;
+                let mut item = clip_json(c);
+                item["previous"] = json!(previous);
+                Some(item)
+            });
+            if recovery.is_some() || edited_in_preview || !approval.is_empty() || live.iter().any(|c| c.edit.as_ref().is_some_and(|e| e.is_changed())) {
+                let review = Value::Array(live.iter().map(|c| json!([c.id, c.path, c.edit, offers.get(&c.id)])).collect()).to_string();
+                if approval != review {
+                    return Ok(json!({"review": review, "changed": !approval.is_empty(), "recovery": recovery}));
+                }
+            }
+            if db.data_version()? != before {
+                return Ok(json!({"error": "The library changed. Review the clips and try again."}));
+            }
+            let paths = live.iter().map(|c| c.path.to_string_lossy()).collect::<Vec<_>>();
+            ffi::copy_files(&QString::from(&paths.join("\n")));
+            Ok(json!({"copied": live.len()}))
+        };
+        let result = run().unwrap_or_else(|e| json!({"error": format!("Cannot copy originals. {e}")}));
+        QString::from(&result.to_string())
     }
 
-    fn set_favorites(&self, ids: &QString, favorite: bool) {
-        if let Some(db) = self.db() {
-            let _ = db.set_favorites(&self::ids(ids), favorite);
-        }
+    fn restore_previous(&self, id: i64, previous: i64) -> QString {
+        self.write(|db| db.restore_previous(id, previous))
+    }
+
+    fn set_details(&self, before: &QString, title: &QString, tags: &QString, notes: &QString, with_file: bool) -> QString {
+        let Ok(before) = serde_json::from_str::<lib::Details>(&before.to_string()) else {
+            return QString::from("Reopen the clip details before saving.");
+        };
+        let tags = lib::tags_from(&tags.to_string());
+        self.write(|db| db.set_details(&before, &title.to_string(), &tags, &notes.to_string(), with_file))
+    }
+
+    fn set_favorite(&self, id: i64, favorite: bool) -> QString {
+        self.write(|db| db.set_favorite(id, favorite))
+    }
+
+    fn rename(&self, id: i64, title: &QString) -> QString {
+        self.write(|db| db.set_title(id, &title.to_string()))
+    }
+
+    fn set_favorites(&self, ids: &QString, favorite: bool) -> QString {
+        self.write(|db| db.set_favorites(&self::ids(ids), favorite))
     }
 
     fn rename_with_file(&self, id: i64, title: &QString) -> QString {
@@ -389,22 +557,16 @@ impl ffi::Library {
         QString::from(&problem)
     }
 
-    fn set_tags(&self, id: i64, tags: &QString) {
-        if let Some(db) = self.db() {
-            let _ = db.set_tags(id, &lib::tags_from(&tags.to_string()));
-        }
+    fn set_tags(&self, id: i64, tags: &QString) -> QString {
+        self.write(|db| db.set_tags(id, &lib::tags_from(&tags.to_string())))
     }
 
-    fn add_tags(&self, ids: &QString, tags: &QString) {
-        if let Some(db) = self.db() {
-            let _ = db.add_tags(&self::ids(ids), &lib::tags_from(&tags.to_string()));
-        }
+    fn add_tags(&self, ids: &QString, tags: &QString) -> QString {
+        self.write(|db| db.add_tags(&self::ids(ids), &lib::tags_from(&tags.to_string())))
     }
 
-    fn set_notes(&self, id: i64, notes: &QString) {
-        if let Some(db) = self.db() {
-            let _ = db.set_notes(id, &notes.to_string());
-        }
+    fn set_notes(&self, id: i64, notes: &QString) -> QString {
+        self.write(|db| db.set_notes(id, &notes.to_string()))
     }
 
     fn move_to_game(&self, ids: &QString, game: &QString) -> QString {
@@ -418,51 +580,51 @@ impl ffi::Library {
         // Only the newest trash can be taken back.
         self.as_mut().finish_trash();
         let ids = self::ids(ids);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        if self.db().is_none_or(|db| db.trash(&ids, now).is_err()) {
-            return 0;
-        }
-        let count = ids.len() as i32;
-        *self.undoable.borrow_mut() = ids;
-        count
+        let Some(batch) = self.db().and_then(|db| db.trash(&ids, now_ms()).ok()) else { return 0 };
+        *self.undoable.borrow_mut() = Some(batch);
+        ids.len() as i32
     }
 
     fn undo_trash(&self) -> i32 {
-        let ids = std::mem::take(&mut *self.undoable.borrow_mut());
-        match self.db() {
-            Some(db) if db.restore_some(&ids).is_ok() => ids.len() as i32,
-            _ => 0,
+        let Some(batch) = self.undoable.borrow_mut().take() else { return 0 };
+        match self.db().and_then(|db| db.undo_batch(batch).ok()) {
+            Some(count) => count as i32,
+            None => {
+                *self.undoable.borrow_mut() = Some(batch);
+                -1
+            }
         }
     }
 
     fn finish_trash(self: Pin<&mut Self>) {
-        let ids = std::mem::take(&mut *self.undoable.borrow_mut());
-        if !ids.is_empty() {
-            self.settle_on_a_thread(Some(ids));
-        }
+        let batch = self.undoable.borrow_mut().take();
+        if batch.is_some() { self.settle_on_a_thread(batch); }
     }
 
-    fn finish_trash_now(&self) {
-        let ids = std::mem::take(&mut *self.undoable.borrow_mut());
-        if let Some(db) = self.db().filter(|_| !ids.is_empty()) {
-            settle_trash(db, Some(&ids));
+    fn handoff_trash(&self) {
+        if self.undoable.borrow_mut().take().is_some() {
+            use std::process::{Command, Stdio};
+            if let Err(e) = std::env::current_exe().and_then(|exe| Command::new(exe)
+                .arg("--recover-trash").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()) {
+                eprintln!("Trash will resume on the next launch. {e}");
+            }
         }
     }
 
     fn finish_old_trash(self: Pin<&mut Self>) {
-        if self.db().is_some_and(|db| db.in_trash().is_ok_and(|clips| !clips.is_empty())) {
+        if self.db().is_some_and(|db| db.trash_due(now_ms()).unwrap_or(false)) {
             self.settle_on_a_thread(None);
         }
     }
 
     /// `gio` can take a moment (a slow drive, a network share, hundreds of
     /// files), so the window does not wait for it.
-    fn settle_on_a_thread(self: Pin<&mut Self>, ids: Option<Vec<i64>>) {
+    fn settle_on_a_thread(self: Pin<&mut Self>, batch: Option<i64>) {
         let qt = self.qt_thread();
         std::thread::spawn(move || {
             // Its own connection: the window's stays on the window's thread.
             let (kept, problem) = match open_db() {
-                Some(db) => settle_trash(&db, ids.as_deref()),
+                Some(db) => settle_trash(&db, batch),
                 None => (0, String::new()),
             };
             if kept > 0 {
@@ -484,7 +646,7 @@ impl ffi::Library {
         // A long video takes a while to copy.
         std::thread::spawn(move || {
             let (added, problem) = import_now(&files, &game);
-            rescan_shared(&scanner);
+            rescan_shared(&scanner, false);
             let _ = qt.queue(move |library| library.imported(added, QString::from(&problem)));
         });
     }

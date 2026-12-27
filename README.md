@@ -9,8 +9,9 @@ at a size that fits Discord.
   starts. Capture and encoding happen on the GPU: on Linux through
   [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/),
   on Windows through Zenith's own recorder, which runs ffmpeg.
-- **Three sound tracks.** Game, voice chat and microphone are recorded
-  apart, so each can be turned down or muted afterwards.
+- **Separate audio.** Zenith can separate recognized chat apps and an optional
+  microphone. New profiles start with the microphone off. With chat separation
+  off, voices playing on the selected output can remain in game audio.
 - **An editor that does not touch your files.** Trim, cut out as many parts
   as you like, undo anything. The original clip stays as it was.
 - **Export to a size.** 20 MB for Discord, 50 or 500 MB for Nitro, or any
@@ -63,6 +64,20 @@ everything is in place.
 
 ## Using it
 
+On first launch, review the display and audio choices, then select **Allow
+recording**. **Not now** opens the library without starting capture. Return
+through Settings → Show the welcome. Existing profiles that finished setup
+keep their choice. The background service can run while it waits for setup.
+
+A named microphone pauses if it is unavailable. Select **The default
+microphone** if you want to follow the system default. Hover over the
+recorder status for details. On Linux, disconnecting or reconnecting a
+named input restarts the replay buffer. Save important moments first.
+
+If Zenith cannot recognize a library folder after a drive change, reconnect
+the original drive or choose a different destination in Settings. This
+protects the original clip metadata while storage is offline.
+
 | | |
 |---|---|
 | `zenithd save` | save the last seconds as a clip (your shortcut) |
@@ -97,3 +112,30 @@ cargo run -p zenith -- --shot /tmp/window.png   # a picture of the window, then 
 cargo run -p zenith -- --scrolltest              # run the library top to bottom; says how fast it opened and scrolled
 cargo run -p zenith -- --librarytest a.mp4      # pick, tag, rename, move, trash and undo, on a clip the test brings in itself
 ```
+
+## Recording and sharing
+
+During games controls when the buffer runs. The selected display can include
+the desktop, other windows and notifications, including for 30 seconds after
+a game closes. Windows can switch from a game window to monitor capture.
+Linux normally keeps the buffer in memory. Windows uses a temporary disk ring.
+
+Check both game sound and chat before exporting. Unrecognized voice programs
+can remain in game sound. On Windows, if multiple detected voice apps cannot
+be excluded together, the game track goes silent until separation is possible.
+Imported streams without source information use numbered labels. Copy original
+includes every unedited track and moment. Choose Export for the edited result.
+Size presets use decimal MB (1,000,000 bytes).
+
+Completed files that could not be filed stay in a hidden `.incoming-*`
+directory under the configured clips folder. The daemon log reports the path.
+Zenith retries acknowledged recordings with matching file stamps at the next
+daemon start. If a clip remains, stop the recorder and check the video before
+moving it into a game folder for discovery. Leave unknown files alone.
+
+## Distribution
+
+Zenith is licensed under the [GNU GPL version 3 or later](LICENSE).
+See [distribution notices](dist/NOTICES.md) for bundled components and fonts.
+
+See [reliability checks](docs/reliability.md) for the audit fixes and how to verify them.

@@ -223,7 +223,7 @@ impl Default for Audio {
         Self {
             game: true,
             chat: true,
-            microphone: true,
+            microphone: false,
             voice_apps: ["Discord", "Vesktop", "WEBRTC VoiceEngine", "TeamSpeak", "Mumble"].map(String::from).into(),
             output_device: "default_output".into(),
             input_device: "default_input".into(),
@@ -325,7 +325,8 @@ impl Editor {
     pub fn initial_volume(&self, track: crate::recorder::Track) -> f64 {
         use crate::recorder::Track;
         match track {
-            Track::Game => self.game_volume,
+            Track::Unknown => 1.0,
+            Track::Game | Track::Output => self.game_volume,
             Track::Chat => self.chat_volume,
             Track::Microphone => self.microphone_volume,
         }
@@ -414,6 +415,16 @@ impl Config {
         *self != before
     }
 
+    pub fn check_folder(&self) -> std::io::Result<()> {
+        let dir = &self.library.dir;
+        if !dir.is_absolute() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Choose an absolute clips folder."));
+        }
+        std::fs::create_dir_all(dir)?;
+        tempfile::NamedTempFile::new_in(dir)?;
+        Ok(())
+    }
+
     /// The settings in `path`; the defaults when there is no file yet.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = match std::fs::read_to_string(path) {
@@ -499,7 +510,11 @@ impl Config {
                 good = with(toml::Value::Array(kept));
             }
         }
-        let cfg = read(&good).map_err(|e| e.to_string())?;
+        let mut cfg = read(&good).map_err(|e| e.to_string())?;
+        // A corrupt selection does not authorize the default microphone.
+        if ignored.iter().any(|name| name == "audio.input_device") {
+            cfg.audio.microphone = false;
+        }
         Ok((cfg, ignored))
     }
 
@@ -511,6 +526,9 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         use std::io::Write;
         let err = |e| ConfigError::Write(path.into(), e);
+        if !self.library.dir.is_absolute() {
+            return Err(err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Choose an absolute clips folder.")));
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
@@ -672,11 +690,12 @@ mod tests {
     fn the_window_keeps_what_it_can_read_and_a_copy_of_what_it_could_not() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let written = "[capture]\nfps = 30\ncodec = \"from-a-newer-zenith\"\n[library]\ndir = \"/clips\"\n";
-        std::fs::write(&path, written).unwrap();
+        let clips = dir.path().join("clips");
+        let written = format!("[capture]\nfps = 30\ncodec = \"from-a-newer-zenith\"\n[library]\ndir = '{}'\n", clips.display());
+        std::fs::write(&path, &written).unwrap();
         let cfg = Config::load_usable(&path);
         assert_eq!(cfg.capture.fps, 30);
-        assert_eq!(cfg.library.dir, PathBuf::from("/clips"));
+        assert_eq!(cfg.library.dir, clips);
         // Saved again, the file is as the window read it, and the one it
         // was made from is still there to look at.
         let bak = dir.path().join("config.toml.bak");
@@ -692,6 +711,30 @@ mod tests {
         assert_eq!(Config::load_usable(&path), Config::default());
         Config::default().save(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "[capture\nfps = ");
+    }
+
+    #[test]
+    fn unusable_destinations_do_not_replace_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.library.dir = home.path().join("saved clips");
+        cfg.check_folder().unwrap();
+        cfg.save(&file).unwrap();
+        let old = std::fs::read(&file).unwrap();
+        cfg.library.dir = "Relative".into();
+        assert!(cfg.check_folder().is_err());
+        assert!(cfg.save(&file).is_err());
+        cfg.library.dir = file.clone();
+        assert!(cfg.check_folder().is_err());
+        assert_eq!(std::fs::read(file).unwrap(), old);
+    }
+
+    #[test]
+    fn a_damaged_microphone_selection_does_not_enable_the_system_default() {
+        let (cfg, ignored) = Config::read_lenient("[audio]\nmicrophone = true\ninput_device = 42").unwrap();
+        assert_eq!(ignored, ["audio.input_device"]);
+        assert!(!cfg.audio.microphone);
     }
 
     #[test]

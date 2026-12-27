@@ -3,7 +3,7 @@
 //! what is cached at once, and is told when the rest is ready.
 
 use zenith_core::jobs::Jobs;
-use zenith_core::media::Cache;
+use zenith_core::media::{Cache, cache_key};
 use zenith_core::paths;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -37,16 +37,19 @@ pub mod ffi {
         /// `count` frames along the clip in one picture; as `thumbnail`.
         #[qinvokable]
         fn filmstrip(self: Pin<&mut Media>, path: &QString, seconds: f64, count: i32) -> QString;
-        /// An audio track's shape; `waveformReady` brings it as a JSON array.
+        /// A single extraction for all the clip's tracks. The returned key
+        /// lets a new timeline ignore results from an older file.
         #[qinvokable]
-        fn waveform(self: Pin<&mut Media>, path: &QString, track: i32, buckets: i32);
+        fn waveforms(self: Pin<&mut Media>, path: &QString, tracks: i32, buckets: i32) -> QString;
+        #[qinvokable]
+        fn timeline_closed(self: &Media, path: &QString);
 
         #[qsignal]
         fn thumbnail_ready(self: Pin<&mut Media>, path: QString, file: QString);
         #[qsignal]
         fn filmstrip_ready(self: Pin<&mut Media>, path: QString, count: i32, file: QString);
         #[qsignal]
-        fn waveform_ready(self: Pin<&mut Media>, path: QString, track: i32, peaks: QString);
+        fn waveforms_ready(self: Pin<&mut Media>, key: QString, buckets: i32, peaks: QString);
     }
 
     impl cxx_qt::Threading for Media {}
@@ -56,7 +59,7 @@ pub mod ffi {
 enum Job {
     Thumbnail { path: PathBuf, seconds_ms: u64 },
     Filmstrip { path: PathBuf, seconds_ms: u64, count: u32 },
-    Waveform { path: PathBuf, track: u32, buckets: usize },
+    Waveforms { path: PathBuf, key: String, tracks: u32, buckets: usize },
 }
 
 impl Job {
@@ -122,10 +125,22 @@ fn work(shared: Arc<Shared>, qt: cxx_qt::CxxQtThread<ffi::Media>) {
                     Ok(())
                 }
             },
-            Job::Waveform { path, track, buckets } => {
-                let peaks = cache.waveform(&path, track, buckets).unwrap_or_default();
-                let json = serde_json::to_string(&peaks).unwrap_or_else(|_| "[]".into());
-                qt.queue(move |media| media.waveform_ready(text(&path), track as i32, QString::from(&json)))
+            Job::Waveforms { path, key, tracks, buckets } => {
+                if key != cache_key(&path) {
+                    Ok(())
+                } else {
+                    match cache.waveforms(&path, tracks, buckets) {
+                        Ok(peaks) => {
+                            let json = serde_json::to_string(&peaks).unwrap_or_else(|_| "[]".into());
+                            qt.queue(move |media| media.waveforms_ready(QString::from(&key), buckets as i32, QString::from(&json)))
+                        }
+                        Err(e) => {
+                            eprintln!("zenith-clips: no waveforms for {}: {e}", path.display());
+                            failed = true;
+                            Ok(())
+                        }
+                    }
+                }
             }
         };
         shared.queue.lock().unwrap().done(made, failed);
@@ -178,8 +193,18 @@ impl ffi::Media {
         QString::default()
     }
 
-    fn waveform(self: Pin<&mut Self>, path: &QString, track: i32, buckets: i32) {
-        let job = Job::Waveform { path: PathBuf::from(path.to_string()), track: track.max(0) as u32, buckets: buckets.clamp(1, 8000) as usize };
-        self.submit(job);
+    fn waveforms(self: Pin<&mut Self>, path: &QString, tracks: i32, buckets: i32) -> QString {
+        if tracks <= 0 { return QString::default(); }
+        let path = PathBuf::from(path.to_string());
+        let key = cache_key(&path);
+        let result = QString::from(&key);
+        self.submit(Job::Waveforms { path, key, tracks: tracks as u32, buckets: buckets.clamp(1, 8000) as usize });
+        result
+    }
+
+    fn timeline_closed(&self, path: &QString) {
+        let unwanted = PathBuf::from(path.to_string());
+        self.shared.queue.lock().unwrap().withdraw_urgent(|job| matches!(job,
+            Job::Waveforms { path, .. } | Job::Filmstrip { path, .. } if *path == unwanted));
     }
 }

@@ -50,11 +50,28 @@ fn say(text: impl std::fmt::Display) {
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 
+// Setup relies on quit to confirm that files can be replaced. A valid
+// reply to some other request is still an inconclusive shutdown.
+fn quit_result(reply: Result<Response, IpcError>) -> ExitCode {
+    match reply {
+        Ok(Response::Ok) | Err(IpcError::NotRunning) => ExitCode::SUCCESS,
+        Ok(Response::Error { message }) => { warn(message); ExitCode::FAILURE }
+        Ok(_) => { warn("Unexpected reply to quit. The recorder may still be running."); ExitCode::FAILURE }
+        Err(e) => { warn(e); ExitCode::FAILURE }
+    }
+}
+
 fn send(request: Request) -> ExitCode {
     // A save waits for the clip to be written, which a long buffer on a
     // slow disk takes minutes over.
-    let wait = Duration::from_secs(if request == Request::Save { 600 } else { 30 });
-    match ipc::ask(&paths::socket(), &request, wait) {
+    let wait = match request {
+        Request::Save => daemon::SAVE_REPLY_WITHIN,
+        Request::Quit => Duration::from_secs(90),
+        _ => Duration::from_secs(30),
+    };
+    let reply = ipc::ask(&paths::socket(), &request, wait);
+    if request == Request::Quit { return quit_result(reply); }
+    match reply {
         Ok(Response::Ok) => ExitCode::SUCCESS,
         Ok(Response::Saved { path }) => {
             say(path.display());
@@ -112,10 +129,7 @@ fn report() -> ExitCode {
     let cfg = Config::load_usable(&paths::config_file());
     let program = std::env::var("ZENITH_RECORDER").unwrap_or_else(|_| recorder::PROGRAM.into());
     let checks = assess(&gather(&cfg, &program, &paths::socket()), &cfg);
-    let status = match ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2)) {
-        Ok(Response::Status(status)) => Some(status),
-        _ => None,
-    };
+    let status = ipc::status_result(ipc::ask(&paths::socket(), &Request::Status, Duration::from_secs(2)));
     say(report::text(&report::Report {
         version: env!("CARGO_PKG_VERSION"),
         system: report::system(),
@@ -216,4 +230,13 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn setup_requires_confirmed_quit_or_absence() {
+    assert_eq!(quit_result(Ok(Response::Ok)), ExitCode::SUCCESS);
+    assert_eq!(quit_result(Err(IpcError::NotRunning)), ExitCode::SUCCESS);
+    assert_eq!(quit_result(Err(IpcError::Io(std::io::ErrorKind::TimedOut.into()))), ExitCode::FAILURE);
+    assert_eq!(quit_result(Ok(Response::Status(Default::default()))), ExitCode::FAILURE);
+    assert_eq!(quit_result(Ok(Response::Error { message: "Still saving".into() })), ExitCode::FAILURE);
 }

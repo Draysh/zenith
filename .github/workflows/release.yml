@@ -27,6 +27,10 @@ on:
   # code.
   workflow_dispatch:
 
+concurrency:
+  group: zenith-release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -52,7 +56,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag="v$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          state=$(gh release view "$tag" --repo "$RELEASES" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          state=$(./dist/release/state.sh "$tag")
           if [ "$state" = "false" ]; then
             echo "$tag is already out: nothing to release"
             echo "new=false" >> "$GITHUB_OUTPUT"
@@ -73,13 +77,15 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          # A draft left by a run that failed is started over.
-          if gh release view "$TAG" --repo "$RELEASES" >/dev/null 2>&1; then
-            gh release delete "$TAG" --repo "$RELEASES" --yes
-          fi
-          gh release create "$TAG" --repo "$RELEASES" --draft --title "Zenith ${TAG#v}" --notes-file notes.md
+          case "$(./dist/release/state.sh "$TAG")" in
+            missing) gh release create "$TAG" --repo "$RELEASES" --draft --title "Zenith ${TAG#v}" --notes-file notes.md ;;
+            true) echo "Continuing the existing draft for $TAG" ;;
+            *) echo "Refusing to change an existing release" >&2; exit 1 ;;
+          esac
 
   linux:
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
     needs: draft
     if: needs.draft.outputs.new == 'true'
     runs-on: ubuntu-latest
@@ -89,10 +95,12 @@ jobs:
       TAG: ${{ needs.draft.outputs.tag }}
     steps:
       - name: What the build needs
-        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg github-cli
+        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg glib2 noto-fonts github-cli
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The Rust that rust-toolchain.toml names, the same as everywhere else.
       - run: rustup show
+      - run: sh tests/release-state.sh
+      - run: sh tests/release-inventory.sh
       # What was compiled last time: only what changed is compiled again.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -102,6 +110,10 @@ jobs:
             target
           key: linux-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: linux-cargo-
+      - name: Native interface regressions
+        run: |
+          cargo build --locked -p zenith
+          sh tests/ui.sh target/debug/zenith-clips
       - name: Lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
@@ -111,10 +123,18 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build
         run: ./dist/release/build-linux.sh
+      - name: Verify the installed Linux package
+        run: sh tests/package-linux.sh out/*.tar.gz
       - name: Into the draft
+        id: upload
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: gh release upload "$TAG" out/*.tar.gz --repo "$RELEASES" --clobber
+        run: |
+          test "$(./dist/release/state.sh "$TAG")" = true
+          file="out/zenith-${TAG#v}-linux-x86_64.tar.gz"
+          hash=$(sha256sum "$file")
+          echo "digest=${hash%% *}" >> "$GITHUB_OUTPUT"
+          gh release upload "$TAG" "$file" --repo "$RELEASES" --clobber
       # Kept for the next release, and for the checks of every branch.
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -143,6 +163,8 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.draft.outputs.tag }}
+      LINUX_SHA256: ${{ needs.linux.outputs.digest }}
+      WINDOWS_SHA256: ${{ needs.windows.outputs.digest }}
     steps:
       - name: What signing needs
         run: pacman -Syu --noconfirm git rustup sqlite github-cli
@@ -151,8 +173,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
+          test "$(./dist/release/state.sh "$TAG")" = true
           gh release download "$TAG" --repo "$RELEASES" --dir out
-          ./dist/release/notes.sh "$TAG" > out/notes.md
+          sh dist/release/verify-draft.sh out
+          ./dist/release/notes.sh "$TAG" > notes.md
           ls -la out
       # Built before the key is handed over: what is compiled on the way
       # (every dependency's build script) never sees it.
@@ -163,15 +187,22 @@ jobs:
           ZENITH_SIGNING_KEY: ${{ secrets.ZENITH_SIGNING_KEY }}
           ZENITH_SIGNING_PASSWORD: ${{ secrets.ZENITH_SIGNING_PASSWORD }}
         run: |
-          ./target/release/zenith-sign manifest "${TAG#v}" out/notes.md out
-          ./target/release/zenith-sign sign out/*.tar.gz out/*-setup.exe out/latest.json
+          sh dist/release/verify-draft.sh out
+          ./target/release/zenith-sign manifest "${TAG#v}" notes.md out
+          ./target/release/zenith-sign sign "out/zenith-${TAG#v}-linux-x86_64.tar.gz" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe" out/latest.json
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
+          test "$(./dist/release/state.sh "$TAG")" = true
           gh release upload "$TAG" --repo "$RELEASES" --clobber \
-            out/*.tar.gz.minisig out/*-setup.exe.minisig out/latest.json out/latest.json.minisig
-          gh release edit "$TAG" --repo "$RELEASES" --draft=false --latest
+            "out/zenith-${TAG#v}-linux-x86_64.tar.gz.minisig" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe.minisig" out/latest.json out/latest.json.minisig
+          gh release download "$TAG" --repo "$RELEASES" --dir final
+          sh dist/release/verify-draft.sh final
+          for signature in out/*.minisig out/latest.json; do
+            cmp "$signature" "final/${signature#out/}"
+          done
+          sh dist/release/publish.sh
       # The released commit is named by its version from now on.
       - name: The tag
         env:

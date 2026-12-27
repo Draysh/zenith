@@ -4,7 +4,7 @@
 
 use zenith_core::config::Config;
 use zenith_core::edit::{Edit, History};
-use zenith_core::export::ffmpeg::{ExportError, Job, Picture, Sound, run};
+use zenith_core::export::ffmpeg::{ExportError, Job, Picture, PublishedExport, Sound, run_identified};
 use zenith_core::export::{Preset, Source, plan};
 use zenith_core::library::{self as lib, Clip};
 use zenith_core::paths;
@@ -37,6 +37,9 @@ pub mod ffi {
         /// when the clip is gone.
         #[qinvokable]
         fn open(self: Pin<&mut Editor>, id: i64) -> QString;
+        /// The preview must not keep reading an old path after a move.
+        #[qinvokable]
+        fn source_current(self: &Editor) -> bool;
         /// Whether a handle or slider is held (between `grab` and `release`).
         #[qinvokable]
         fn held(self: &Editor) -> bool;
@@ -72,6 +75,8 @@ pub mod ffi {
         /// one to undo. Returns the state.
         #[qinvokable]
         fn settle(self: Pin<&mut Editor>) -> QString;
+        #[qinvokable]
+        fn discard(self: Pin<&mut Editor>);
         #[qinvokable]
         fn grab(self: Pin<&mut Editor>);
         #[qinvokable]
@@ -111,6 +116,8 @@ pub mod ffi {
         /// Whether an export is running (or still stopping after a cancel).
         #[qinvokable]
         fn export_busy(self: &Editor) -> bool;
+        #[qinvokable]
+        fn export_current(self: &Editor, path: &QString) -> bool;
 
         #[qsignal]
         fn export_progress(self: Pin<&mut Editor>, clip: i64, fraction: f64);
@@ -133,7 +140,9 @@ pub struct EditorRust {
     nudging: bool,
     /// The library, opened once: every step of an edit is kept in it, on
     /// the window's thread, which opening it anew each time would hold up.
-    db: OnceCell<Option<lib::Library>>,
+    db: OnceCell<lib::Library>,
+    save_error: Option<String>,
+    published: Option<(PublishedExport, Clip, Edit)>,
 }
 
 /// The export that is running: the flag that stops it. Kept apart from the
@@ -175,12 +184,18 @@ impl EditorRust {
     /// The window's own connection to the library (the export's thread
     /// opens one of its own).
     fn db(&self) -> Option<&lib::Library> {
-        self.db.get_or_init(library).as_ref()
+        if self.db.get().is_none() { let _ = self.db.set(library()?); }
+        self.db.get()
     }
 
     fn state(&self) -> String {
-        let (Some(history), Some(edit)) = (&self.history, self.edit()) else { return "{}".into() };
+        self.state_json().to_string()
+    }
+
+    fn state_json(&self) -> Value {
+        let (Some(history), Some(edit)) = (&self.history, self.edit()) else { return json!({}) };
         json!({
+            "error": self.save_error,
             "duration": edit.duration,
             "segments": edit.segments,
             "gains": edit.gains,
@@ -190,15 +205,32 @@ impl EditorRust {
             "canUndo": history.can_undo(),
             "canRedo": history.can_redo(),
         })
-        .to_string()
+    }
+
+    fn live_source(&self) -> Option<Clip> {
+        let opened = self.clip.as_ref()?;
+        let current = self.db()?.live(opened.id).ok()?;
+        (opened.path == current.path && opened.tracks == current.tracks && opened.bytes == current.bytes).then_some(current)
+    }
+
+    // Compare both the actual draft (including unreleased handles) and the
+    // persisted edit. An untouched clip can have default gains only in memory.
+    fn matches_export(&self, source: &Clip, edit: &Edit) -> bool {
+        self.edit() == Some(edit) && self.live_source().is_some_and(|live| {
+            live.id == source.id && live.path == source.path && live.edit == source.edit
+        })
     }
 
     /// Keep the edit in the library. Also one that is back at the clip as
     /// recorded: the clip then stays so, instead of starting again from the
     /// volumes the settings give a clip not edited yet.
-    fn persist(&self) {
-        if let (Some(clip), Some(edit), Some(db)) = (&self.clip, self.edit(), self.db()) {
-            let _ = db.set_edit(clip.id, Some(edit));
+    fn persist(&mut self) {
+        let (Some(clip), Some(edit)) = (&self.clip, self.edit()) else { return };
+        let edit = edit.clone();
+        let result = self.db().ok_or(lib::LibraryError::Missing).and_then(|db| db.save_edit(clip, &edit));
+        self.save_error = result.err().map(|e| format!("Edit not saved. {e}"));
+        if self.save_error.is_none() && let Some(clip) = self.clip.as_mut() {
+            clip.edit = Some(edit);
         }
     }
 
@@ -206,7 +238,7 @@ impl EditorRust {
     /// Before anything else is done to the edit, so that it is a step of
     /// its own.
     fn settle(&mut self) {
-        if std::mem::take(&mut self.nudging) {
+        if std::mem::take(&mut self.nudging) || self.save_error.is_some() {
             self.persist();
         }
     }
@@ -239,7 +271,8 @@ impl ffi::Editor {
         let mut this = self.as_mut().rust_mut();
         // The clip open until now keeps what its last steps came to.
         this.settle();
-        let clip = this.db().and_then(|db| db.get(id).ok().flatten());
+        let clip = this.db().and_then(|db| db.live(id).ok());
+        this.published = None;
         this.grabbed = None;
         this.history = clip.as_ref().map(|c| {
             // An edit kept for a file that has since changed length is dropped.
@@ -256,8 +289,17 @@ impl ffi::Editor {
                 edit
             }))
         });
+        this.save_error = None;
         this.clip = clip;
-        QString::from(&this.state())
+        let mut state = this.state_json();
+        if let Some(clip) = &this.clip {
+            state["clip"] = super::library::clip_json(clip);
+        }
+        QString::from(&state.to_string())
+    }
+
+    fn source_current(&self) -> bool {
+        self.rust().live_source().is_some()
     }
 
     fn state(&self) -> QString {
@@ -328,6 +370,16 @@ impl ffi::Editor {
         let mut this = self.as_mut().rust_mut();
         this.settle();
         QString::from(&this.state())
+    }
+
+    fn discard(mut self: Pin<&mut Self>) {
+        let mut this = self.as_mut().rust_mut();
+        this.published = None;
+        this.clip = None;
+        this.history = None;
+        this.grabbed = None;
+        this.nudging = false;
+        this.save_error = None;
     }
 
     fn grab(mut self: Pin<&mut Self>) {
@@ -402,12 +454,17 @@ impl ffi::Editor {
 
     fn export_start(mut self: Pin<&mut Self>, megabytes: i32) {
         self.as_mut().rust_mut().settle();
+        self.as_mut().rust_mut().published = None;
         let this = self.rust();
-        // The clip as the library has it now: renamed since it was opened,
-        // the export carries the new name.
-        let clip = this.clip.as_ref().map(|c| this.db().and_then(|db| db.get(c.id).ok().flatten()).unwrap_or_else(|| c.clone()));
+        if let Some(error) = this.save_error.clone() {
+            return self.export_finished(-1, QString::default(), 0.0, QString::from(&error));
+        }
+        if this.grabbed.is_some() {
+            return self.export_finished(-1, QString::default(), 0.0, QString::from("Finish dragging before exporting."));
+        }
+        let clip = this.live_source().filter(|c| this.clip.as_ref().is_some_and(|old| old.edit == c.edit));
         let (Some(clip), Some(edit), Some(source)) = (clip, this.edit().cloned(), this.source()) else {
-            let message = QString::from("This clip is no longer in the library.");
+            let message = QString::from("This clip changed or is unavailable. Reopen it before exporting.");
             return self.export_finished(-1, QString::default(), 0.0, message);
         };
         let id = clip.id;
@@ -421,7 +478,11 @@ impl ffi::Editor {
         let (output, picture, sound, limit) = if full {
             // A new clip beside the one it was made from.
             let folder = clip.path.parent().map(PathBuf::from).unwrap_or(clip_dir);
-            (lib::free_path(&folder.join(format!("{} (edit).mp4", file_name(&clip.title)))), Picture::Full, Sound::Tracks, None)
+            let wanted = folder.join(format!("{} (edit).mp4", file_name(&clip.title)));
+            let Some(output) = this.db().and_then(|db| db.export_path(&wanted).ok()) else {
+                return self.export_finished(id, QString::default(), 0.0, QString::from("Cannot check pending deletions. Try exporting again."));
+            };
+            (output, Picture::Full, Sound::Tracks, None)
         } else {
             let planned = match plan(source, preset) {
                 Ok(p) => p,
@@ -443,33 +504,52 @@ impl ffi::Editor {
             let job = Job { input: clip.path.clone(), output: output.clone(), edit, picture, sound };
             let progress_qt = qt.clone();
             let mut last = -1.0;
-            let result = run(&job, limit, &cancel, move |fraction: f64| {
+            let result = run_identified(&job, limit, &cancel, move |fraction: f64| {
                 // A hundred steps are plenty for a bar.
                 if fraction - last >= 0.01 || fraction >= 1.0 {
                     last = fraction;
                     let _ = progress_qt.queue(move |editor| editor.export_progress(id, fraction));
                 }
             });
-            let (path, bytes, error) = match result {
-                Ok(bytes) => {
-                    if full && let (Some(db), Ok(meta)) = (library(), lib::probe(&output)) {
+            let (published, error) = match result {
+                Ok(file) => {
+                    let output = &file.path;
+                    let register = || -> Result<(), String> {
+                        let db = library().ok_or("Cannot open the library.")?;
+                        let meta = lib::probe(output).map_err(|e| e.to_string())?;
                         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                        // Its volumes are in its sound already: it opens as
-                        // it is, not at the settings' starting volumes on top.
-                        if let Ok(new) = db.add(&output, &clip.game, now, &meta, &clip.tracks)
-                            && let Ok(Some(added)) = db.get(new)
-                        {
-                            let _ = db.set_edit(new, Some(&Edit::new(added.seconds, added.tracks.len())));
-                        }
-                    }
-                    (output.to_string_lossy().into_owned(), bytes as f64, String::new())
+                        let new = db.add(output, &clip.game, now, &meta, &clip.tracks).map_err(|e| e.to_string())?;
+                        // Its starting volumes are already in the file.
+                        db.set_edit(new, Some(&Edit::new(meta.seconds, clip.tracks.len()))).map_err(|e| e.to_string())
+                    };
+                    let error = if !file.current() {
+                        "Export changed or disappeared. Export again before sharing.".to_string()
+                    } else if full && let Err(why) = register() {
+                        format!("File saved at {}. Could not finish indexing it. {why}", output.display())
+                    } else {
+                        String::new()
+                    };
+                    (Some(file), error)
                 }
-                Err(ExportError::Cancelled) => (String::new(), 0.0, "cancelled".to_string()),
-                Err(e) => (String::new(), 0.0, e.to_string()),
+                Err(ExportError::Cancelled) => (None, "cancelled".to_string()),
+                Err(e) => (None, e.to_string()),
             };
             // Ended, and its half-made files with it: nothing is left to stop.
             *export() = None;
-            let _ = qt.queue(move |editor| editor.export_finished(id, QString::from(&path), bytes, QString::from(&error)));
+            let _ = qt.queue(move |mut editor| {
+                let (path, bytes) = published.as_ref().map(|file| (file.path.to_string_lossy().into_owned(), file.bytes as f64)).unwrap_or_default();
+                // Check on the GUI thread at delivery, after any changes
+                // that arrived while the finished job waited in the queue.
+                let error = if error.is_empty() && !editor.rust().matches_export(&clip, &job.edit) {
+                    format!("Saved an earlier edit at {path}. The clip changed. Export again to copy your latest changes.")
+                } else {
+                    error
+                };
+                if error.is_empty() {
+                    editor.as_mut().rust_mut().published = published.map(|file| (file, clip, job.edit));
+                }
+                editor.export_finished(id, QString::from(&path), bytes, QString::from(&error));
+            });
         });
     }
 
@@ -481,5 +561,12 @@ impl ffi::Editor {
 
     fn export_busy(&self) -> bool {
         export().is_some()
+    }
+
+    fn export_current(&self, path: &QString) -> bool {
+        let this = self.rust();
+        this.published.as_ref().is_some_and(|(file, clip, edit)| {
+            file.path == std::path::Path::new(&path.to_string()) && file.current() && this.matches_export(clip, edit)
+        })
     }
 }

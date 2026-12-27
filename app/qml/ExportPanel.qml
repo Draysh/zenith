@@ -17,10 +17,41 @@ Item {
     // Enter was pressed in the name: the keyboard is the editor's again.
     signal entered()
     property string choice: "discord"
+    property alias sizeText: amount.text
     property int customMegabytes: 100
     property bool running: false
     property real progress: 0
     property var result: null
+    readonly property alias resultMessage: resultLabel.text
+    // Revision drives plan refresh only. The visible draft changes during
+    // drags and sync nudges, independently of undo grouping and saving.
+    property var edit: null
+    property bool blocked: false
+    function draft() { return edit ? JSON.stringify([edit.segments, edit.gains, edit.audioOffsetMs]) : "" }
+    property string startedWith: ""
+    readonly property bool validSize: choice !== "custom" || (amount.acceptableInput && Number(amount.text) === customMegabytes)
+    function invalidate() {
+        if (result !== null) {
+            problem = result.full ? "Edit changed. Save a new version." : "Edit changed. The clipboard may still contain the previous export."
+            result = null
+        }
+    }
+    // Both clipboard and drag carry file URLs. A name alone can refer to
+    // different footage by the time the user returns to the result card.
+    function checkOutput() {
+        if (!result) { return false }
+        if (Editor.exportCurrent(result.path)) { return true }
+        result = null
+        problem = "The export or clip changed or is unavailable. Export again before sharing. Check your clipboard before pasting."
+        return false
+    }
+    function copyResult() {
+        if (!checkOutput()) { return false }
+        Library.copyToClipboard(result.path)
+        return true
+    }
+    onEditChanged: if (result !== null && startedWith !== draft()) { invalidate() }
+    onCustomMegabytesChanged: invalidate()
     property string problem: ""
     signal say(string message)
 
@@ -41,16 +72,23 @@ Item {
     function megabytes(preset) { return preset.megabytes < 0 ? customMegabytes : preset.megabytes }
     readonly property var chosen: presets.find(p => p.key === choice)
 
+    function sizeLabel(bytes) { return (bytes / 1000000).toFixed(2) + " MB" }
     function describe(preset) {
         revision
         const plan = JSON.parse(Editor.plan(megabytes(preset)))
         if (plan.error) { return { bad: true, text: plan.error } }
         if (plan.width === undefined) { return { bad: false, text: "" } }
         const shape = plan.height + "p · " + Math.round(plan.fps) + " fps"
-        return { bad: false, text: plan.full ? shape + " · every audio track" : shape + " · ~" + Theme.size(plan.bytes) }
+        if (plan.full) {
+            return { bad: false, text: shape + (panel.edit && panel.edit.gains.length ? " · every audio track" : " · video only") }
+        }
+        // Use the encoder plan, including zero-volume and silent sources.
+        return { bad: false, text: shape + " · ~" + panel.sizeLabel(plan.bytes) + (plan.audioKbps > 0 ? " · mixed audio" : " · video only") }
     }
 
     function start() {
+        if (blocked || running || !validSize || plan.bad) { return }
+        startedWith = draft()
         result = null
         problem = ""
         progress = 0
@@ -68,15 +106,18 @@ Item {
         target: Editor
         function onExportProgress(clip, fraction) { if (clip === panel.clipId) { panel.progress = fraction } }
         function onExportFinished(clip, path, bytes, error) {
-            if (clip !== panel.clipId && clip >= 0) { return }
+            if (!panel.running || (clip !== panel.clipId && clip >= 0)) { return }
             panel.running = false
             if (error === "cancelled") { return }
             if (error !== "") { panel.problem = error; return }
+            if (panel.startedWith !== panel.draft()) {
+                panel.problem = "Saved an earlier edit. Export again to copy your latest changes."
+                return
+            }
             panel.result = { path: path, bytes: bytes, full: panel.choice === "full" }
             if (panel.choice !== "full") {
-                Library.copyToClipboard(path)
-                panel.say("Exported and copied. Paste it into Discord.")
-            } else {
+                if (panel.copyResult()) { panel.say("Exported and copied. Paste it into Discord.") }
+            } else if (panel.checkOutput()) {
                 panel.say("Saved as a new clip.")
             }
         }
@@ -150,13 +191,14 @@ Item {
                     selectionColor: Theme.action
                     selectedTextColor: Theme.actionInk
                     selectByMouse: true
-                    validator: IntValidator { bottom: 1; top: 4000 }
+                    validator: RegularExpressionValidator { regularExpression: /[1-9][0-9]{0,2}|[1-3][0-9]{3}|4000/ }
                     font.family: Theme.family
                     font.pixelSize: Theme.small
                     Accessible.name: "Size in megabytes"
                     onTextEdited: {
                         const n = parseInt(text)
-                        if (n > 0) { panel.customMegabytes = n }
+                        panel.invalidate()
+                        if (acceptableInput) { panel.customMegabytes = n }
                     }
                 }
                 Text {
@@ -177,7 +219,7 @@ Item {
                 icon: "export"
                 text: panel.choice === "full" ? "Save" : "Export"
                 tip: panel.choice === "full" ? "Save as a new clip in your library" : "Export and copy, ready to paste"
-                enabled: !panel.plan.bad
+                enabled: !panel.blocked && panel.validSize && !panel.plan.bad
                 onClicked: panel.start()
             }
         }
@@ -185,9 +227,10 @@ Item {
         Text {
             width: parent.width
             visible: text !== "" && !panel.running
-            text: panel.plan.text !== "" ? panel.plan.text : panel.chosen.note
+            text: !panel.validSize ? "Enter 1 to 4000 MB."
+                : panel.plan.text
             wrapMode: Text.WordWrap
-            color: panel.plan.bad ? Theme.record : Theme.textFaint
+            color: panel.plan.bad || !panel.validSize ? Theme.record : Theme.textFaint
             font.family: Theme.family
             font.pixelSize: Theme.small
         }
@@ -257,7 +300,9 @@ Item {
                     spacing: 8
                     Icon { name: "check"; color: Theme.good; size: 18 }
                     Text {
-                        text: panel.result ? (panel.result.full ? "Saved to your library" : "Ready to paste") + "  ·  " + Theme.size(panel.result.bytes) : ""
+                        id: resultLabel
+                        // The file stays here even when the clipboard changes.
+                        text: panel.result ? (panel.result.full ? "Saved to your library" : "Export saved") + "  ·  " + panel.sizeLabel(panel.result.bytes) : ""
                         color: Theme.text
                         font.family: Theme.family
                         font.pixelSize: Theme.body
@@ -272,7 +317,8 @@ Item {
                     radius: Theme.radius
                     color: grab.containsMouse ? Theme.hover : Theme.raised
                     border.color: Theme.line
-                    Drag.active: grab.drag.active
+                    readonly property bool dragging: grab.drag.active
+                    onDraggingChanged: chip.Drag.active = dragging && panel.checkOutput()
                     Drag.dragType: Drag.Automatic
                     Drag.supportedActions: Qt.CopyAction
                     Drag.mimeData: ({ "text/uri-list": panel.result ? Library.fileUrl(panel.result.path) + "\r\n" : "" })
@@ -306,7 +352,7 @@ Item {
                         implicitHeight: 32
                         icon: "copy"
                         text: "Copy again"
-                        onClicked: { Library.copyToClipboard(panel.result.path); panel.say("Copied.") }
+                        onClicked: if (panel.copyResult()) { panel.say("Copied.") }
                     }
                     Btn {
                         implicitHeight: 32

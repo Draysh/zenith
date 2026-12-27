@@ -259,6 +259,10 @@ fn migrate(db: &Connection) -> Result<i64> {
             CREATE TABLE replaced_clips AS SELECT * FROM clips WHERE 0;")?;
     }
     if version < 4 {
+        // Older Windows indexes may contain paths from both QML and
+        // read_dir. Never overwrite another row on a separator collision.
+        #[cfg(windows)]
+        all.execute_batch("UPDATE OR IGNORE clips SET path=replace(path,'/',char(92)) WHERE instr(path,'/')>0;")?;
         all.execute_batch("CREATE TABLE library_roots(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
                            CREATE INDEX clips_by_trash ON clips(trashed_at) WHERE trashed_at IS NOT NULL;")?;
     }
@@ -297,8 +301,40 @@ pub fn guess_tracks(count: u32) -> Vec<Track> {
     vec![Track::Unknown; count as usize]
 }
 
+// SQLite compares text literally. Use the same spelling for the paths
+// supplied by Qt (forward slashes) and Windows directory enumeration.
+fn path_key(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if text.contains('/') { return text.replace('/', r"\").into(); }
+    text
+}
+
+// Creation times can coincide, and NTFS can reuse them when a file is
+// replaced. Read the volume and file index from the same handle as the
+// size and modification time. BACKUP_SEMANTICS also lets us open folders.
+#[cfg(windows)]
+fn windows_identity(path: &Path) -> std::io::Result<(std::fs::Metadata, String)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+    let handle = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open and info is writable for the entire call.
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((handle.metadata()?, format!("{}:{index}", info.dwVolumeSerialNumber)))
+}
+
 // Stable across a rename, cheap enough to check on every refresh.
 pub fn stamp(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    let (m, file) = windows_identity(path).ok()?;
+    #[cfg(not(windows))]
     let m = path.metadata().ok()?;
     let time = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos());
     #[cfg(unix)]
@@ -306,7 +342,7 @@ pub fn stamp(path: &Path) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
         format!("{}:{}", m.dev(), m.ino())
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let file = time(m.created().ok()?)?.to_string();
     Some(format!("{file}:{}:{}", m.len(), time(m.modified().ok()?)?))
 }
@@ -330,6 +366,9 @@ pub(crate) fn sample(path: &Path) -> Option<Vec<u8>> {
 // A mount point can still be readable after the volume goes away. Directory
 // timestamps for modification change on every save, so never use them here.
 fn root_identity(dir: &Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    let (m, identity) = windows_identity(dir)?;
+    #[cfg(not(windows))]
     let m = dir.metadata()?;
     if !m.is_dir() { return Err(std::io::Error::other("The library path is not a folder.")); }
     #[cfg(unix)]
@@ -337,7 +376,9 @@ fn root_identity(dir: &Path) -> std::io::Result<String> {
         use std::os::unix::fs::MetadataExt;
         Ok(format!("{}:{}", m.dev(), m.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    { Ok(identity) }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(format!("{:?}", m.created()?))
     }
@@ -442,7 +483,7 @@ impl Library {
 
     fn known_root(&self, dir: &Path) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT identity FROM library_roots WHERE path=?1",
-            [dir.to_string_lossy()], |r| r.get(0)).optional()?)
+            [path_key(dir)], |r| r.get(0)).optional()?)
     }
 
     // Choosing an existing path does not mean the underlying drive is back.
@@ -537,7 +578,7 @@ impl Library {
             let identity = root_identity(dir)?;
             if before.is_some_and(|id| id != identity) { return Err(offline(dir)); }
             self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
-                params![dir.to_string_lossy(), identity])?;
+                params![path_key(dir), identity])?;
         }
         if self.known_root(dir)? != Some(root_identity(dir)?) { return Err(offline(dir)); }
         Ok(())
@@ -564,7 +605,7 @@ impl Library {
         // An authoritative recorder/export registration must follow the
         // same replacement rules as a scan. Never rewrite a batch's stamp.
         let prior = all.query_row("SELECT id, stamp, sample, trashed_at IS NOT NULL, claimed_at IS NOT NULL
-            FROM clips WHERE path=?1", [path.to_string_lossy()], |r| Ok((
+            FROM clips WHERE path=?1", [path_key(path)], |r| Ok((
                 r.get::<_,i64>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,Option<Vec<u8>>>(2)?,
                 r.get::<_,bool>(3)?, r.get::<_,bool>(4)?))).optional()?;
         if let Some((id, old, sample, pending, claimed)) = prior {
@@ -604,13 +645,13 @@ impl Library {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (path) DO UPDATE SET game = ?2, seconds = ?4, width = ?5, height = ?6, fps = ?7, bytes = ?8, stamp = ?10, sample = ?11{also}"
             ),
-            params![path.to_string_lossy(), game, saved_at, meta.seconds, meta.width, meta.height, meta.fps, meta.bytes as i64, tracks, stamp, sample],
+            params![path_key(path), game, saved_at, meta.seconds, meta.width, meta.height, meta.fps, meta.bytes as i64, tracks, stamp, sample],
         )?;
-        Ok(self.db.query_row("SELECT id FROM clips WHERE path = ?1", [path.to_string_lossy()], |r| r.get(0))?)
+        Ok(self.db.query_row("SELECT id FROM clips WHERE path = ?1", [path_key(path)], |r| r.get(0))?)
     }
 
     pub fn by_path(&self, path: &Path) -> Result<Option<Clip>> {
-        Ok(self.db.query_row(&format!("SELECT {COLUMNS} FROM clips WHERE path=?1 AND trashed_at IS NULL"), [path.to_string_lossy()], clip).optional()?)
+        Ok(self.db.query_row(&format!("SELECT {COLUMNS} FROM clips WHERE path=?1 AND trashed_at IS NULL"), [path_key(path)], clip).optional()?)
     }
 
     pub fn get(&self, id: i64) -> Result<Option<Clip>> {
@@ -849,7 +890,7 @@ impl Library {
     pub fn claimed_file(&self, c: &Clip, lease: i64) -> Result<bool> {
         let saved = self.db.query_row("SELECT stamp,sample FROM clips
             WHERE id=?1 AND path=?2 AND claimed_at=?3 AND trashed_at IS NOT NULL",
-            params![c.id,c.path.to_string_lossy(),lease],
+            params![c.id,path_key(&c.path),lease],
             |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,Option<Vec<u8>>>(1)?))).optional()?;
         Ok(matches!(saved, Some((Some(old), Some(data))) if stamp(&c.path).as_ref() == Some(&old)
             && sample(&c.path).as_ref() == Some(&data)))
@@ -949,7 +990,7 @@ impl Library {
         }
         let target = super::publish(from, wanted)?;
         let update = tx.execute("UPDATE clips SET path = ?2 WHERE id = ?1 AND path = ?3",
-            params![clip.id, target.to_string_lossy(), from.to_string_lossy()]).map_err(LibraryError::from)
+            params![clip.id, path_key(&target), path_key(from)]).map_err(LibraryError::from)
             .and_then(changed).and_then(|_| finish(&target)).and_then(|_| tx.commit().map_err(Into::into));
         if let Err(e) = update {
             super::rename_new(&target, from)?;
@@ -972,7 +1013,7 @@ impl Library {
         let current = stamp(file).filter(|_| file.is_file()).ok_or(LibraryError::Missing)?;
         let indexed = || -> Result<Option<(i64, Option<String>, bool)>> {
             Ok(self.db.query_row("SELECT id, stamp, trashed_at IS NOT NULL FROM clips WHERE path=?1",
-                [file.to_string_lossy()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+                [path_key(file)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
         };
         let checked = |id, saved: Option<String>, pending| {
             if pending { return Err(LibraryError::Missing); }
@@ -1006,7 +1047,7 @@ impl Library {
         let all = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         self.check_destination(file)?;
         if root_identity(dir)? != identity { return Err(offline(dir)); }
-        all.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)", params![dir.to_string_lossy(),identity])?;
+        all.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)", params![path_key(dir),identity])?;
         if self.known_root(dir)?.as_ref() != Some(&identity) { return Err(offline(dir)); }
         if stamp(file).as_ref() != Some(&current) { return Err(LibraryError::Missing); }
         // The recorder or a scanner may have indexed this file during the probe.
@@ -1055,7 +1096,7 @@ impl Library {
         if self.known_root(dir)?.is_none() {
             if !self.can_bind(dir)? { return Ok(Changes::default()); }
             self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
-                params![dir.to_string_lossy(), identity])?;
+                params![path_key(dir), identity])?;
         }
         if self.known_root(dir)?.as_ref() != Some(&identity) { return Ok(Changes::default()); }
         let mut scan = Scan { identity: identity.clone(), folders: Vec::new(), at: std::time::Instant::now() };
@@ -1166,7 +1207,7 @@ impl Library {
         for (id, path, current, data) in legacy {
             if stamp(path).as_ref() == Some(&current) {
                 all.execute("UPDATE clips SET stamp=?1, sample=?2 WHERE id=?3 AND path=?4 AND stamp IS NULL",
-                    params![current,data,id,path.to_string_lossy()])?;
+                    params![current,data,id,path_key(path)])?;
             }
         }
         // Retire only the exact row seen before probing. Preserve its
@@ -1174,7 +1215,7 @@ impl Library {
         let archive = |path: &Path, entry: &Entry| -> Result<bool> {
             let saved = all.execute("INSERT INTO replaced_clips SELECT * FROM clips
                 WHERE id=?1 AND path=?2 AND stamp IS ?3 AND trashed_at IS NULL",
-                params![entry.id,path.to_string_lossy(),entry.stamp])?;
+                params![entry.id,path_key(path),entry.stamp])?;
             if saved == 0 { return Ok(false); }
             all.execute("DELETE FROM clips WHERE id=?1", [entry.id])?;
             Ok(true)
@@ -1186,13 +1227,13 @@ impl Library {
                 // occupied name. Never displace a newly registered clip.
                 let source = all.query_row("SELECT EXISTS(SELECT 1 FROM clips
                     WHERE id=?1 AND path=?2 AND stamp=?3 AND trashed_at IS NULL)",
-                    params![id,from.to_string_lossy(),current], |r| r.get::<_,bool>(0))?;
+                    params![id,path_key(from),current], |r| r.get::<_,bool>(0))?;
                 if !source || !archive(to, entry)? { continue; }
                 changes.removed += 1;
             }
             let done = all.execute(
                 "UPDATE OR IGNORE clips SET path = ?3, game = ?4 WHERE id = ?1 AND path = ?2 AND trashed_at IS NULL AND stamp=?5",
-                params![id, from.to_string_lossy(), to.to_string_lossy(), super::game_of(dir, to), current],
+                params![id, path_key(from), path_key(to), super::game_of(dir, to), current],
             )?;
             if old.is_some() { changed(done)?; }
             changes.moved += done as u32;
@@ -1205,7 +1246,7 @@ impl Library {
             }
             // Added meanwhile by the recorder, which knows more about it
             // (its tracks, when it was saved) than can be read from the file.
-            let there: bool = self.db.query_row("SELECT EXISTS (SELECT 1 FROM clips WHERE path = ?1)", [file.to_string_lossy()], |r| r.get(0))?;
+            let there: bool = self.db.query_row("SELECT EXISTS (SELECT 1 FROM clips WHERE path = ?1)", [path_key(file)], |r| r.get(0))?;
             if there {
                 continue;
             }
@@ -1224,7 +1265,7 @@ impl Library {
                 changes.removed += u32::from(archive(path, entry)?);
             } else {
                 changes.removed += all.execute("DELETE FROM clips WHERE id = ?1 AND path = ?2 AND stamp IS ?3 AND trashed_at IS NULL",
-                    params![entry.id, path.to_string_lossy(), entry.stamp])? as u32;
+                    params![entry.id, path_key(path), entry.stamp])? as u32;
             }
         }
         all.commit()?;
@@ -1614,6 +1655,24 @@ mod tests {
         lib.set_notes(id, "no hits taken").unwrap();
         lib.set_edit(id, Some(&edit)).unwrap();
         (lib, id, edit)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_directory_and_qt_paths_share_one_clip_and_root() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Clips");
+        let file = dir.join("Game").join("a.mp4");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"recording").unwrap();
+        let qt = |p: &Path| PathBuf::from(p.to_string_lossy().replace('\\', "/"));
+        let db = Library::in_memory().unwrap();
+        db.select_root(&qt(&dir)).unwrap();
+        assert_eq!(db.known_root(&dir).unwrap(), Some(root_identity(&dir).unwrap()));
+        let id = db.add(&qt(&file), "Game", 1, &real_size(&file).unwrap(), &[]).unwrap();
+        assert_eq!(db.rescan(&dir, real_size).unwrap(), Changes::default());
+        assert_eq!(db.by_path(&file).unwrap().unwrap().id, id);
+        assert_eq!(db.open_clip(&dir, &qt(&file), |_| panic!("already indexed")).unwrap().unwrap().id, id);
     }
 
     #[test]

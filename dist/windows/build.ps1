@@ -2,8 +2,8 @@
 #   out\Zenith-<version>-windows-x86_64-setup.exe
 #
 # Needs, besides Rust and Qt 6 (qmake and windeployqt on the PATH):
-#   MPV_DIR     a libmpv development folder: include\mpv\*.h, mpv.lib, libmpv-2.dll
-#   FFMPEG_DIR  an ffmpeg build: bin\ffmpeg.exe, bin\ffprobe.exe and their DLLs
+#   MPV_DIR     a libmpv development folder: include\mpv\*.h, libmpv-2.dll, optional mpv.lib
+#   FFMPEG_DIR  an ffmpeg build: bin\ffmpeg.exe, bin\ffprobe.exe and their DLLs, LICENSE.txt
 #   ISCC        Inno Setup's compiler (default: its usual place)
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..\..")
@@ -14,6 +14,14 @@ $out = Join-Path $root "out"
 $stage = Join-Path $out "stage"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
+
+# The pinned archive includes a MinGW .dll.a, but no MSVC import
+# library or definition file. Only import the player API Zenith uses.
+$mpvLib = Join-Path $env:MPV_DIR "mpv.lib"
+if (-not (Test-Path -LiteralPath $mpvLib)) {
+    & lib.exe /nologo /def:dist\windows\mpv.def /machine:x64 "/out:$mpvLib"
+    if ($LASTEXITCODE -ne 0) { throw "Could not create the libmpv import library" }
+}
 
 cargo build --release --locked -p zenith -p zenith-daemon -p zenith-rec --features zenith/bundled-sqlite
 if ($LASTEXITCODE -ne 0) { throw "the build failed" }
@@ -38,8 +46,13 @@ foreach ($filter in "ddagrab", "gfxcapture") {
 
 $notices = Join-Path $stage "notices"
 New-Item -ItemType Directory -Force $notices | Out-Null
+Copy-Item (Join-Path $env:FFMPEG_DIR "LICENSE.txt") (Join-Path $notices "FFmpeg-LICENSE.txt")
+Copy-Item vendor\forma-engine\LICENSE (Join-Path $notices "Forma-MIT.txt")
+Copy-Item vendor\forma-engine\THIRD_PARTY.txt (Join-Path $notices "Forma-third-party.txt")
+Copy-Item vendor\forma-engine\assets\Outfit-LICENSE (Join-Path $notices "OFL-Outfit.txt")
+Copy-Item vendor\forma-engine\assets\OFL-spacegrotesk.txt (Join-Path $notices "OFL-SpaceGrotesk.txt")
 Copy-Item LICENSE, dist\NOTICES.md, app\fonts\OFL-*.txt $notices
-cargo tree --locked --prefix none --edges normal --format "{p} {l}" -p zenith -p zenith-daemon -p zenith-rec |
+cargo tree --locked --prefix none --edges normal --format "{p} {l}" -p zenith -p zenith-daemon -p zenith-rec --features zenith/bundled-sqlite |
     ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \([A-Za-z]:[^)]*\)', '' } |
     Sort-Object -Unique | Set-Content (Join-Path $notices "rust-dependencies.txt") -Encoding utf8
 if ($LASTEXITCODE -ne 0) { throw "Could not enumerate Rust dependencies" }
@@ -47,7 +60,7 @@ New-Item -ItemType File -Force (Join-Path $notices "files.txt") | Out-Null
 $root = (Resolve-Path $stage).Path
 Get-ChildItem $stage -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) } |
     Sort-Object | Set-Content (Join-Path $notices "files.txt") -Encoding utf8
-foreach ($notice in @("LICENSE", "NOTICES.md", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "rust-dependencies.txt")) {
+foreach ($notice in @("LICENSE", "NOTICES.md", "FFmpeg-LICENSE.txt", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "Forma-MIT.txt", "Forma-third-party.txt", "OFL-Outfit.txt", "OFL-SpaceGrotesk.txt", "rust-dependencies.txt")) {
     if (-not (Test-Path (Join-Path $notices $notice))) { throw "Missing $notice" }
 }
 $iscc = if ($env:ISCC) { $env:ISCC } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }

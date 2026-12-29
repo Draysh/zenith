@@ -13,6 +13,9 @@ Sheet {
     property bool saveFailed: false
 
     function set(section, key, value) {
+        // Showing a conflict steals focus from the previous text field.
+        // Its editingFinished must not resubmit stale text against the new snapshot.
+        if (conflict) return
         const next = JSON.parse(JSON.stringify(cfg))
         next[section][key] = value
         cfg = next
@@ -30,8 +33,9 @@ Sheet {
     }
     function accept(result) {
         if (result.conflict) {
-            replace(result.conflict)
+            saver.stop()
             conflict = true
+            replace(result.conflict)
             show()
             return false
         }

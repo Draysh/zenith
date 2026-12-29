@@ -6,6 +6,7 @@ import QtQuick
 // replace what is there.
 Rectangle {
     id: field
+    property bool forma: Theme.liquid
     property string value: ""
     property alias text: input.text
     property string fieldName: placeholder
@@ -20,8 +21,8 @@ Rectangle {
     implicitWidth: 300
     implicitHeight: 36
     radius: Theme.radius
-    color: Theme.surface
-    border.color: input.activeFocus ? Theme.action : Theme.line
+    color: paint.painted ? "transparent" : Theme.surface
+    border.color: paint.painted ? "transparent" : input.activeFocus ? Theme.action : Theme.line
     Behavior on border.color { ColorAnimation { duration: Theme.quick } }
 
     // Put the keyboard in it, with what is there picked out to type over.
@@ -30,6 +31,13 @@ Rectangle {
     onValueChanged: if (!input.activeFocus) { input.text = value }
     Component.onCompleted: input.text = value
 
+    FormaSkin {
+        id: paint
+        active: field.forma
+        kind: "field"
+        action: true
+        model: ({focus: input.activeFocus})
+    }
     Text {
         anchors.fill: input
         visible: field.elideWhenIdle && !field.editing && field.truncated
@@ -44,6 +52,7 @@ Rectangle {
 
     TextInput {
         id: input
+        activeFocusOnTab: field.forma
         anchors.fill: parent
         anchors.leftMargin: 12
         anchors.rightMargin: 12

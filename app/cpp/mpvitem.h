@@ -23,6 +23,7 @@ class MpvItem : public QQuickFramebufferObject
   // Where playback is and how long the file is, in seconds.
   Q_PROPERTY(double position READ position NOTIFY positionChanged)
   Q_PROPERTY(double duration READ duration NOTIFY durationChanged)
+  Q_PROPERTY(double displayAspect READ displayAspect NOTIFY displayAspectChanged)
   Q_PROPERTY(bool paused READ paused WRITE setPaused NOTIFY pausedChanged)
   // 0 to 1.
   Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY volumeChanged)
@@ -41,6 +42,7 @@ public:
   void setSource(const QString& path);
   double position() const { return m_position; }
   double duration() const { return m_duration; }
+  double displayAspect() const { return m_displayAspect; }
   bool paused() const { return m_paused; }
   void setPaused(bool paused);
   double volume() const { return m_volume; }
@@ -68,6 +70,7 @@ signals:
   void sourceChanged();
   void positionChanged();
   void durationChanged();
+  void displayAspectChanged();
   void pausedChanged();
   void volumeChanged();
   void loadedChanged();
@@ -94,7 +97,10 @@ private:
   std::shared_ptr<MpvShared> m_shared;
   QString m_source;
   double m_position = 0;
+  // Saved before reloading the same file after graphics context loss.
+  double m_resumePosition = -1;
   double m_duration = 0;
+  double m_displayAspect = 0;
   double m_volume = 1;
   bool m_paused = true;
   bool m_loaded = false;

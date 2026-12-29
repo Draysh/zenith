@@ -94,29 +94,63 @@ FocusScope {
     }
     focus: true
     Keys.onEscapePressed: back()
+    readonly property real toastLift: page.contained ? 0 : footer.height
+    onStepChanged: if (step !== "key") keyPicker.armed = false
 
-    Rectangle { anchors.fill: parent; color: Theme.bg }
-    Frit { anchors.top: parent.top; anchors.right: parent.right; width: 520; height: 240 }
+    Rectangle { anchors.fill: parent; color: Theme.bg; visible: !Theme.liquid }
+    Frit { visible: !Theme.liquid; anchors.top: parent.top; anchors.right: parent.right; width: 520; height: 240 }
+    // On a tall display the actions stay with their step. On a shorter
+    // screen only the choices scroll, leaving consent and review in reach.
+    readonly property bool contained: Theme.liquid && body.implicitHeight + footer.height + 96 <= height
+    Rectangle {
+        visible: page.contained
+        x: body.x - 32
+        y: body.y - 28
+        width: body.width + 64
+        height: footer.y + footer.height + 14 - y
+        radius: 24
+        color: Theme.customBackground ? Theme.raised : "#b313131d"
+        border.color: Theme.customBackground ? Theme.line : "#1fffffff"
+    }
 
     Flickable {
         id: flick
         anchors.fill: parent
-        anchors.bottomMargin: 80
-        contentHeight: body.implicitHeight + 76
+        anchors.bottomMargin: footer.height
+        contentHeight: body.implicitHeight + body.y + 20
         clip: true
         boundsBehavior: Flickable.StopAtBounds
 
         Column {
             id: body
-            y: 56
-            width: Math.min(640, parent.width - 48)
+            y: Theme.liquid ? Math.max(22, (flick.height - implicitHeight) / 2) : 56
+            width: Math.min(Theme.liquid ? 800 : 640, parent.width - (Theme.liquid ? 96 : 48))
             anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 28
+            spacing: Theme.liquid ? 20 : 28
 
             // Where this is: the logo, and how far along.
             Row {
                 spacing: 16
-                Logo { size: 40; z: 1; anchors.verticalCenter: parent.verticalCenter }
+                Item {
+                    visible: Theme.liquid
+                    width: 104
+                    height: 36
+                    Item {
+                        width: 24
+                        height: 36
+                        FormaSkin { kind: "brand"; active: Theme.liquid }
+                    }
+                    Text {
+                        x: 32
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "Zenith"
+                        font.family: Theme.titleFamily
+                        font.pixelSize: 22
+                        font.weight: Font.DemiBold
+                        color: Theme.text
+                    }
+                }
+                Logo { visible: !Theme.liquid; size: 40; z: 1; anchors.verticalCenter: parent.verticalCenter }
                 Row {
                     visible: page.decided
                     anchors.verticalCenter: parent.verticalCenter
@@ -140,7 +174,7 @@ FocusScope {
                     color: Theme.textFaint
                     font.family: Theme.monoFamily
                     font.pixelSize: Theme.small
-                    font.capitalization: Font.AllUppercase
+                    font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
                 }
             }
 
@@ -156,11 +190,12 @@ FocusScope {
                         : page.step === "ready" ? "First, something to fix"
                         : page.step === "key" ? "Pick your clip key"
                         : "What goes into a clip"
-                    color: Theme.accentWords
+                    color: Theme.liquid ? Theme.text : Theme.accentWords
                     font.family: Theme.titleFamily
-                    font.pixelSize: 48
-                    font.capitalization: Font.AllUppercase
-                    lineHeight: 0.85
+                    font.pixelSize: Theme.liquid ? (page.height >= 900 ? 40 : 34) : 48
+                    font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
+                    font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+                    lineHeight: Theme.liquid ? 1 : 0.85
                 }
                 Text {
                     width: parent.width
@@ -175,7 +210,7 @@ FocusScope {
                         : "Pick what you want; everything here can be changed later in the settings.")
                     color: Theme.textDim
                     font.family: Theme.family
-                    font.pixelSize: 15
+                    font.pixelSize: Theme.liquid ? 16 : 15
                     lineHeight: 1.35
                 }
             }
@@ -235,32 +270,7 @@ FocusScope {
                     label: "Or bind a key yourself"
                     note: "In your desktop's keyboard settings, add a custom shortcut that runs this."
                     stacked: true
-                    Rectangle {
-                        width: parent.width
-                        height: 40
-                        radius: Theme.radius
-                        color: Theme.bg
-                        border.color: Theme.line
-                        Text {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: Settings.saveCommand()
-                            elide: Text.ElideMiddle
-                            width: parent.width - 56
-                            color: Theme.text
-                            font.family: Theme.monoFamily
-                            font.pixelSize: Theme.body
-                        }
-                        IconButton {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 4
-                            anchors.verticalCenter: parent.verticalCenter
-                            icon: "copy"
-                            tip: "Copy the command"
-                            onClicked: { Settings.copyText(Settings.saveCommand()); page.say("Copied.") }
-                        }
-                    }
+                    ShortcutCommand { onCopied: page.say("Copied.") }
                 }
             }
 
@@ -275,6 +285,8 @@ FocusScope {
                         : "May buffer your entire display during games and for 30 seconds after exit. "
                             + (page.games.count > 0 ? "Found " + page.games.count + " games." : "No games found. Add one in Settings.")
                     Segmented {
+                        shell: Theme.liquid
+                        width: Theme.liquid ? 236 : implicitWidth
                         options: [{ key: "game", label: "During games" }, { key: "always", label: "Always" }]
                         value: page.cfg.capture.activation
                         onChosen: key => page.set("capture", "activation", key)
@@ -285,10 +297,12 @@ FocusScope {
                     note: "How far back a clip reaches. Kept while capturing: about "
                         + Theme.size((page.estimate.megabytes || 0) * 1024 * 1024) + "."
                     Segmented {
+                        shell: Theme.liquid
+                        width: Theme.liquid ? options.length * 78 : implicitWidth
                         readonly property var lengths: [30, 60, 120, 300]
                         options: lengths.map(s => ({ key: String(s), label: s < 60 ? s + " s" : (s / 60) + " min" }))
                             .concat(lengths.indexOf(page.cfg.capture.buffer_secs) < 0
-                                ? [{ key: String(page.cfg.capture.buffer_secs), label: page.lengthWords(page.cfg.capture.buffer_secs) }] : [])
+                                ? [{ key: String(page.cfg.capture.buffer_secs), label: Theme.liquid ? page.cfg.capture.buffer_secs + " s" : page.lengthWords(page.cfg.capture.buffer_secs) }] : [])
                         value: String(page.cfg.capture.buffer_secs)
                         onChosen: key => page.set("capture", "buffer_secs", parseInt(key))
                     }
@@ -313,14 +327,16 @@ FocusScope {
         }
     }
     Rectangle {
-        width: parent.width
-        height: 80
-        color: Theme.bg
-        anchors.bottom: parent.bottom
-        Rectangle { width: parent.width; height: 1; color: Theme.line }
+        id: footer
+        width: page.contained ? body.width : parent.width
+        height: Theme.liquid ? 72 : 80
+        x: page.contained ? body.x : 0
+        y: page.contained ? body.y + body.implicitHeight + 10 : parent.height - height
+        color: page.contained ? "transparent" : Theme.liquid ? Theme.step(0.035) : Theme.bg
+        Rectangle { visible: !page.contained; width: parent.width; height: 1; color: Theme.line }
         Row {
                 anchors.verticalCenter: parent.verticalCenter
-                x: body.x
+                x: page.contained ? 0 : Theme.liquid ? (parent.width - implicitWidth) / 2 : body.x
                 spacing: 10
                 Btn {
                     visible: page.at > 0
@@ -367,8 +383,9 @@ FocusScope {
                     visible: page.step === "ready"
                     implicitHeight: 42
                     icon: "refresh"
-                    text: "Check again"
-                    onClicked: checks.refresh()
+                    text: checks.busy ? "Checking…" : "Check again"
+                    enabled: !checks.busy
+                    onClicked: if (page.flush()) checks.refresh()
                 }
             }
         }

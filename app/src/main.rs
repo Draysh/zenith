@@ -5,6 +5,7 @@
 //! settings; the recording itself is the daemon's (`zenithd`).
 
 mod bridge;
+mod forma_track;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
 
@@ -73,7 +74,7 @@ fn main() {
 
 /// The modes that drive the window without a person and change things as
 /// they go (see qml/Main.qml and qml/LibraryTest.qml).
-const TEST_MODES: [&str; 4] = ["--selftest", "--scrolltest", "--librarytest", "--resizetest"];
+const TEST_MODES: [&str; 5] = ["--forma-demo", "--selftest", "--scrolltest", "--librarytest", "--resizetest"];
 
 /// Where a test mode works.
 struct TestFolder {

@@ -60,6 +60,18 @@ Item {
             }
             check("capturing offers the clip key", page.firstWords({running: true, state: "capturing", hotkey: "Ctrl+F10"}).includes("Ctrl+F10"))
             check("the library lists its clips (" + before + ")", before >= 6)
+            if (Theme.editorOptIn) {
+                const columns = page.scroller.columns
+                check("Recent uses a single grid, even across sparse recording days",
+                      page.grouping === "recent" && page.groups.length === 1 &&
+                      page.rows.length === Math.ceil(before / columns) &&
+                      page.rows[0].clips.length === Math.min(columns, before))
+                check("Forma library keeps at least three columns within the viewport",
+                      columns >= 3 && page.scroller.cardWidth * columns +
+                      page.scroller.between * (columns - 1) <= page.scroller.inner + 0.1)
+            } else {
+                check("classic library still opens grouped by day", page.grouping === "day")
+            }
             page.go(0, false)
             page.go(page.vertical(0, 1), true)
             check("Shift and Down picks from the first card to the one under it", page.current > 0 && page.pickedCount === page.current + 1)
@@ -73,6 +85,12 @@ Item {
             page.press(1, Qt.ControlModifier)
             page.scroller.handleKey({key: Qt.Key_Delete, modifiers: 0})
             check("Delete ignores a hidden cursor after Ctrl deselects the last card", page.clips.length === before && page.pickedCount === 0)
+            if (Theme.editorOptIn) {
+                const hiddenEnter = {key: Qt.Key_Return, modifiers: 0}
+                page.scroller.handleKey(hiddenEnter)
+                page.scroller.handleKey({key: Qt.Key_Space, modifiers: 0})
+                check("Enter and Space ignore the hidden pointer cursor", !hiddenEnter.accepted && page.pickedCount === 0)
+            }
             page.go(0, false)
             check("a visible keyboard cursor has a target", page.keyboardTargets()[0]?.id === page.clips[0].id)
             page.press(1, Qt.ControlModifier)
@@ -82,10 +100,34 @@ Item {
             check("a plain click while picking leaves one out", page.pickedCount === 3)
             check("keyboard shortcuts still target the three selected clips", page.keyboardTargets().length === 3)
             page.press(2, 0)
+            if (Theme.editorOptIn) {
+                page.loading = true
+                page.press(1, Qt.ControlModifier)
+                check("a pending filter blocks stale card and batch actions",
+                      !page.actionsReady && !page.selectionBar.enabled && page.keyboardTargets().length === 0 && page.pickedCount === 4)
+                page.loading = false
+                page.readProblem = "Test read failure"
+                check("a failed filter hides stale rows and disables the old selection",
+                      !page.scroller.visible && !page.selectionBar.enabled && page.selectionBar.count === 0 &&
+                      page.keyboardTargets().length === 0)
+                page.readProblem = ""
+                check("a current filter restores rows and the selection bar",
+                      page.scroller.visible && page.selectionBar.enabled && page.selectionBar.count === 4)
+            }
             picture("selection")
         },
         () => {
             const were = page.pickedClips.map(c => c.favorite)
+            if (Theme.editorOptIn) {
+                page.details(page.pickedClips)
+                page.detailsDialog.save()
+                check("an empty batch tag submission stays open", page.detailsDialog.open && !page.detailsDialog.canSave)
+                page.detailsDialog.toggle("test")
+                check("a tag enables batch save", page.detailsDialog.canSave)
+                page.detailsDialog.toggle("test")
+                check("removing the last tag disables batch save", !page.detailsDialog.canSave)
+                page.closeSheets()
+            }
             page.favorite(page.pickedClips)
             check("one press favourites all 4", page.pickedCount === 4 && page.pickedClips.every(c => c.favorite))
             page.favorite(page.pickedClips)
@@ -117,6 +159,18 @@ Item {
         () => {
             page.sort = "newest"
             page.grouping = "day"
+            if (Theme.editorOptIn && before <= 250) {
+                const days = new Set(page.clips.map(clip => Theme.day(clip.savedAt)))
+                check("By day restores one heading per recording day", page.groups.length === days.size)
+                page.sort = "largest"
+                check("size sort respects By day and keeps keyboard targets in visual order",
+                      page.groups.length === days.size && page.rows.every(row =>
+                          row.clips.every((clip, i) => page.clips[row.first + i]?.id === clip.id)))
+                page.sort = "newest"
+                page.grouping = "recent"
+                check("switching back to Recent keeps every clip", page.groups.length === 1 && page.clips.length === before)
+                page.grouping = "day"
+            }
             // Only a library with that many clips can show it.
             if (before <= page.manyClips) { return }
             page.trash(page.clips.slice(0, page.manyClips + 1))
@@ -168,6 +222,11 @@ Item {
             check("moving takes it to another game " + moved, moved === "" && own.game === "Library test moved" && own.path.indexOf("Library test moved") > 0)
             page.refresh()
             page.move([own])
+            if (Theme.editorOptIn) {
+                page.moveDialog.pick(own.game + "...")
+                check("an equivalent destination keeps Move open", page.moveDialog.open && !page.moveDialog.movingTo(own.game).length)
+                check("a different destination still allows moving", page.moveDialog.movingTo("Other game").length === 1)
+            }
             picture("move")
             if (args.includes("--recovery-test")) { console.log("librarytest: touch clip", own.path) }
         },
@@ -177,10 +236,18 @@ Item {
                 Library.rescan()
                 const fresh = mine()
                 check("a timestamp change offers recovery", fresh.previous === own.id && fresh.notes === "")
+                const preceding = clipboard()
+                page.copy([fresh])
+                page.copyDialog.close()
+                check("dismissing recovery keeps the clipboard unchanged", clipboard() === preceding)
                 page.copy([fresh])
                 check("copying the original requires review while recovery is pending", page.copyDialog.open && page.copyDialog.recovery?.id === fresh.id)
                 if (page.copyDialog.recovery) {
                     page.copyDialog.reviewPrevious()
+                    page.detailsDialog.toggle("unsaved")
+                    page.detailsDialog.restore()
+                    check("restore preserves a pending tag change", page.detailsDialog.open && mine().previous === own.id)
+                    page.detailsDialog.toggle("unsaved")
                     page.detailsDialog.restore()
                     const restored = mine()
                     check("restoring from the copy warning restores the original ID and details", !page.detailsDialog.open
@@ -202,6 +269,90 @@ Item {
             editor.volumeMove(0, 0.73456, a)
             editor.volumeRelease(a)
             check("gain keeps its precision", a.value === 0.73456)
+            if (editor.forma) {
+                const video = editor.videoItem
+                const edit = editor.edit
+                editor.formaTimeline.selected = 0
+                const originalSize = editor.videoSize
+                const tools = editor.inspector
+                const savedBackground = Theme.ownBg
+                Theme.ownBg = "#000000"
+                check("custom black stays black across the window and video corners",
+                      [0, 0.21, 0.56, 1].every(y => Qt.colorEqual(Theme.backdropAt(y), "#000000")))
+                Theme.ownBg = savedBackground
+                const details = tools.previewTools.details
+                check("preview identifies the source and exact duration",
+                      details.includes(own.game) && details.includes(Theme.clock(own.savedAt))
+                      && details.includes(Theme.timecode(own.seconds)) && details.includes(Theme.size(own.bytes)))
+                const previousList = tools.clips
+                tools.clips = [editor.recording]
+                tools.selectTab(1)
+                editor.rename("Distinctive filename test")
+                tools.filterText = "distinctive"
+                check("Files searches the committed title before a library refresh",
+                      tools.files.length === 1 && editor.editorHeader.clipName.text === editor.title)
+                editor.rename(own.title)
+                tools.filterText = ""
+                tools.clips = previousList
+                for (const tab of [1,2,0]) {
+                    editor.inspector.selectTab(tab)
+                    editor.inspector.frameShape = "square"
+                    check("guide preserves video bounds", editor.videoSize.width === originalSize.width &&
+                          editor.videoSize.height === originalSize.height && editor.guidesVisible === (tab === 2))
+                    tools.grid = true
+                    tools.timecode = true
+                    tools.previewTools.reset()
+                    check("reset removes all monitor guides without editing the clip",
+                          tools.frameShape === "fit" && !tools.grid && !tools.timecode && editor.edit === edit)
+                }
+                editor.audition(0)
+                check("solo affects monitoring only", editor.solo === 0 && editor.gains()[1] === 0 && editor.edit === edit)
+                preview.width = 2560
+                preview.height = 1440
+                editor.mix()
+                check("full-screen Mixer expands waveforms and leaves room for video",
+                      editor.formaTimeline.trackHeight > 60 && editor.videoSize.width >= 1200 &&
+                      editor.videoSize.height >= 660 && editor.videoItem === video)
+                const last = rows.itemAt(rows.count - 1).volumeSlider
+                check("last mixer channel is reachable", editor.mixing && last.Accessible.name === "Audio 8 volume")
+                editor.mix()
+                editor.toggleCinema()
+                check("cinema uses the mounted player", editor.cinema && editor.solo === -1 && video === editor.videoItem)
+                editor.toggleCinema()
+                check("return preserves selection and draft", !editor.cinema && editor.formaTimeline.selected === 0 &&
+                      editor.edit === edit && a.value === 0.73456 && video === editor.videoItem)
+                editor.formaTimeline.selected = -1
+                for (const [w,h,vw,vh] of [[1280,720,750,422],[1280,840,964,542],[1920,1080,1390,782],[2560,1440,2030,1142],[992,700,715,402],[992,640,608,342]]) {
+                    preview.width = w
+                    preview.height = h
+                    const third = rows.itemAt(2)
+                    const bounds = third.mapToItem(editor, 0, third.height)
+                    check("three lanes fit at " + w + "x" + h, bounds.y <= h && bounds.y > h - 20 && editor.inset <= 24)
+                    check("Forma video at " + w + "x" + h, Math.round(editor.videoSize.width) === vw && Math.round(editor.videoSize.height) === vh)
+                }
+                preview.width = 900
+                preview.height = 600
+                check("compact player and export remain available", editor.compact && editor.videoSize.height >= 300 && editor.exportPanel)
+                const exportPanel = editor.exportPanel
+                editor.exportDock.requested()
+                check("settings open without exporting", editor.exportDialog.open && !exportPanel.running && !Editor.exportBusy())
+                exportPanel.choose("basic")
+                exportPanel.choose("full")
+                check("full quality remembers sharing target", exportPanel.full && exportPanel.lastShare === "basic")
+                exportPanel.choose(exportPanel.lastShare)
+                check("Nitro Basic size", exportPanel.megabytes(exportPanel.chosen) === 50)
+                exportPanel.choose("nitro")
+                check("Nitro size", exportPanel.megabytes(exportPanel.chosen) === 500)
+                exportPanel.choose("custom")
+                for (const n of [0, 1, 4000, 4001, 100]) {
+                    if (n >= 1 && n <= 4000) exportPanel.customMegabytes = n
+                    exportPanel.sizeText = String(n)
+                    check("custom export size " + n, exportPanel.validSize === (n >= 1 && n <= 4000))
+                }
+                exportPanel.choose("discord")
+                editor.exportDialog.close()
+                check("settings preserve the edit", !editor.exportDialog.open && exportPanel.megabytes(exportPanel.chosen) === 20 && editor.edit === edit)
+            }
             editor.undoEdit()
             for (let notch = 0; notch < 5; ++notch) { a.wheelBy(-1) }
             editor.finishHold()

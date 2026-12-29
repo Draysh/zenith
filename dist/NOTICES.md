@@ -2,8 +2,15 @@
 
 Zenith uses the GNU General Public License, version 3 or later. See LICENSE.
 The installed notices directory lists the Rust dependency licenses and the
-files in the platform runtime. Anton, IBM Plex Mono and Inter each have a
+files in the platform runtime. Anton, IBM Plex Mono, Inter, Outfit and Space Grotesk each have a
 separate SIL Open Font License file in this directory.
+
+The Zenith-specific integration code is part of Zenith under the GNU
+General Public License, version 3 or later. The embedded Forma engine
+and its icons retain their MIT license. See Forma-MIT.txt and
+Forma-third-party.txt for the copyright and dependency notices.
+
+This software is based in part on the work of the Independent JPEG Group.
 
 Linux packages include a version-specific Qt runtime and use the system
 libmpv, FFmpeg and SQLite packages. Install the system recorder separately.

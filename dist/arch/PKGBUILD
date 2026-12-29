@@ -33,6 +33,12 @@ package() {
     install -Dm755 target/release/zenith-clips "$pkgdir/usr/bin/zenith-clips"
     install -Dm644 dist/zenith-clips.desktop "$pkgdir/usr/share/applications/zenith-clips.desktop"
     install -Dm644 dist/icons/zenith-clips.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/zenith-clips.svg"
+    local notices="$pkgdir/usr/share/licenses/$pkgname"
+    install -Dm644 -t "$notices" LICENSE app/fonts/OFL-*.txt
+    install -Dm644 vendor/forma-engine/LICENSE "$notices/Forma-MIT.txt"
+    install -Dm644 vendor/forma-engine/THIRD_PARTY.txt "$notices/Forma-third-party.txt"
+    install -Dm644 vendor/forma-engine/assets/Outfit-LICENSE "$notices/OFL-Outfit.txt"
+    install -Dm644 vendor/forma-engine/assets/OFL-spacegrotesk.txt "$notices/OFL-SpaceGrotesk.txt"
     # The unit as shipped runs the copy in the home folder; the package's is in /usr/bin.
     sed 's|%h/.local/bin/zenithd|/usr/bin/zenithd|' dist/zenithd.service |
         install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/zenithd.service"

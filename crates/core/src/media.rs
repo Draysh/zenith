@@ -102,7 +102,7 @@ fn ffmpeg(args: &[&str], input: &Path, tail: &[&str], out: &Path) -> Result<(), 
         .arg(input)
         .args(tail)
         .arg(&partial), Duration::from_secs(90)).inspect_err(|_| { let _ = std::fs::remove_file(&partial); })?;
-    if !done.status.success() || !partial.is_file() {
+    if !done.status.success() || !partial.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
         let _ = std::fs::remove_file(&partial);
         let text = String::from_utf8_lossy(&done.stderr);
         return Err(MediaError::Failed(text.lines().last().unwrap_or("no message").trim().to_string()));
@@ -123,7 +123,11 @@ pub fn thumbnail(file: &Path, at: f64, width: u32, out: &Path) -> Result<(), Med
 pub fn filmstrip(file: &Path, seconds: f64, count: u32, tile_width: u32, out: &Path) -> Result<(), MediaError> {
     let count = count.clamp(1, 120);
     let rate = format!("{:.6}", count as f64 / seconds.max(0.1));
-    let filter = format!("fps={rate},scale={tile_width}:-2:flags=bilinear,tile={count}x1");
+    // Keyframe-only decoding can end well before the clip. Fill remaining
+    // slots with the final sample so tile never adds empty black cells.
+    let filter = format!(
+        "fps={rate}:start_time=0:eof_action=pass,scale={tile_width}:-2:flags=bilinear,tpad=stop_mode=clone:stop={count},tile={count}x1"
+    );
     ffmpeg(&["-skip_frame", "nokey"], file, &["-frames:v", "1", "-vf", &filter, "-q:v", "5", "-f", "mjpeg"], out)
 }
 
@@ -198,6 +202,42 @@ pub struct Cache {
     dir: PathBuf,
 }
 
+/// Only recognize paths produced by the media cache. Never recurse into
+/// user directories or remove unrelated files that happen to be nearby.
+fn media_key<'a>(kind: &str, name: &'a str) -> Option<&'a str> {
+    // Also cover the unversioned thumbnails and strips from 0.12.2.
+    let (key, tail) = name.split_at_checked(16)?;
+    if !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let ours = match kind {
+        "thumbs" => matches!(tail, ".jpg" | "-v2.jpg"),
+        "strips" => tail == "-card-v1-640-4x3.jpg"
+            || tail.strip_prefix("-v2-").or_else(|| tail.strip_prefix('-'))
+                .and_then(|s| s.strip_suffix(".jpg")).is_some_and(numeric),
+        "waves" => tail.strip_prefix('-').and_then(|s| s.strip_suffix(".json")).and_then(|s| s.split_once('-'))
+            .is_some_and(|(track, buckets)| numeric(track) && numeric(buckets)),
+        _ => false,
+    };
+    ours.then_some(key)
+}
+
+/// Recognise only the scratch names written by ffmpeg and waveforms.
+/// Neither a user file containing ".part." nor a new write is disposable.
+fn media_partial(kind: &str, name: &str) -> bool {
+    let ids = |value: &str, count: usize| {
+        let mut parts = value.split('-');
+        (0..count).all(|_| parts.next().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+            && parts.next().is_none()
+    };
+    if kind == "waves" {
+        return name.strip_suffix(".part.raw").is_some_and(|n| ids(n, 3));
+    }
+    let Some((stem, writer)) = name.strip_suffix(".part.jpg").and_then(|n| n.rsplit_once('.')) else { return false };
+    ids(writer, 2) && media_key(kind, &format!("{stem}.jpg")).is_some()
+}
+
 /// The folders of the cache: thumbnails, filmstrips, waveforms.
 const KINDS: [&str; 3] = ["thumbs", "strips", "waves"];
 
@@ -245,25 +285,124 @@ impl Cache {
         Self { dir }
     }
 
+    /// Scan only completed, recognized previews. In-progress files belong
+    /// to their writer. A missing cache is normal on a fresh install.
+    fn inspect(&self, remove: impl Fn(&str) -> bool) -> std::io::Result<u64> {
+        use std::fs;
+        use std::io::{Error, ErrorKind};
+        let directory = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() && !m.is_symlink() => Ok(true),
+            Ok(_) => Err(Error::other("Preview cache path is not a regular directory")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        if !directory(&self.dir)? { return Ok(0); }
+        let mut bytes = 0;
+        for kind in KINDS {
+            let folder = self.dir.join(kind);
+            if !directory(&folder)? { continue; }
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(key) = name.to_str().and_then(|s| media_key(kind, s)) else { continue };
+                match entry.metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        if remove(key) {
+                            if let Err(e) = fs::remove_file(entry.path()) && e.kind() != ErrorKind::NotFound {
+                                return Err(e);
+                            }
+                        } else {
+                            bytes += meta.len();
+                        }
+                    }
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub fn preview_bytes(&self) -> std::io::Result<u64> {
+        self.inspect(|_| false)
+    }
+
+    pub fn clear_previews(&self) -> std::io::Result<()> {
+        self.inspect(|_| true).map(|_| ())
+    }
+
+    /// Keys must be collected while the original files still exist.
+    pub fn forget_previews(&self, keys: &std::collections::HashSet<String>) -> std::io::Result<()> {
+        if !keys.is_empty() { self.inspect(|key| keys.contains(key))?; }
+        Ok(())
+    }
+
     pub fn thumbnail_path(&self, file: &Path) -> PathBuf {
-        self.dir.join("thumbs").join(format!("{}.jpg", cache_key(file)))
+        self.dir.join("thumbs").join(format!("{}-v2.jpg", cache_key(file)))
     }
 
     pub fn filmstrip_path(&self, file: &Path, count: u32) -> PathBuf {
-        self.dir.join("strips").join(format!("{}-{count}.jpg", cache_key(file)))
+        self.dir.join("strips").join(format!("{}-v2-{count}.jpg", cache_key(file)))
+    }
+
+    pub fn card_preview_path(&self, file: &Path) -> PathBuf {
+        self.dir.join("strips").join(format!("{}-card-v1-640-4x3.jpg", cache_key(file)))
+    }
+
+    /// Twelve hover frames matching the still's 640 px detail. The 4×3 layout
+    /// bounds both texture dimensions even for portrait recordings. Keep these
+    /// in the same eviction budget as the smaller timeline filmstrips.
+    pub fn card_preview(&self, file: &Path, seconds: f64) -> Result<PathBuf, MediaError> {
+        let out = self.card_preview_path(file);
+        if !out.is_file() {
+            let rate = 12.0 / seconds.max(0.1);
+            let filter = format!(
+                "fps={rate:.6}:start_time=0:eof_action=pass,\
+                 scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,\
+                 tpad=stop_mode=clone:stop=12,tile=4x3"
+            );
+            ffmpeg(&["-skip_frame", "nokey"], file, &["-frames:v", "1", "-vf", &filter, "-q:v", "2", "-f", "mjpeg"], &out)?;
+            self.finish_preview(file, &out)?;
+        }
+        Ok(out)
+    }
+
+    // A worker can finish after the clip has already been moved to
+    // Trash. Do not leave a late preview behind under the old identity.
+    fn finish_preview(&self, file: &Path, out: &Path) -> Result<(), MediaError> {
+        let key = cache_key(file);
+        if !out.file_name().is_some_and(|s| s.to_string_lossy().starts_with(&key)) {
+            let _ = std::fs::remove_file(out);
+            return Err(MediaError::Failed("the clip changed while making a preview".into()));
+        }
+        self.tidy_now_and_then();
+        Ok(())
     }
 
     fn waveform_path(&self, key: &str, track: u32, buckets: usize) -> PathBuf {
         self.dir.join("waves").join(format!("{key}-{track}-{buckets}.json"))
     }
 
-    /// The card's picture: a frame a third of the way in, where a clip is
-    /// more telling than at its first frame.
+    /// Avoid picking a fade to black as the card picture. Bound decoding
+    /// before the filter so even long dark clips only need two brief seeks.
     pub fn thumbnail(&self, file: &Path, seconds: f64) -> Result<PathBuf, MediaError> {
         let out = self.thumbnail_path(file);
         if !out.is_file() {
-            thumbnail(file, seconds / 3.0, 640, &out)?;
-            self.tidy_now_and_then();
+            let at = format!("{:.3}", seconds.max(0.0) / 3.0);
+            let filter = "scale=640:-2:flags=bilinear,blackframe=amount=0:threshold=32,metadata=mode=select:key=lavfi.blackframe.pblack:value=96:function=less";
+            let first = ffmpeg(
+                &["-ss", &at, "-t", "0.12"],
+                file,
+                &["-frames:v", "1", "-vf", filter, "-q:v", "4", "-f", "mjpeg"],
+                &out,
+            );
+            match first {
+                Ok(()) => {}
+                // Empty output or a build without these optional filters.
+                Err(MediaError::Failed(_)) => thumbnail(file, seconds * 2.0 / 3.0, 640, &out)?,
+                Err(error) => return Err(error),
+            }
+            self.finish_preview(file, &out)?;
         }
         Ok(out)
     }
@@ -272,7 +411,7 @@ impl Cache {
         let out = self.filmstrip_path(file, count);
         if !out.is_file() {
             filmstrip(file, seconds, count, 160, &out)?;
-            self.tidy_now_and_then();
+            self.finish_preview(file, &out)?;
         }
         Ok(out)
     }
@@ -300,6 +439,12 @@ impl Cache {
             if let Ok(json) = serde_json::to_vec(wave) {
                 let _ = std::fs::write(self.waveform_path(key, t as u32, buckets), json);
             }
+        }
+        if key != cache_key(file) {
+            for t in 0..tracks {
+                let _ = std::fs::remove_file(self.waveform_path(key, t, buckets));
+            }
+            return Err(MediaError::Failed("the clip changed while saving audio peaks".into()));
         }
         self.tidy_now_and_then();
         Ok(waves)
@@ -353,21 +498,28 @@ impl Cache {
         let mut freed = 0;
         let mut kept: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
         for kind in KINDS {
-            let Ok(entries) = std::fs::read_dir(self.dir.join(kind)) else { continue };
+            let folder = self.dir.join(kind);
+            if !std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
+                || !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) { continue; }
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
             for entry in entries.flatten() {
                 let Ok(meta) = entry.metadata() else { continue };
                 if !meta.is_file() {
                     continue;
                 }
                 let made = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                if entry.file_name().to_string_lossy().contains(".part.") {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if media_partial(kind, name) {
                     // Someone may be writing it at this moment.
                     if now.duration_since(made).is_ok_and(|age| age > LEFT_BEHIND) && std::fs::remove_file(entry.path()).is_ok() {
                         freed += meta.len();
                     }
                     continue;
                 }
-                kept.push((made, meta.len(), entry.path()));
+                if media_key(kind, name).is_some() {
+                    kept.push((made, meta.len(), entry.path()));
+                }
             }
         }
         let mut total: u64 = kept.iter().map(|(_, bytes, _)| bytes).sum();
@@ -407,6 +559,67 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_removed_clip_preserves_other_files_and_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().join("cache"));
+        assert_eq!(cache.preview_bytes().unwrap(), 0);
+        let clip = dir.path().join("one.mp4");
+        let other = dir.path().join("two.mp4");
+        std::fs::write(&clip, "clip").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let key = cache_key(&clip);
+        let remove = [
+            cache.thumbnail_path(&clip), cache.card_preview_path(&clip),
+            cache.dir.join("thumbs").join(format!("{key}.jpg")),
+            cache.dir.join("strips").join(format!("{key}-12.jpg")),
+            cache.filmstrip_path(&clip, 16), cache.waveform_path(&key, 1, 8000),
+        ];
+        let keep = [
+            cache.dir.join("thumbs").join(format!("{key}-notes.jpg")),
+            cache.dir.join("waves").join(format!("{key}-0-1.json.bak")),
+            cache.dir.join("strips").join(format!("{key}-v2-2.123-0.part.jpg")),
+            cache.dir.join("thumbs").join("holiday.mp4"),
+        ];
+        let still = cache.thumbnail_path(&other);
+        for path in remove.iter().chain(&keep).chain([&still]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "abc").unwrap();
+        }
+        assert_eq!(cache.preview_bytes().unwrap(), 21);
+        std::fs::remove_file(clip).unwrap();
+        cache.forget_previews(&[key].into()).unwrap();
+        assert!(remove.iter().all(|p| !p.exists()));
+        std::fs::write(&remove[0], "late frame").unwrap();
+        assert!(cache.finish_preview(&dir.path().join("one.mp4"), &remove[0]).is_err());
+        assert_eq!(cache.preview_bytes().unwrap(), 3);
+        assert!(still.is_file());
+        cache.clear_previews().unwrap();
+        assert_eq!(cache.preview_bytes().unwrap(), 0);
+        assert_eq!(cache.tidy(0), 0);
+        assert!(keep.iter().all(|p| p.is_file()));
+        assert!(other.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_previews_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().join("cache"));
+        std::fs::create_dir_all(cache.dir.join("thumbs")).unwrap();
+        let private = dir.path().join("0123456789abcdef-v2-12.jpg");
+        std::fs::write(&private, "private").unwrap();
+        let link = cache.thumbnail_path(&private);
+        symlink(&private, &link).unwrap();
+        cache.clear_previews().unwrap();
+        assert!(link.is_symlink());
+        symlink(dir.path(), cache.dir.join("strips")).unwrap();
+        assert!(cache.clear_previews().is_err());
+        assert_eq!(cache.tidy(0), 0);
+        assert!(private.is_file());
+    }
+
+    #[test]
     fn a_tidied_cache_keeps_what_was_made_last() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(dir.path().join("cache"));
@@ -421,11 +634,12 @@ mod tests {
             std::fs::File::options().write(true).open(&path).unwrap().set_modified(made).unwrap();
         };
         for n in 0..10 {
-            put(&format!("{}/{n}.jpg", KINDS[n % 3]), 100, hours(20 - n as u64));
+            put(&format!("thumbs/{n:016x}-v2.jpg"), 100, hours(20 - n as u64));
         }
         // Half-made files: one from a Zenith that fell over yesterday, one being written now.
-        put("thumbs/a.1-2.part.jpg", 50, hours(24));
+        put("thumbs/0123456789abcdef-v2.1-2.part.jpg", 50, hours(24));
         put("waves/1-2-0.part.raw", 50, now);
+        put("strips/holiday.part.jpg", 500, hours(48));
         let left = || {
             let mut names: Vec<String> = KINDS
                 .iter()
@@ -436,10 +650,12 @@ mod tests {
             names
         };
         assert_eq!(cache.tidy(1000), 50, "within bounds: only what was left behind goes");
-        assert_eq!(left().len(), 11);
+        assert_eq!(left().len(), 12);
         // Over: the oldest go, until it is a little under.
         assert_eq!(cache.tidy(500), 600);
-        assert_eq!(left(), ["1-2-0.part.raw", "6.jpg", "7.jpg", "8.jpg", "9.jpg"]);
+        let mut expected = (6..10).map(|n| format!("{n:016x}-v2.jpg")).collect::<Vec<_>>();
+        expected.extend(["1-2-0.part.raw".to_string(), "holiday.part.jpg".to_string()]);
+        assert_eq!(left(), expected);
         assert_eq!(cache.tidy(500), 0, "and then there is nothing more to do");
     }
 

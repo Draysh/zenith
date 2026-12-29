@@ -204,6 +204,23 @@ mod tests {
     }
 
     #[test]
+    fn av1_high_passes_the_settings_estimate_to_the_recorder() {
+        let mut cfg = Config::default();
+        cfg.capture.codec = Codec::Av1;
+        cfg.capture.resolution = Resolution::height(720);
+        cfg.capture.fps = 30;
+        cfg.capture.buffer_secs = 90;
+        let native = (2560, 1440);
+        let args = command_line(&cfg, native, Path::new("/tmp/out"));
+        assert_eq!(cfg.capture.bitrate_kbps(native), 6000);
+        assert_eq!(value(&args, "-s"), ["1280x720"]);
+        assert_eq!(value(&args, "-k"), ["av1"]);
+        assert_eq!(value(&args, "-bm"), ["cbr"]);
+        assert_eq!(value(&args, "-q"), ["6000"]);
+        assert_eq!(value(&args, "-r"), ["90"]);
+    }
+
+    #[test]
     fn the_defaults_make_a_ram_replay_buffer() {
         let args = command_line(&Config::default(), (2560, 1440), Path::new("/tmp/out"));
         assert_eq!(value(&args, "-w"), ["screen"]);

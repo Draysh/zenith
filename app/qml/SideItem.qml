@@ -11,6 +11,12 @@ Rectangle {
     property bool selected: false
     signal clicked()
 
+    onActiveFocusChanged: if (Theme.editorOptIn && activeFocus) {
+        const view = parent.parent.parent
+        if (view instanceof Flickable)
+            view.contentY = Math.max(0, Math.min(y, Math.max(view.contentY, y + height - view.height)))
+    }
+    Accessible.selected: selected
     // Reachable with Tab; Space or Enter presses it.
     activeFocusOnTab: true
     Keys.onPressed: event => {
@@ -27,11 +33,20 @@ Rectangle {
     // A long name goes onto a second line, and the row grows for it.
     height: Math.max(40, name.implicitHeight + 14)
     radius: Theme.radius
-    color: selected ? Theme.raised : area.containsMouse ? Theme.surface : "transparent"
+    color: nav.painted ? "transparent" : selected ? Theme.raised : area.containsMouse ? Theme.surface : "transparent"
     Behavior on color { ColorAnimation { duration: Theme.quick } }
 
+    FormaSkin {
+        id: nav
+        active: Theme.editorOptIn && item.visible
+        kind: "nav"
+        model: ({ icon: item.cover ? "cover" : item.icon, selected: item.selected })
+        over: item.activeFocus || area.containsMouse ? 1 : 0
+        down: area.pressed ? 1 : 0
+    }
+
     Rectangle {
-        visible: item.selected
+        visible: !nav.painted && item.selected
         width: 3
         height: 18
         radius: 2
@@ -48,7 +63,7 @@ Rectangle {
         anchors.verticalCenter: parent.verticalCenter
         Icon {
             anchors.centerIn: parent
-            visible: item.cover === ""
+            visible: !nav.painted && item.cover === ""
             name: item.icon
             size: 17
             color: item.selected ? Theme.accentWords : Theme.textDim
@@ -85,7 +100,7 @@ Rectangle {
         elide: Text.ElideRight
         color: item.selected ? Theme.text : Theme.textDim
         font.family: Theme.family
-        font.pixelSize: Theme.body
+        font.pixelSize: Theme.editorOptIn ? 15 : Theme.body
         font.weight: item.selected ? Font.DemiBold : Font.Normal
     }
     Text {

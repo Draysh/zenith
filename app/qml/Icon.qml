@@ -60,7 +60,18 @@ Item {
         "move": "M3 6h6l2 2h10v11H3z M9 13.5h6 M12.5 11l2.5 2.5-2.5 2.5"
     })
 
+    // The pilot used this flag for pixel masks. Forma now draws the smooth
+    // utility symbol at the requested size and tint. Stock retains its SVG.
+    property bool pixel: false
+    FormaSkin {
+        id: stamp
+        active: icon.pixel && icon.visible && icon.name !== ""
+        kind: "stamp"
+        dim: icon.color
+        model: ({ icon: icon.name })
+    }
     Shape {
+        visible: !stamp.painted
         anchors.centerIn: parent
         width: 24
         height: 24

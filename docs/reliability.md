@@ -119,6 +119,31 @@ ZENITH_RELEASE_OUT="$out" ./dist/release/build-linux.sh
 sh tests/package-linux.sh "$out"/*.tar.gz
 ```
 
+## Forma release checks
+
+Run the optimized build with the same lockfile that will be packaged. For the graphics test, use a private X display with OpenGL or a quiet desktop. The test compiles a temporary Qt 6 plugin, generates a nine-second clip, pauses at four seconds, discards the scene graph and verifies the playhead after the window returns. A timeout is a failure, including when a display cannot invalidate the scene graph.
+
+```sh
+cargo build --locked --release --workspace
+app="${CARGO_TARGET_DIR:-target}/release/zenith-clips"
+sh tests/virtual-rows.sh
+sh tests/ui.sh "$app"
+sh tests/ui.sh "$app" --forma-editor
+sh tests/ui.sh "$app" --forma-editor --forma-still
+sh tests/ui.sh "$app" --forma-track
+sh tests/graphics-recovery.sh "$app"
+ZENITH_REQUIRE_FFMPEG=1 cargo test --locked -p zenith-core --features bundled-sqlite
+cargo audit --file Cargo.lock
+```
+
+For upgrade testing, verify the previous Linux package signature first and use a trusted candidate archive with a higher version. Set `ZENITH_PREVIOUS` and `ZENITH_CANDIDATE` to their absolute paths. The test runs both applications and the installer in a temporary home. Use a short writable `TMPDIR` outside any directory named `target`. It generates its own clips unless `ZENITH_MIGRATION_CLIPS` points to a folder containing three three-track MP4 files of at least five seconds each. It copies those files before indexing.
+
+```sh
+cargo test --locked -p zenith-core --test portable_migration -- --ignored --nocapture
+```
+
+On a disposable Windows machine, follow the installer smoke test with `tests/windows-forma.ps1` using the installed application directory and a temporary work directory. Check actual video output and hardware capture separately. The automated UI check uses software rendering.
+
 ## Remaining platform checks
 
 - Use a fresh Windows VM for `dist/windows/smoke.ps1 -DisposableVM`. It installs and updates the app and attempts a blocked uninstall. It defaults to generated pictures and tones. The Windows job uses this mode. Check a normal uninstall separately after the save finishes. Test `--update` with a signed upgrade and confirm the installed version after setup exits.

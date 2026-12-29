@@ -16,6 +16,7 @@ FocusScope {
     function discardSettings() { draft.discard() }
     function set(section, key, value) { draft.set(section, key, value) }
     function flush() {
+        if (picker.open) picker.close()
         // Focusing the enclosing FocusScope leaves its TextInput active.
         // Commit it synchronously on Back, Escape and ordinary window close.
         const item = page.Window.window?.activeFocusItem
@@ -30,12 +31,36 @@ FocusScope {
 
     // The monitors and codecs arrive a moment after the page opens.
     property var machine: JSON.parse(Settings.machine())
-    Component.onCompleted: Settings.refreshAudio()
+    property bool openGames: false
+    readonly property Item activeSection: Theme.liquid ? sidebar.sections[sidebar.current]?.group ?? null : null
+    property real cacheBytes: -1
+    property bool cacheBusy: true
+    readonly property bool modal: addGame.open || draft.open || picker.open || report.open
+    function cacheSize() {
+        if (cacheBusy) return "Checking…"
+        if (cacheBytes < 0) return "Size unavailable"
+        if (cacheBytes < 1000) return cacheBytes + " B"
+        return cacheBytes < 1000000 ? Math.ceil(cacheBytes / 1000) + " KB"
+                                   : (cacheBytes / 1000000).toFixed(2) + " MB"
+    }
+    Component.onCompleted: {
+        Settings.refreshAudio()
+        Settings.inspectPreviews(false)
+        if (openGames) Qt.callLater(openGameSection)
+    }
+    function openGameSection() {
+        if (Theme.liquid) sidebar.showGroup(gamesGroup)
+        else sidebar.reveal(gamesGroup, -1)
+    }
     readonly property var estimate: { machine; return JSON.parse(Settings.estimate(JSON.stringify(cfg))) }
     Connections {
         target: Settings
         function onMachineReady() { page.machine = JSON.parse(Settings.machine()) }
-        function onReportCopied() { page.say("Report copied. Paste it where you are getting help.") }
+        function onPreviewsReady(bytes, cleared, failed) {
+            page.cacheBytes = bytes
+            page.cacheBusy = false
+            if (cleared) page.say(failed ? "Some cached previews could not be cleared." : "Preview cache cleared.")
+        }
     }
     // Voice chat has a track of its own: the game sound is then picked by
     // app, not by speaker.
@@ -105,6 +130,7 @@ FocusScope {
                 key: key,
                 label: key.charAt(0).toUpperCase() + key.slice(1),
                 words: words[key],
+                videoMbps: (e.kbps || 0) / 1000,
                 megabytes: ((e.kbps || 0) + 128 * (e.tracks || 0)) * 60 / 8 / 1000
             }
         })
@@ -142,6 +168,15 @@ FocusScope {
             const view = scroller
             for (let p = item; p; p = p.parent) {
                 if (p !== view.contentItem) { continue }
+                if (header.jumping) return
+                if (Theme.liquid) {
+                    glide.stop()
+                    sidebar.target = -1
+                    for (let group = item; group && group !== view.contentItem; group = group.parent) {
+                        const index = sidebar.sections.findIndex(section => section.group === group)
+                        if (index >= 0) { sidebar.target = index; break }
+                    }
+                }
                 const top = item.mapToItem(view.contentItem, 0, 0).y
                 view.contentY = Math.max(0, Math.min(top - 10, Math.max(view.contentY, top + item.height + 10 - view.height)))
                 return
@@ -152,15 +187,44 @@ FocusScope {
     Keys.onEscapePressed: page.leave()
     Component.onDestruction: draft.flush()
 
+    // A settings edit ends before a pointer activates another control.
+    // In particular, Browse must not leave the old typed path focused
+    // and overwrite the folder returned by the dialog on the next blur.
+    Item {
+        anchors.fill: parent
+        z: 1
+        readonly property Item editing: destination.editing ? destination :
+            voiceApps.editing ? voiceApps : clipKey.listening ? clipKey : linuxKey.listening ? linuxKey :
+            highlightChoice.editingField || controlChoice.editingField || backgroundChoice.editingField || lineChoice.editingField
+        // Observe passively through release. Hiding this item on blur
+        // cancels the very click that should activate the next control.
+        visible: Theme.liquid
+        PointHandler {
+            target: null
+            onActiveChanged: {
+                const field = parent.editing
+                if (!active || !field || field.contains(field.mapFromItem(parent, point.position))) return
+                const item = page.Window.window?.activeFocusItem
+                if (item) item.focus = false
+            }
+        }
+    }
+
+    // Keep controls within reading distance of their labels on large displays.
+    readonly property real gutter: !Theme.liquid ? 0 : Math.max(width < 1100 ? 12 : 24, Math.floor((width - 1344) / 2))
+    readonly property real gap: width < 1100 ? 16 : 32
+
     Item {
         id: header
+        property bool jumping: false
         // Everything under the sheet waits for it: no key or Tab reaches it.
-        enabled: !addGame.open
-        height: 56
+        enabled: !page.modal
+        height: Theme.liquid ? 64 : 56
         width: parent.width
         IconButton {
+            shell: Theme.liquid
             id: back
-            x: 16
+            x: Theme.liquid ? page.gutter : 16
             anchors.verticalCenter: parent.verticalCenter
             icon: "back"
             tip: "Back (Esc)"
@@ -171,21 +235,123 @@ FocusScope {
             anchors.leftMargin: 10
             anchors.verticalCenter: parent.verticalCenter
             text: "Settings"
-            color: Theme.accentWords
+            color: Theme.liquid ? Theme.text : Theme.accentWords
             font.family: Theme.titleFamily
-            font.pixelSize: 26
-            font.capitalization: Font.AllUppercase
+            font.pixelSize: Theme.liquid ? 23 : 26
+            font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
+            font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+        }
+        Text {
+            visible: Theme.liquid
+            anchors.right: parent.right
+            anchors.rightMargin: page.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            text: (page.estimate.width || "?") + " × " + (page.estimate.height || "?")
+                + "   ·   " + page.cfg.capture.fps + " fps   ·   "
+                + ((page.estimate.kbps || 0) / 1000).toFixed(1) + " Mbit/s"
+            font.family: Theme.family
+            font.pixelSize: 14
+            font.features: { "tnum": 1 }
+            color: Theme.textDim
+            Accessible.role: Accessible.StaticText
+            Accessible.name: "Recording estimate " + text
         }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
     }
 
     Flickable {
+        id: sidebar
+        visible: Theme.liquid
+        enabled: !page.modal
+        anchors.top: header.bottom
+        anchors.topMargin: 16
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 12
+        x: page.gutter
+        width: Math.max(168, Math.min(244, Math.round(page.width * 0.19)))
+        contentHeight: navigation.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        readonly property var sections: !Theme.liquid ? [] : [
+            { group: clipsGroup, icon: "film" },
+            { group: videoGroup, icon: "video" },
+            { group: soundGroup, icon: "sound" },
+            { group: editingGroup, icon: "edit" },
+            { group: gamesGroup, icon: "gamepad" },
+            { group: feedbackGroup, icon: "feedback" },
+            { group: colorsGroup, icon: "colors", label: "Appearance" },
+            { group: checksGroup, icon: "setup" },
+            { group: Qt.platform.os === "windows" ? windowsGroup : linuxGroup, icon: "shortcut" },
+            { group: updatesGroup, icon: "update" }
+        ]
+        // A click can reveal several short sections at the same end position.
+        // Retain the requested section until the user scrolls independently.
+        property int target: -1
+        function offset(group) { return body.y + group.parent.y + group.y }
+        readonly property int current: {
+            if (target >= 0) return target
+            if (scroller.atYEnd && scroller.contentY > 0) return sections.length - 1
+            for (let i = sections.length - 1; i > 0; --i) {
+                if (offset(sections[i].group) <= scroller.contentY + 28) return i
+            }
+            return 0
+        }
+        function showGroup(group) {
+            const index = sections.findIndex(section => section.group === group)
+            if (index >= 0) jump(index)
+        }
+        function jump(index) {
+            reveal(sections[index].group, index)
+        }
+        function reveal(group, index) {
+            scroller.cancelFlick()
+            glide.stop()
+            header.jumping = true
+            group.focusTitle()
+            header.jumping = false
+            target = index
+            const top = index === 0 ? 0 : group.mapToItem(scroller.contentItem, 0, 0).y - body.y
+            glide.to = Math.max(0, Math.min(top, scroller.contentHeight - scroller.height))
+            glide.restart()
+        }
+        Column {
+            id: navigation
+            width: sidebar.width
+            spacing: sidebar.height < 500 ? 3 : 6
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Home && event.key !== Qt.Key_End) return
+                links.itemAt(event.key === Qt.Key_Home ? 0 : links.count - 1).forceActiveFocus(Qt.TabFocusReason)
+                event.accepted = true
+            }
+            Repeater {
+                id: links
+                model: sidebar.sections
+                SideItem {
+                    required property var modelData
+                    required property int index
+                    label: modelData.label || modelData.group.title
+                    icon: modelData.icon
+                    selected: sidebar.current === index
+                    activeFocusOnTab: selected || activeFocus
+                    onClicked: sidebar.jump(index)
+                    Keys.onUpPressed: links.itemAt(Math.max(0, index - 1)).forceActiveFocus(Qt.TabFocusReason)
+                    Keys.onDownPressed: links.itemAt(Math.min(links.count - 1, index + 1)).forceActiveFocus(Qt.TabFocusReason)
+                    Keys.onRightPressed: sidebar.jump(index)
+                }
+            }
+        }
+    }
+
+    Flickable {
         id: scroller
-        enabled: !addGame.open
+        enabled: !page.modal
         anchors.top: header.bottom
         anchors.bottom: parent.bottom
-        width: parent.width
+        x: Theme.liquid ? sidebar.x + sidebar.width + page.gap : 0
+        width: parent.width - x - page.gutter
         contentHeight: body.implicitHeight + 64
+        onDragStarted: { sidebar.target = -1; glide.stop() }
         clip: true
         boundsBehavior: Flickable.StopAtBounds
 
@@ -193,6 +359,7 @@ FocusScope {
         // the few lines a list gives it by itself.
         WheelHandler {
             onWheel: event => {
+                sidebar.target = -1
                 const end = Math.max(0, scroller.contentHeight - scroller.height)
                 if (event.pixelDelta.y !== 0) {
                     glide.stop()
@@ -203,7 +370,7 @@ FocusScope {
                 glide.restart()
             }
         }
-        NumberAnimation { id: glide; target: scroller; property: "contentY"; duration: 160; easing.type: Easing.OutCubic }
+        NumberAnimation { id: glide; target: scroller; property: "contentY"; duration: Theme.still ? 0 : 160; easing.type: Easing.OutCubic }
         // `--scroll 600` opens the page that far down, for a look at what
         // is below the first screenful without a person.
         Timer {
@@ -213,41 +380,55 @@ FocusScope {
             onTriggered: scroller.contentY = Math.max(0, Math.min(scroller.contentHeight - scroller.height, parseInt(Qt.application.arguments[at + 1]) || 0))
         }
 
-        // In a wide window the groups stand in two columns side by side;
-        // in a narrow one the second goes under the first.
+        // Keep the classic two-column layout. Forma follows the order of the
+        // sidebar, so each heading has a distinct vertical position.
         Flow {
             id: body
-            readonly property bool wide: scroller.width >= 1180
+            readonly property bool wide: !Theme.liquid && scroller.width >= 1180
             readonly property real column: wide ? Math.floor((width - spacing) / 2) : width
-            y: 28
-            width: Math.min(wide ? 1560 : 760, scroller.width - 48)
+            y: Theme.liquid ? 18 : 28
+            width: Theme.liquid ? scroller.width : Math.min(wide ? 1560 : 760, scroller.width - 48)
             anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 28
+            spacing: Theme.liquid ? 22 : 28
 
             Rectangle {
                 visible: !page.machine.recorder
                 width: body.width
-                height: missing.implicitHeight + 28
+                height: Math.max(missing.implicitHeight + 28, checkLink.visible ? 58 : 0)
                 radius: Theme.radiusLarge
                 color: "#33FF5A52"
                 border.color: Theme.record
                 Text {
                     id: missing
-                    anchors.fill: parent
+                    anchors.left: parent.left
+                    anchors.right: checkLink.visible ? checkLink.left : parent.right
                     anchors.margins: 14
+                    anchors.verticalCenter: parent.verticalCenter
                     wrapMode: Text.WordWrap
-                    text: "Recorder capabilities unavailable. Check display access, drivers and installation, then run Checks again."
+                    text: "Recorder capabilities unavailable. Check display access, drivers and installation."
                     color: Theme.text
                     font.family: Theme.family
                     font.pixelSize: Theme.body
+                }
+                Btn {
+                    id: checkLink
+                    visible: Theme.liquid
+                    anchors.right: parent.right
+                    anchors.rightMargin: 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Setup check"
+                    icon: "check"
+                    onClicked: sidebar.showGroup(checksGroup)
                 }
             }
 
             Column {
             width: body.column
-            spacing: 28
+            spacing: Theme.liquid ? 22 : 28
 
             SettingGroup {
+                id: clipsGroup
+                highlighted: Theme.liquid ? page.activeSection === clipsGroup : titleFocused
                 title: "Clips"
                 SettingRow {
                     label: "Clip length"
@@ -258,6 +439,7 @@ FocusScope {
                         spacing: 16
                         width: parent.width
                         Slider {
+                            shell: Theme.liquid
                             id: lengthSlider
                             Accessible.name: "Clip length in seconds"
                             anchors.verticalCenter: parent.verticalCenter
@@ -265,6 +447,8 @@ FocusScope {
                             from: 15
                             to: 600
                             value: page.cfg.capture.buffer_secs
+                            keyStep: shell ? (value < 60 ? 5 : 15) : 0
+                            decrementStep: shell ? (value <= 60 ? 5 : 15) : 0
                             // Steps of 5 s up to a minute, then of 15.
                             onMoved: v => page.set("capture", "buffer_secs", v <= 60 ? Math.round(v / 5) * 5 : Math.round(v / 15) * 15)
                         }
@@ -285,6 +469,8 @@ FocusScope {
                         ? "May buffer the entire display while a game runs and for 30 seconds after exit. Desktop activity can be saved."
                         : "All the time, whatever is on screen."
                     Segmented {
+                        shell: Theme.liquid
+                        width: Theme.liquid ? 236 : implicitWidth
                         options: [{ key: "game", label: "During games" }, { key: "always", label: "Always" }]
                         value: page.cfg.capture.activation
                         onChosen: key => page.set("capture", "activation", key)
@@ -309,6 +495,7 @@ FocusScope {
                                 onCommitted: text => { if (text.trim() !== "" && text !== page.cfg.library.dir) { page.set("library", "dir", text.trim()) } }
                             }
                             IconButton {
+                                shell: Theme.liquid
                                 id: browse
                                 anchors.verticalCenter: parent.verticalCenter
                                 icon: "folder"
@@ -328,15 +515,32 @@ FocusScope {
                         }
                     }
                 }
+                SettingRow {
+                    label: "Preview cache · " + page.cacheSize()
+                    note: "Clears saved thumbnails, preview frames and waveforms. Zenith rebuilds them as needed. Your clips and edits stay intact."
+                    Btn {
+                        text: "Clear cache"
+                        implicitHeight: 32
+                        enabled: !page.cacheBusy && page.cacheBytes !== 0
+                        onClicked: {
+                            page.cacheBusy = true
+                            Settings.inspectPreviews(true)
+                        }
+                    }
+                }
             }
 
             SettingGroup {
+                id: videoGroup
+                highlighted: Theme.liquid ? page.activeSection === videoGroup : titleFocused
                 title: "Video"
                 SettingRow {
                     label: "Resolution"
                     note: "Recording at " + (page.estimate.width || "?") + "×" + (page.estimate.height || "?")
                         + ", about " + ((page.estimate.kbps || 0) / 1000).toFixed(1) + " Mbit/s."
                     Segmented {
+                        shell: Theme.liquid
+                        width: Theme.liquid ? options.length * 82 : implicitWidth
                         options: page.sizeOptions()
                         value: page.cfg.capture.resolution
                         onChosen: key => page.set("capture", "resolution", key)
@@ -345,6 +549,7 @@ FocusScope {
                 SettingRow {
                     label: "Frame rate"
                     Segmented {
+                        shell: Theme.liquid
                         options: [30, 60, 120].concat([30, 60, 120].indexOf(page.cfg.capture.fps) < 0 ? [page.cfg.capture.fps] : [])
                             .map(f => ({ key: String(f), label: f + " fps" }))
                         value: String(page.cfg.capture.fps)
@@ -359,6 +564,8 @@ FocusScope {
                         width: parent.width
                         spacing: 12
                         Segmented {
+                            shell: Theme.liquid
+                            width: Theme.liquid ? parent.width : implicitWidth
                             options: page.qualities.map(q => ({ key: q.key, label: q.label }))
                             value: page.cfg.capture.quality
                             onChosen: key => page.set("capture", "quality", key)
@@ -385,7 +592,7 @@ FocusScope {
                                     Text {
                                         id: meant
                                         x: 72
-                                        width: parent.width - 72 - 150
+                                        width: parent.width - 72 - (Theme.liquid ? rate.implicitWidth + 12 : 150)
                                         text: meaning.modelData.words
                                         wrapMode: Text.WordWrap
                                         color: meaning.on ? Theme.text : Theme.textFaint
@@ -394,11 +601,16 @@ FocusScope {
                                         lineHeight: 1.25
                                     }
                                     Text {
+                                        id: rate
                                         anchors.right: parent.right
-                                        text: "about " + Theme.size(meaning.modelData.megabytes * 1024 * 1024) + " a minute"
+                                        readonly property string sizePerMinute: Theme.size(meaning.modelData.megabytes * 1024 * 1024)
+                                        text: Theme.liquid
+                                            ? meaning.modelData.videoMbps.toFixed(1) + " Mbit/s  ·  ~" + sizePerMinute + "/min"
+                                            : "about " + sizePerMinute + " a minute"
                                         color: meaning.on ? Theme.text : Theme.textFaint
                                         font.family: Theme.monoFamily
                                         font.pixelSize: Theme.small
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
                             }
@@ -411,6 +623,7 @@ FocusScope {
                         ? "H.264 plays everywhere, also when a clip is shared as it is."
                         : "Smaller for the same picture, but some apps cannot play it. Exports are always H.264."
                     Segmented {
+                        shell: Theme.liquid
                         options: [
                             { key: "h264", label: "H.264" }, { key: "hevc", label: "HEVC" }, { key: "av1", label: "AV1" }
                         ].filter(c => page.machine.codecs.indexOf(c.key) >= 0 || c.key === page.cfg.capture.codec || c.key === "h264")
@@ -419,11 +632,36 @@ FocusScope {
                     }
                 }
                 SettingRow {
-                    visible: page.machine.monitors.length > 1
+                    id: monitor
+                    readonly property string selectedSource: page.cfg.capture.source
+                    readonly property var displays: {
+                        const options = [{ key: "screen", label: "Largest" }]
+                        for (const m of page.machine.monitors) {
+                            options.push({key: m.name, label: m.name + "  " + m.width + "×" + m.height})
+                        }
+                        if (Theme.liquid && page.machine.known && !options.some(o => o.key === monitor.selectedSource)) {
+                            const portal = monitor.selectedSource === "portal"
+                            options.push({key: monitor.selectedSource, label: portal ? "Desktop portal" :
+                                monitor.selectedSource + " (disconnected)", bad: !portal})
+                        }
+                        return options
+                    }
+                    visible: page.machine.monitors.length > 1 || (Theme.liquid && page.machine.known && selectedSource !== "screen")
                     label: "Monitor"
+                    note: displays.some(o => o.bad) ? "The selected monitor is disconnected. Choose a connected display or Largest." : ""
+                    Dropdown {
+                        visible: Theme.liquid
+                        forma: visible
+                        width: Theme.liquid ? 300 : 0
+                        height: 36
+                        options: monitor.displays
+                        value: page.cfg.capture.source
+                        onChosen: key => page.set("capture", "source", key)
+                    }
                     Segmented {
-                        options: [{ key: "screen", label: "Largest" }].concat(
-                            page.machine.monitors.map(m => ({ key: m.name, label: m.name + "  " + m.width + "×" + m.height })))
+                        visible: !Theme.liquid
+                        width: Theme.liquid ? 0 : implicitWidth
+                        options: monitor.displays
                         value: page.cfg.capture.source
                         onChosen: key => page.set("capture", "source", key)
                     }
@@ -435,6 +673,8 @@ FocusScope {
             }
 
             SettingGroup {
+                id: soundGroup
+                highlighted: Theme.liquid ? page.activeSection === soundGroup : titleFocused
                 title: "Sound"
                 SettingRow {
                     label: "Game sound"
@@ -469,6 +709,7 @@ FocusScope {
                     stacked: true
                     Field {
                         width: parent.width
+                        id: voiceApps
                         fieldName: "Voice chat applications"
                         value: page.cfg.audio.voice_apps.join(", ")
                         onCommitted: text => {
@@ -485,14 +726,16 @@ FocusScope {
                     Row {
                         spacing: 12
                         Slider {
+                            shell: Theme.liquid
                             anchors.verticalCenter: parent.verticalCenter
                             width: 200
                             Accessible.name: "Audio synchronization in milliseconds"
                             from: -500
                             to: 500
                             value: page.cfg.audio.offset_ms || 0
+                            keyStep: shell ? 10 : 0
                             // Steps of ten milliseconds; a little either side of none is none.
-                            onMoved: v => page.set("audio", "offset_ms", Math.abs(v) < 15 ? 0 : Math.round(v / 10) * 10)
+                            onMoved: v => page.set("audio", "offset_ms", !fine && Math.abs(v) < 15 ? 0 : Math.round(v / 10) * 10)
                         }
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
@@ -534,6 +777,8 @@ FocusScope {
             }
 
             SettingGroup {
+                id: editingGroup
+                highlighted: Theme.liquid ? page.activeSection === editingGroup : titleFocused
                 title: "Editing"
                 SettingRow {
                     label: "Initial volume"
@@ -563,14 +808,16 @@ FocusScope {
                                     font.pixelSize: Theme.body
                                 }
                                 Slider {
+                                    shell: Theme.liquid
                                     x: 112
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: parent.width - 112 - 64
                                     from: 0
                                     to: 2
                                     value: starting.volume
+                                    keyStep: shell ? 0.01 : 0
                                     // Whole percents; a little either side of as recorded is as recorded.
-                                    onMoved: v => page.set("editor", starting.modelData.key, Math.abs(v - 1) < 0.04 ? 1 : Math.round(v * 100) / 100)
+                                    onMoved: v => page.set("editor", starting.modelData.key, !fine && Math.abs(v - 1) < 0.04 ? 1 : Math.round(v * 100) / 100)
                                     Accessible.name: "Initial volume: " + starting.modelData.label
                                 }
                                 Text {
@@ -591,9 +838,11 @@ FocusScope {
 
             Column {
             width: body.column
-            spacing: 28
+            spacing: Theme.liquid ? 22 : 28
 
             SettingGroup {
+                id: gamesGroup
+                highlighted: Theme.liquid ? page.activeSection === gamesGroup : titleFocused
                 title: "Games"
                 SettingRow {
                     label: "A game Zenith does not find"
@@ -610,6 +859,7 @@ FocusScope {
                         label: modelData.name
                         note: modelData.program
                         IconButton {
+                            shell: Theme.liquid
                             icon: "trash"
                             tip: "Forget " + modelData.name
                             onClicked: page.set("games", "added", page.cfg.games.added.filter((g, i) => i !== index))
@@ -619,7 +869,9 @@ FocusScope {
             }
 
             SettingGroup {
-                title: "When a clip is saved"
+                id: feedbackGroup
+                highlighted: Theme.liquid ? page.activeSection === feedbackGroup : titleFocused
+                title: Theme.liquid ? "Clip alerts" : "When a clip is saved"
                 SettingRow {
                     label: "Play a sound"
                     Toggle { Accessible.name: "Play a sound"; on: page.cfg.feedback.sound; onToggled: on => page.set("feedback", "sound", on) }
@@ -631,54 +883,93 @@ FocusScope {
             }
 
             SettingGroup {
-                title: "Colours"
+                id: colorsGroup
+                highlighted: Theme.liquid ? page.activeSection === colorsGroup : titleFocused
+                title: Theme.liquid ? "Appearance" : "Colours"
                 SettingRow {
+                    visible: Theme.liquid
+                    label: "Colour palette"
+                    note: "Custom colours apply to both interfaces. Forma adjusts contrast for readability."
+                    Btn {
+                        id: resetPalette
+                        text: "Reset colours"
+                        icon: "reset"
+                        enabled: !!(page.cfg.look.accent || page.cfg.look.action || page.cfg.look.background || page.cfg.look.line)
+                        onClicked: {
+                            resetPalette.forceActiveFocus()
+                            for (const key of ["accent", "action", "background", "line"]) {
+                                if (page.cfg.look[key]) page.set("look", key, "")
+                            }
+                        }
+                    }
+                }
+                SettingRow {
+                    stacked: Theme.liquid && width < 780
                     label: "Highlight"
-                    note: "Names, what is chosen and the part of a clip that is kept."
+                    note: Theme.liquid ? "Selection, highlights and the kept part of each clip." : "Names, what is chosen and the part of a clip that is kept."
                     ColorChoice {
+                        id: highlightChoice
+                        onCustomize: if (page.flush()) picker.choose(highlightChoice)
                         what: "Highlight colour"
                         standard: Theme.accentDefault
                         value: page.cfg.look.accent
+                        onPreview: colour => Theme.ownAccent = colour
                         onChosen: colour => page.set("look", "accent", colour)
                     }
                 }
                 SettingRow {
-                    label: "Buttons"
-                    note: "The main button, switches, sliders and where the keyboard is."
+                    stacked: Theme.liquid && width < 780
+                    label: Theme.liquid ? "Controls" : "Buttons"
+                    note: Theme.liquid ? "Primary buttons, switches, sliders and keyboard focus." : "The main button, switches, sliders and where the keyboard is."
                     ColorChoice {
+                        id: controlChoice
+                        onCustomize: if (page.flush()) picker.choose(controlChoice)
                         what: "Button colour"
                         standard: Theme.actionDefault
                         value: page.cfg.look.action
+                        onPreview: colour => Theme.ownAction = colour
                         onChosen: colour => page.set("look", "action", colour)
                     }
                 }
                 SettingRow {
+                    stacked: Theme.liquid && width < 780
                     label: "Background"
                     note: "The window itself. Boxes and fields are a shade away from it."
                     ColorChoice {
+                        id: backgroundChoice
+                        onCustomize: if (page.flush()) picker.choose(backgroundChoice)
                         what: "Background colour"
                         standard: Theme.bgDefault
                         others: ["#000000", "#121214", "#16110E", "#0A1024", "#0C1710", "#170F1F"]
-                        names: ({ "#000000": "Black", "#121214": "Graphite", "#16110E": "Umber", "#0A1024": "Navy", "#0C1710": "Forest", "#170F1F": "Plum" })
+                            .concat(Theme.liquid ? ["#F5F5FA", "#F5F1E8"] : [])
+                        names: ({ "#000000": "Black", "#121214": "Graphite", "#16110E": "Umber", "#0A1024": "Navy", "#0C1710": "Forest", "#170F1F": "Plum", "#F5F5FA": "Cloud", "#F5F1E8": "Linen" })
                         value: page.cfg.look.background
+                        onPreview: colour => Theme.ownBg = colour
                         onChosen: colour => page.set("look", "background", colour)
                     }
                 }
                 SettingRow {
+                    stacked: Theme.liquid && width < 780
                     label: "Lines"
                     note: "The lines between the parts of the window and around boxes."
                     ColorChoice {
+                        id: lineChoice
+                        onCustomize: if (page.flush()) picker.choose(lineChoice)
                         what: "Line colour"
                         standard: Theme.lineDefault
                         others: ["#12181C", "#3F4F5A", "#5E6E78", "#3A3A40", "#3DE0F5", "#FF3DA5"]
-                        names: ({ "#12181C": "Faint", "#3F4F5A": "Strong", "#5E6E78": "Bright", "#3A3A40": "Grey", "#3DE0F5": "Cyan", "#FF3DA5": "Magenta" })
+                            .concat(Theme.liquid ? ["#C0BCCF", "#DEE1EA"] : [])
+                        names: ({ "#12181C": "Faint", "#3F4F5A": "Strong", "#5E6E78": "Bright", "#3A3A40": "Grey", "#3DE0F5": "Cyan", "#FF3DA5": "Magenta", "#C0BCCF": "Lilac", "#DEE1EA": "Mist" })
                         value: page.cfg.look.line
+                        onPreview: colour => Theme.ownLine = colour
                         onChosen: colour => page.set("look", "line", colour)
                     }
                 }
             }
 
             SettingGroup {
+                id: checksGroup
+                highlighted: Theme.liquid ? page.activeSection === checksGroup : titleFocused
                 title: "Setup check"
                 Checks { id: setupChecks; onSay: message => page.say(message) }
                 SettingRow {
@@ -689,17 +980,31 @@ FocusScope {
                 SettingRow {
                     label: "Check again"
                     note: "After installing something or changing a setting above."
-                    Btn { implicitHeight: 32; icon: "refresh"; text: "Check"; onClicked: setupChecks.refresh() }
+                    Btn {
+                        implicitHeight: 32
+                        icon: "refresh"
+                        text: setupChecks.busy ? "Checking…" : "Check"
+                        enabled: !setupChecks.busy
+                        onClicked: if (page.flush()) setupChecks.refresh()
+                    }
                 }
                 SettingRow {
                     label: "Something not working?"
-                    note: "Copies a report to paste to whoever is helping: versions, this check, what the recorder is doing, and the last log lines of the recorder and of this window, from before this start too. They name the games played and clips saved. The clips themselves are not included."
-                    Btn { implicitHeight: 32; icon: "copy"; text: "Copy report"; onClicked: Settings.copyReport() }
+                    note: "Review setup checks, recorder status and recent logs before copying. Logs can include game names and file paths."
+                    Btn {
+                        id: reviewButton
+                        implicitHeight: 32
+                        text: report.loading ? "Preparing…" : "Review report"
+                        enabled: !report.loading
+                        onClicked: if (page.flush()) report.review()
+                    }
                 }
             }
 
             // On Windows the recorder listens for the key itself.
             SettingGroup {
+                id: windowsGroup
+                highlighted: Theme.liquid ? page.activeSection === windowsGroup : titleFocused
                 visible: Qt.platform.os === "windows"
                 title: "Shortcut"
                 SettingRow {
@@ -730,6 +1035,8 @@ FocusScope {
             }
 
             SettingGroup {
+                id: linuxGroup
+                highlighted: Theme.liquid ? page.activeSection === linuxGroup : titleFocused
                 visible: Qt.platform.os !== "windows"
                 title: "Shortcut"
                 // The desktop is asked for the key, where it can be asked
@@ -749,38 +1056,15 @@ FocusScope {
                 }
                 SettingRow {
                     label: "Clip shortcut"
-                    note: "Or set it in your desktop's own keyboard settings: bind a key to the command below."
+                    note: "To set a shortcut in your desktop’s keyboard settings, bind a key to this command."
                     stacked: true
-                    Rectangle {
-                        width: parent.width
-                        height: 40
-                        radius: Theme.radius
-                        color: Theme.bg
-                        border.color: Theme.line
-                        Text {
-                            anchors.left: parent.left
-                            anchors.leftMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: Settings.saveCommand()
-                            elide: Text.ElideMiddle
-                            width: parent.width - 56
-                            color: Theme.text
-                            font.family: Theme.monoFamily
-                            font.pixelSize: Theme.body
-                        }
-                        IconButton {
-                            anchors.right: parent.right
-                            anchors.rightMargin: 4
-                            anchors.verticalCenter: parent.verticalCenter
-                            icon: "copy"
-                            tip: "Copy the command"
-                            onClicked: { Settings.copyText(Settings.saveCommand()); page.say("Copied.") }
-                        }
-                    }
+                    ShortcutCommand { onCopied: page.say("Copied.") }
                 }
             }
 
             SettingGroup {
+                id: updatesGroup
+                highlighted: Theme.liquid ? page.activeSection === updatesGroup : titleFocused
                 title: "Updates"
                 SettingRow {
                     label: "Zenith " + page.up.current
@@ -870,9 +1154,17 @@ FocusScope {
         }
     }
 
+    FormaColorPicker { id: picker }
+    DiagnosticPreview {
+        id: report
+        onClosed: reviewButton.forceActiveFocus()
+        onCopied: page.say("Report copied.")
+    }
+
     // Adding a game: one of the programs running now, under a name.
     Sheet {
         id: addGame
+        cue: Theme.liquid ? "" : "question"
         title: "Add a game"
         panelWidth: 540
         // What was under it had the keyboard taken from it: the page has it again.
@@ -884,12 +1176,23 @@ FocusScope {
             const wanted = find.text.trim().toLowerCase()
             return programs.filter(p => wanted === "" || p.program.toLowerCase().indexOf(wanted) >= 0 || p.title.toLowerCase().indexOf(wanted) >= 0)
         }
+        onFoundChanged: {
+            if (!Theme.liquid || !open) return
+            programList.contentY = 0
+            if (picked && !found.some(item => item.program === picked)) {
+                picked = ""
+                gameName.value = ""
+                gameName.text = ""
+            }
+        }
         function ask() {
+            if (Theme.liquid && !page.flush()) return
             programs = JSON.parse(Settings.runningPrograms())
             picked = ""
             find.text = ""
             gameName.value = ""
             gameName.text = ""
+            if (Theme.liquid) programList.contentY = 0
             show()
         }
         function choose(program) {
@@ -917,6 +1220,7 @@ FocusScope {
         }
         SearchField { id: find; width: parent.width; placeholder: "Search what is running" }
         Flickable {
+            id: programList
             width: parent.width
             height: Math.min(running.implicitHeight, 252)
             contentHeight: running.implicitHeight
@@ -930,6 +1234,10 @@ FocusScope {
                     model: addGame.found
                     Rectangle {
                         id: program
+                        onActiveFocusChanged: if (Theme.liquid && activeFocus) {
+                            programList.contentY = Math.max(0, Math.min(y, Math.max(programList.contentY,
+                                y + height - programList.height)))
+                        }
                         required property var modelData
                         readonly property bool on: addGame.picked === modelData.program
                         width: parent.width

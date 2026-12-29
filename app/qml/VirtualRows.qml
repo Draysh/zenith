@@ -65,19 +65,30 @@ Flickable {
     }
 
     readonly property int first: rowAt(contentY - ahead)
-    readonly property int slots: Math.max(1, Math.ceil((height + 2 * ahead) / (smallest + gap)) + 1)
+    // Changing an integer Repeater model destroys every card. Add only
+    // the missing rows and keep the pool across resizes and filter changes.
+    // A hidden library behind the editor never needs additional delegates.
+    readonly property int needed: Math.min(rows.length, Math.max(1, Math.ceil((height + 2 * ahead) / (smallest + gap)) + 1))
+    ListModel { id: pool }
+    function fillPool() {
+        while (visible && pool.count < needed) pool.append({ slot: pool.count })
+    }
+    onNeededChanged: Qt.callLater(fillPool)
+    onVisibleChanged: if (visible) Qt.callLater(fillPool)
+    Component.onCompleted: fillPool()
 
     contentHeight: tops[tops.length - 1] + endSpace
     boundsBehavior: Flickable.StopAtBounds
     clip: true
 
     Repeater {
-        model: view.slots
+        model: pool
         Loader {
             required property int index
             // Each row in view belongs to the one slot whose number is the
             // row's remainder: moving on by a row changes a single slot.
-            readonly property int rowIndex: view.first + ((index - view.first) % view.slots + view.slots) % view.slots
+            readonly property int slots: Math.max(1, pool.count)
+            readonly property int rowIndex: view.first + ((index - view.first) % slots + slots) % slots
             readonly property var row: rowIndex < view.rows.length ? view.rows[rowIndex] : null
             y: row ? (view.tops[rowIndex] || 0) : 0
             width: view.width

@@ -17,12 +17,18 @@ Item {
     // not round it to a resting place.
     property bool fine: false
 
-    // Reachable with Tab; the arrow keys move it a twentieth at a time.
+    // Use the setting's actual increment where one is specified. The
+    // decrement can differ at a boundary such as a one-minute clip.
+    property real keyStep: 0
+    property real decrementStep: keyStep
     activeFocusOnTab: true
     function nudge(steps) {
         if (wheelEnd.running) { wheelEnd.stop(); slider.released() }
         slider.pressed()
-        slider.moved(Math.max(from, Math.min(to, value + steps * (to - from) / 20)))
+        const step = steps < 0 ? decrementStep : keyStep
+        fine = step > 0
+        slider.moved(Math.max(from, Math.min(to, value + steps * (fine ? step : (to - from) / 20))))
+        fine = false
         slider.released()
     }
     // A different control can take over the editor's undo group before
@@ -50,6 +56,7 @@ Item {
 
     Rectangle {
         id: groove
+        visible: !slider.externalPaint
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width
         height: 4
@@ -58,6 +65,7 @@ Item {
         Rectangle { width: parent.width * slider.fraction; height: parent.height; radius: 2; color: slider.fill }
     }
     Rectangle {
+        visible: !slider.externalPaint
         x: slider.fraction * (slider.width - width)
         anchors.verticalCenter: parent.verticalCenter
         // A bar across the groove, like the mark on a fader.
@@ -67,6 +75,20 @@ Item {
         color: Theme.text
         Behavior on height { NumberAnimation { duration: Theme.quick } }
     }
+    property bool shell: false
+    property bool externalPaint: sliderFace.painted
+    FormaSkin {
+        id: sliderFace
+        anchors.leftMargin: -5
+        anchors.rightMargin: -5
+        kind: "shellSlider"
+        active: slider.shell
+        model: ({value: slider.fraction})
+        over: area.containsMouse ? 1 : 0
+        down: area.pressed ? 1 : 0
+    }
+    readonly property bool formaHover: area.containsMouse
+    readonly property bool formaPressed: area.pressed
     MouseArea {
         id: area
         anchors.fill: parent

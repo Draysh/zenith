@@ -116,6 +116,9 @@ pub mod ffi {
         fn add_tags(self: &Library, ids: &QString, tags: &QString) -> QString;
         #[qinvokable]
         fn set_notes(self: &Library, id: i64, notes: &QString) -> QString;
+        /// Apply the same folder normalization as the move itself.
+        #[qinvokable]
+        fn game_folder_name(self: &Library, game: &QString) -> QString;
         /// Move clips, with their files, to another game. An error
         /// message, empty when every one of them moved.
         #[qinvokable]
@@ -271,15 +274,22 @@ fn settle_trash(db: &lib::Library, batch: Option<i64>) -> (i32, String) {
     };
     let mut kept = 0;
     let mut problem = String::new();
+    // Cache keys include file metadata. Capture them only after the
+    // identity check, before dispatch, and purge only confirmed removals.
+    let mut removed = std::collections::HashSet::new();
     for group in clips.chunks(100) {
         let paths: Vec<_> = group.iter().filter(|c| db.claimed_file(c, lease).unwrap_or(false))
             .map(|c| c.path.as_path()).collect();
+        let mut keys: std::collections::HashMap<_, _> = paths.iter().map(|&path| (path, zenith_core::media::cache_key(path))).collect();
         if !paths.is_empty() && let Err(e) = to_trash(&paths) { problem = e; }
         for c in group {
-            let gone = paths.contains(&c.path.as_path()) && matches!(c.path.try_exists(), Ok(false));
-            if let Err(e) = db.finish_claim(c.id, lease, gone) { problem = e.to_string(); }
-            if !gone { kept += 1; }
+            let key = keys.remove(c.path.as_path()).filter(|_| matches!(c.path.try_exists(), Ok(false)));
+            if let Err(e) = db.finish_claim(c.id, lease, key.is_some()) { problem = e.to_string(); }
+            if let Some(key) = key { removed.insert(key); } else { kept += 1; }
         }
+    }
+    if let Err(e) = zenith_core::media::Cache::new(zenith_core::paths::cache_dir()).forget_previews(&removed) {
+        eprintln!("zenith-clips: could not remove cached previews: {e}");
     }
     (kept, if kept == 0 { String::new() } else { problem })
 }
@@ -567,6 +577,10 @@ impl ffi::Library {
 
     fn set_notes(&self, id: i64, notes: &QString) -> QString {
         self.write(|db| db.set_notes(id, &notes.to_string()))
+    }
+
+    fn game_folder_name(&self, game: &QString) -> QString {
+        QString::from(zenith_core::games::folder_name(&game.to_string()).as_str())
     }
 
     fn move_to_game(&self, ids: &QString, game: &QString) -> QString {

@@ -49,7 +49,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             color: pill.capturing ? ((pill.status.fallback || pill.status.audioWarning) ? Theme.warn : Theme.record) : !pill.status.running || pill.status.state === "failed" || pill.status.state === "unavailable" ? Theme.warn : Theme.textFaint
             SequentialAnimation on opacity {
-                running: pill.capturing
+                running: pill.capturing && !Theme.still
                 loops: Animation.Infinite
                 alwaysRunToEnd: true
                 NumberAnimation { to: 0.35; duration: 900; easing.type: Easing.InOutSine }
@@ -60,9 +60,9 @@ Rectangle {
             text: pill.words
             color: Theme.textDim
             font.family: Theme.monoFamily
-            font.pixelSize: 11
-            font.letterSpacing: 1.2
-            font.capitalization: Font.AllUppercase
+            font.pixelSize: Theme.liquid ? 13 : 11
+            font.letterSpacing: Theme.liquid ? 0 : 1.2
+            font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
             anchors.verticalCenter: parent.verticalCenter
         }
     }

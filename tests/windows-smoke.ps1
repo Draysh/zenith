@@ -39,3 +39,16 @@ if ($setup -match '\[UninstallRun\]' -or
     throw 'Uninstall must refuse cleanup without a successful quit reply'
 }
 Write-Output 'Uninstall checks the quit client before cleanup.'
+
+# The pinned MinGW development archive has no .def for MSVC. Keep the
+# checked-in import list in sync with the C API used by the Qt player.
+$definition = Get-Content (Join-Path $dist 'mpv.def')
+if ($definition[0] -ne 'LIBRARY libmpv-2.dll' -or $definition[1] -ne 'EXPORTS') {
+    throw 'Unexpected libmpv import library definition'
+}
+$imports = $definition | Select-Object -Skip 2 | ForEach-Object { $_.Trim() }
+$player = Get-Content -Raw (Join-Path $PSScriptRoot '../app/cpp/mpvitem.cpp')
+foreach ($call in [regex]::Matches($player, '\b(mpv_\w+)\s*\(')) {
+    if ($imports -cnotcontains $call.Groups[1].Value) { throw "Missing libmpv import $($call.Value)" }
+}
+Write-Output 'All Qt player calls are covered by the Windows import library.'

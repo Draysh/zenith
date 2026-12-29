@@ -9,6 +9,16 @@ say it. Short and easy to take in: one line a point where that is
 enough, plain words, and only what someone using Zenith will notice. True
 to what the version does. A release is not built without one.
 
+## 0.13.0
+
+**Try the new Forma interface and record sharper AV1 clips.**
+
+- **Forma preview.** Launch Zenith with `--forma-editor` for the redesigned library, editor, Mixer and Settings. Launch normally to go back to the classic interface. Both use the same clips and edits.
+- **More room for video.** A compact toolbar, tabbed sidebar and full-width timeline put the picture and audio tracks together. Use `--forma-still` with the preview for reduced motion.
+- **Finer control.** Preview clips on hover, adjust colours in Settings, and choose a sharing limit or full-quality export from the editor.
+- **Sharper recordings.** AV1 High and Ultra target higher bitrates for fast motion. At 720p and 30 fps, High now targets 6 Mbps and Ultra targets 10 Mbps. Allow more space for recordings.
+- **Recovery.** The player keeps its position when graphics resources are recreated, and the library offers Retry if its index becomes unavailable.
+
 ## 0.12.2
 
 **Safer saves, more reliable edits and clearer control over what gets recorded.**

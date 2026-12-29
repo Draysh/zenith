@@ -89,13 +89,16 @@ pub mod ffi {
         fn doctor_start(self: Pin<&mut Settings>);
         #[qsignal]
         fn doctor_ready(self: Pin<&mut Settings>, report: QString);
-        /// Put a report of how things stand on the clipboard, for pasting
-        /// to whoever is helping: versions, the setup check, what the
-        /// recorder is doing and its last log lines. `reportCopied` follows.
+        /// Build a local preview. Only an explicit Copy in the sheet
+        /// transfers the reviewed text to the clipboard.
         #[qinvokable]
-        fn copy_report(self: Pin<&mut Settings>);
+        fn prepare_report(self: Pin<&mut Settings>);
         #[qsignal]
-        fn report_copied(self: Pin<&mut Settings>);
+        fn report_ready(self: Pin<&mut Settings>, text: QString);
+        #[qinvokable]
+        fn inspect_previews(self: Pin<&mut Settings>, clear: bool);
+        #[qsignal]
+        fn previews_ready(self: Pin<&mut Settings>, bytes: f64, cleared: bool, failed: bool);
         /// Whether the welcome screen has yet to be seen through.
         #[qinvokable]
         fn first_run(self: &Settings) -> bool;
@@ -287,7 +290,19 @@ impl ffi::Settings {
         });
     }
 
-    fn copy_report(self: Pin<&mut Self>) {
+    fn inspect_previews(self: Pin<&mut Self>, clear: bool) {
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let cache = zenith_core::media::Cache::new(paths::cache_dir());
+            let failed = clear && cache.clear_previews().is_err();
+            let size = cache.preview_bytes();
+            let failed = failed || size.is_err();
+            let bytes = size.map_or(-1.0, |n| n as f64);
+            let _ = qt.queue(move |settings| settings.previews_ready(bytes, clear, failed));
+        });
+    }
+
+    fn prepare_report(self: Pin<&mut Self>) {
         use zenith_core::doctor::{assess, gather};
         use zenith_core::{install, report};
         let qt = self.qt_thread();
@@ -306,11 +321,7 @@ impl ffi::Settings {
                 log: &report::log_tail(80),
                 window: &report::window_log(150),
             });
-            // The clipboard is the window's: set from its own thread.
-            let _ = qt.queue(move |settings| {
-                ffi::copy_text_to_clipboard(&QString::from(&text));
-                settings.report_copied();
-            });
+            let _ = qt.queue(move |settings| settings.report_ready(QString::from(&text)));
         });
     }
 

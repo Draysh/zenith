@@ -162,10 +162,22 @@ Window {
         confirmStart()
     }
 
-    Rectangle { anchors.fill: parent; color: Theme.bg }
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.bg
+        gradient: Theme.liquid && !Theme.customBackground ? backdrop : null
+        Gradient {
+            id: backdrop
+            GradientStop { position: 0; color: Theme.bg }
+            GradientStop { position: 0.21; color: Theme.backdropGlow }
+            GradientStop { position: 0.56; color: Theme.backdropShade }
+            GradientStop { position: 1; color: Theme.bg }
+        }
+    }
 
     Item {
         id: top
+        visible: window.ownFrame || editor.item === null
         // Everything under the question about closing waits for its answer.
         enabled: !closeSheet.open
         height: window.ownFrame ? 44 : 56
@@ -189,13 +201,19 @@ Window {
             anchors.leftMargin: 24
             anchors.verticalCenter: parent.verticalCenter
             spacing: 10
-            Logo { size: 24; anchors.verticalCenter: parent.verticalCenter }
+            Logo { visible: !Theme.liquid; size: 24; anchors.verticalCenter: parent.verticalCenter }
+            Item {
+                visible: Theme.liquid
+                width: 24; height: 36; anchors.verticalCenter: parent.verticalCenter
+                FormaSkin { kind: "brand"; active: parent.visible }
+            }
             Text {
                 text: "Zenith"
                 color: Theme.text
                 font.family: Theme.titleFamily
                 font.pixelSize: 20
-                font.capitalization: Font.AllUppercase
+                font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+                font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
                 font.letterSpacing: 0.4
                 anchors.verticalCenter: parent.verticalCenter
             }
@@ -227,7 +245,7 @@ Window {
                 }
             }
             StatusPill { anchors.verticalCenter: parent.verticalCenter }
-            IconButton { icon: "settings"; tip: "Settings"; onClicked: editor.setSource("SettingsPage.qml", {}) }
+            IconButton { shell: Theme.liquid; icon: "settings"; tip: "Settings"; onClicked: editor.setSource("SettingsPage.qml", {}) }
         }
         Row {
             id: frameButtons
@@ -290,12 +308,13 @@ Window {
         onOfferUndo: message => window.offerUndo(message)
         onUndoAsked: window.undo()
         onSettingsWanted: editor.setSource("SettingsPage.qml", {})
+        onGameSettingsWanted: editor.setSource("SettingsPage.qml", { openGames: true })
         onOpenClip: clip => editor.setSource("EditorPage.qml", { entry: clip })
     }
 
     // The editor and the settings take the whole window, over the library.
     // (Under the window's own bar, where it has one.)
-    Rectangle { anchors.fill: editor; color: Theme.bg; visible: editor.item !== null }
+    Rectangle { anchors.fill: editor; color: Theme.bg; visible: !Theme.liquid && editor.item !== null }
     Loader {
         id: editor
         enabled: !closeSheet.open
@@ -386,7 +405,7 @@ Window {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         // Over the library's selection bar, when that is there.
-        anchors.bottomMargin: (shown ? 28 : 8) + (library.visible ? library.lift : 0)
+        anchors.bottomMargin: (shown ? 28 : 8) + (library.visible ? library.lift : editor.item?.toastLift ?? 0)
         opacity: shown ? 1 : 0
         visible: opacity > 0
         // As wide as its words, up to the window: longer ones wrap.
@@ -619,6 +638,28 @@ Window {
                         || JSON.parse(Settings.load()).audio.microphone) { Qt.exit(1); return }
                     page.discardSettings()
                     console.log("selftest: stale settings cannot re-enable the microphone")
+                }
+                if (Theme.editorOptIn && page.folderField) {
+                    const original = page.cfg.look
+                    const swatches = {accent: "#6FE08A", action: "#FFB454", background: "#0A1024", line: "#5E6E78"}
+                    for (const key of Object.keys(swatches)) page.set("look", key, swatches[key])
+                    const matches = () => Qt.colorEqual(Theme.bg, swatches.background)
+                        && Qt.colorEqual(Theme.accent, swatches.accent)
+                        && Qt.colorEqual(Theme.action, swatches.action)
+                        && Qt.colorEqual(Theme.line, swatches.line)
+                    if (!matches() || !page.flush()) { console.error("selftest: live palette"); Qt.exit(1); return }
+                    const saved = JSON.parse(Settings.load()).look
+                    if (!Object.keys(swatches).every(key => Qt.colorEqual(saved[key], swatches[key]))) {
+                        console.error("selftest: saved palette"); Qt.exit(1); return
+                    }
+                    page.set("look", "background", "#F5F5FA")
+                    if (!Theme.light || Theme.contrast(Theme.text, Theme.bg) < 4.5) { Qt.exit(1); return }
+                    for (const key of Object.keys(swatches)) page.set("look", key, original[key])
+                    if (!page.flush() || !Qt.colorEqual(Theme.bg, original.background || Theme.bgDefault)
+                        || !Qt.colorEqual(Theme.chosenAccent, original.accent || Theme.accentDefault)) {
+                        console.error("selftest: reset palette"); Qt.exit(1); return
+                    }
+                    console.log("selftest: live, saved and restored palette")
                 }
                 // The settings page: change three things and keep them.
                 page.set("capture", "fps", 30)

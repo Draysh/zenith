@@ -3,6 +3,8 @@ import QtQuick
 // A button with words. `primary` is the one main action of a screen.
 Rectangle {
     id: button
+    property bool forma: Theme.liquid
+    property bool destructive: false
     property string text: ""
     property string icon: ""
     property bool primary: false
@@ -20,18 +22,29 @@ Rectangle {
     }
     Accessible.role: Accessible.Button
     Accessible.name: text !== "" ? text : tip
-    Accessible.onPressAction: button.clicked()
+    Accessible.onPressAction: if (button.enabled) button.clicked()
 
-    implicitWidth: row.implicitWidth + 28
+    implicitWidth: (forma ? Math.ceil(row.implicitWidth) : row.implicitWidth) + 28
     implicitHeight: 36
     radius: Theme.radius
     opacity: enabled ? 1 : 0.4
-    color: primary ? (area.containsMouse ? Theme.actionHover : Theme.action)
+    color: paint.painted ? "transparent" : primary ? (area.containsMouse ? Theme.actionHover : Theme.action)
                    : (area.pressed ? Theme.hover : area.containsMouse ? Theme.raised : "transparent")
-    border.color: primary ? "transparent" : area.containsMouse ? Theme.action : Theme.textFaint
+    border.color: paint.painted || primary ? "transparent" : area.containsMouse ? Theme.action : Theme.textFaint
     Behavior on color { ColorAnimation { duration: Theme.quick } }
 
+    FormaSkin {
+        id: paint
+        active: button.forma
+        kind: "button"
+        action: button.primary
+        model: ({ text: button.text, icon: button.icon, primary: button.primary, danger: button.destructive })
+        over: button.enabled && (area.containsMouse || button.activeFocus) ? 1 : 0
+        down: area.pressed ? 1 : 0
+    }
+
     Row {
+        opacity: paint.painted ? 0 : 1
         id: row
         anchors.centerIn: parent
         spacing: 8

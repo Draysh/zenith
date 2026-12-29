@@ -21,6 +21,7 @@ Sheet {
     // Something was kept; `problem` is what went wrong, or empty.
     signal saved(string problem)
 
+    cue: Theme.editorOptIn ? "" : "question"
     title: one ? "Name, tags and notes" : "Tag " + clips.length + " clips"
 
     function edit(list) {
@@ -53,7 +54,9 @@ Sheet {
         saved(problem)
     }
 
+    readonly property bool canSave: !Theme.editorOptIn || !!one || typed().length > 0
     function save() {
+        if (!canSave) return
         const problem = one
             ? Library.setDetails(original, name.text.trim(), tags.text, notes.text, withFile)
             : Library.addTags(JSON.stringify(clips.map(c => c.id)), tags.text)
@@ -62,14 +65,16 @@ Sheet {
     }
 
     component Label: Text {
-        color: Theme.textFaint
+        color: Theme.editorOptIn ? Theme.textDim : Theme.textFaint
         font.family: Theme.monoFamily
-        font.pixelSize: 11
-        font.letterSpacing: 1.6
-        font.capitalization: Font.AllUppercase
+        font.weight: Theme.editorOptIn ? Font.DemiBold : Font.Normal
+        font.pixelSize: Theme.editorOptIn ? 13 : 11
+        font.letterSpacing: Theme.editorOptIn ? 0 : 1.6
+        font.capitalization: Theme.editorOptIn ? Font.MixedCase : Font.AllUppercase
     }
     component Line: Field {
         width: parent.width
+        elideWhenIdle: Theme.editorOptIn
         // What is typed is what is kept, also once the field is left.
         function put(words) { value = words; text = words }
         onCommitted: words => value = words
@@ -103,15 +108,58 @@ Sheet {
         Line { id: name; placeholder: "The file's name" }
         Item {
             width: parent.width
-            height: 30
+            height: Theme.editorOptIn ? 34 : 30
             Toggle {
                 id: fileToggle
+                visible: !Theme.editorOptIn
                 anchors.verticalCenter: parent.verticalCenter
                 on: sheet.withFile
                 onToggled: on => sheet.withFile = on
                 Accessible.name: "Rename the file too"
             }
+            Item {
+                id: rename
+                visible: Theme.editorOptIn
+                height: parent.height
+                width: parent.width
+                activeFocusOnTab: true
+                Accessible.role: Accessible.CheckBox
+                Accessible.name: "Rename the file too"
+                Accessible.checkable: true
+                Accessible.checked: sheet.withFile
+                function toggle() { sheet.withFile = !sheet.withFile }
+                Accessible.onToggleAction: toggle()
+                Accessible.onPressAction: toggle()
+                Keys.onSpacePressed: toggle()
+                Keys.onReturnPressed: toggle()
+                Keys.onEnterPressed: toggle()
+                FormaCheck {
+                    id: check
+                    anchors.verticalCenter: parent.verticalCenter
+                    checked: sheet.withFile
+                    hovered: hover.containsMouse || rename.activeFocus
+                    pressed: hover.pressed
+                }
+                Text {
+                    anchors.left: check.right
+                    anchors.leftMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Rename the file too"
+                    color: hover.containsMouse || sheet.withFile ? Theme.text : Theme.textDim
+                    font.family: Theme.family
+                    font.pixelSize: Theme.body
+                }
+                MouseArea {
+                    id: hover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: rename.toggle()
+                }
+                FocusRing { anchors.margins: 0 }
+            }
             Text {
+                visible: fileToggle.visible
                 anchors.left: fileToggle.right
                 anchors.leftMargin: 10
                 anchors.right: parent.right
@@ -135,6 +183,7 @@ Sheet {
             width: parent.width
             spacing: 6
             topPadding: 2
+            visible: !Theme.editorOptIn || sheet.known.length > 0
             Repeater {
                 model: sheet.known
                 Rectangle {
@@ -142,27 +191,32 @@ Sheet {
                     required property var modelData
                     readonly property bool on: sheet.typed().indexOf(modelData.tag) >= 0
                     width: Math.min(parent.width, chipText.implicitWidth + 16)
-                    height: 24
-                    radius: 2
+                    height: Theme.editorOptIn ? 28 : 24
+                    radius: Theme.editorOptIn ? 8 : 2
                     color: on ? Theme.accent : chipArea.containsMouse ? Theme.hover : Theme.raised
+                    border.color: Theme.editorOptIn && !on ? Theme.line : "transparent"
                     activeFocusOnTab: true
                     Keys.onPressed: event => {
-                        if (event.key === Qt.Key_Space) { sheet.toggle(modelData.tag); event.accepted = true }
+                        if (event.key === Qt.Key_Space || (Theme.editorOptIn && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))) { sheet.toggle(modelData.tag); event.accepted = true }
                     }
                     Accessible.role: Accessible.CheckBox
                     Accessible.name: modelData.tag
+                    Accessible.checkable: true
                     Accessible.checked: on
+                    Accessible.onToggleAction: sheet.toggle(modelData.tag)
                     Accessible.onPressAction: sheet.toggle(modelData.tag)
                     Text {
                         id: chipText
                         width: parent.width - 16
                         elide: Text.ElideRight
                         anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
                         text: "#" + chip.modelData.tag
                         color: chip.on ? Theme.accentInk : Theme.textDim
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
-                        font.letterSpacing: 0.6
+                        font.pixelSize: Theme.editorOptIn ? 13 : 11
+                        font.letterSpacing: Theme.editorOptIn ? 0 : 0.6
                     }
                     MouseArea {
                         id: chipArea
@@ -186,8 +240,14 @@ Sheet {
             width: parent.width
             height: 92
             radius: Theme.radius
-            color: Theme.surface
-            border.color: notes.activeFocus ? Theme.action : Theme.line
+            color: well.painted ? "transparent" : Theme.surface
+            FormaSkin {
+                id: well
+                active: Theme.editorOptIn && sheet.open
+                kind: "field"
+                model: ({ focus: notes.activeFocus })
+            }
+            border.color: well.painted ? "transparent" : notes.activeFocus ? Theme.action : Theme.line
             Behavior on border.color { ColorAnimation { duration: Theme.quick } }
             Flickable {
                 id: notesView
@@ -232,6 +292,6 @@ Sheet {
         anchors.right: parent.right
         spacing: 10
         Btn { text: "Cancel"; onClicked: sheet.close() }
-        Btn { id: keep; primary: true; text: sheet.one ? "Save" : "Add tags"; onClicked: sheet.save() }
+        Btn { id: keep; enabled: sheet.canSave; primary: true; text: sheet.one ? "Save" : "Add tags"; onClicked: sheet.save() }
     }
 }

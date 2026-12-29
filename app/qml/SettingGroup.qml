@@ -4,9 +4,12 @@ import QtQuick
 Column {
     id: group
     property string title: ""
+    readonly property bool titleFocused: name.activeFocus
+    property bool highlighted: titleFocused
+    function focusTitle() { name.forceActiveFocus(Qt.ShortcutFocusReason) }
     default property alias rows: card.data
     width: parent ? parent.width : 0
-    spacing: 10
+    spacing: Theme.liquid ? 9 : 10
 
     // The group's name, with a rule running on from it to the edge. A card
     // without a name is the card alone.
@@ -16,13 +19,27 @@ Column {
         height: name.implicitHeight
         Text {
             id: name
+            activeFocusOnTab: activeFocus
             text: group.title
-            color: Theme.text
+            color: group.highlighted ? Theme.accent : Theme.text
+            Behavior on color { ColorAnimation { duration: Theme.quick } }
             font.family: Theme.titleFamily
-            font.pixelSize: 22
-            font.capitalization: Font.AllUppercase
+            font.pixelSize: Theme.liquid ? 20 : 22
+            font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
+            font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
         }
         Rectangle {
+            anchors.top: name.bottom
+            anchors.topMargin: 2
+            width: name.implicitWidth
+            height: 2
+            radius: 1
+            color: Theme.accent
+            opacity: group.highlighted ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: Theme.quick } }
+        }
+        Rectangle {
+            visible: !Theme.liquid
             anchors.left: name.right
             anchors.leftMargin: 14
             anchors.right: parent.right
@@ -35,8 +52,8 @@ Column {
         width: parent.width
         height: card.implicitHeight
         radius: Theme.radiusLarge
-        color: Theme.surface
-        border.color: Theme.line
+        color: Theme.liquid ? Theme.step(0.055) : Theme.surface
+        border.color: Theme.liquid && !Theme.ownLine ? Theme.step(0.125) : Theme.line
         clip: true
         Column {
             id: card

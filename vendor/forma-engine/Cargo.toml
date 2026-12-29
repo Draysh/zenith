@@ -1,0 +1,13 @@
+[package]
+name = "forma-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+tiny-skia = "0.12"
+ab_glyph = "0.2"
+swash = { version = "0.2.10", default-features = false, features = ["std"] }
+unicode-segmentation = "1.13"
+unicode-bidi = "0.3.18"

@@ -37,7 +37,10 @@ jobs:
       - name: Native interface regressions
         run: |
           cargo build --locked -p zenith
+          sh tests/virtual-rows.sh
           sh tests/ui.sh target/debug/zenith-clips
+          sh tests/ui.sh target/debug/zenith-clips --forma-editor
+          sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
         env:

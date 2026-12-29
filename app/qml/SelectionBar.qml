@@ -20,8 +20,10 @@ Rectangle {
     width: row.implicitWidth + 24
     height: 52
     radius: Theme.radiusLarge
-    color: Theme.raised
-    border.color: Theme.accent
+    color: Theme.editorOptIn && !Theme.customBackground ? "#f522222d" : Theme.raised
+    border.color: Theme.editorOptIn ? Theme.line : Theme.accent
+    enabled: !Theme.editorOptIn || count > 0
+    Keys.onEscapePressed: event => { if (Theme.editorOptIn) bar.cleared(); else event.accepted = false }
     opacity: count > 0 ? 1 : 0
     visible: opacity > 0
     Behavior on opacity { NumberAnimation { duration: Theme.quick } }
@@ -31,6 +33,7 @@ Rectangle {
 
     component Act: Btn {
         property string label: ""
+        Accessible.name: label
         text: bar.wide ? label : ""
         tip: bar.wide ? "" : label
         implicitHeight: 34
@@ -47,16 +50,17 @@ Rectangle {
             text: bar.count + " selected"
             color: Theme.accent
             font.family: Theme.monoFamily
-            font.pixelSize: Theme.small
-            font.letterSpacing: 1.4
-            font.capitalization: Font.AllUppercase
+            font.pixelSize: Theme.editorOptIn ? 14 : Theme.small
+            font.letterSpacing: Theme.editorOptIn ? 0 : 1.4
+            font.capitalization: Theme.editorOptIn ? Font.MixedCase : Font.AllUppercase
         }
         Act { icon: "star"; label: bar.allFavorite ? "Unfavourite" : "Favourite"; onClicked: bar.favorite() }
-        Act { icon: "tag"; label: "Tag"; onClicked: bar.tag() }
+        Act { icon: "tag"; label: Theme.editorOptIn && bar.count === 1 ? "Details" : "Tag"; onClicked: bar.tag() }
         Act { icon: "move"; label: "Move"; onClicked: bar.move() }
-        Act { icon: "copy"; label: "Copy originals"; onClicked: bar.copy() }
-        Act { icon: "trash"; label: "Trash"; onClicked: bar.trash() }
+        Act { icon: "copy"; label: Theme.editorOptIn && bar.count === 1 ? "Copy original" : "Copy originals"; onClicked: bar.copy() }
+        Act { icon: "trash"; destructive: Theme.editorOptIn; label: "Trash"; onClicked: bar.trash() }
         IconButton {
+            shell: Theme.editorOptIn
             anchors.verticalCenter: parent.verticalCenter
             icon: "x"
             tip: "Clear the selection (Esc)"

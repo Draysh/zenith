@@ -11,33 +11,37 @@ Column {
 
     spacing: 2
     Repeater {
-        model: list.options
+        // Settings are immutable snapshots. Keep the delegates and keyboard
+        // focus when an update replaces the array with the same choices.
+        model: list.options.length
         Rectangle {
             id: line
-            required property var modelData
-            readonly property bool on: list.value === modelData.name
+            required property int index
+            readonly property var option: list.options[index] || {name: "", label: ""}
+            readonly property bool on: list.value === option.name
             width: list.width
             height: 34
             radius: Theme.radius
-            color: pick.containsMouse ? Theme.hover : "transparent"
+            color: pick.containsMouse ? Theme.hover : Theme.liquid && on ? Theme.surface : "transparent"
             Behavior on color { ColorAnimation { duration: Theme.quick } }
 
             // Reachable with Tab; Space or Enter picks it.
             activeFocusOnTab: true
             Keys.onPressed: event => {
                 if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    list.chosen(modelData.name)
+                    list.chosen(option.name)
                     event.accepted = true
                 }
             }
             Accessible.role: Accessible.RadioButton
-            Accessible.name: modelData.label
+            Accessible.name: option.label
             Accessible.checkable: true
             Accessible.checked: on
-            Accessible.onPressAction: list.chosen(modelData.name)
+            Accessible.onPressAction: list.chosen(option.name)
 
             Rectangle {
                 id: mark
+                visible: !Theme.liquid
                 x: 10
                 anchors.verticalCenter: parent.verticalCenter
                 width: 14
@@ -48,13 +52,23 @@ Column {
                 border.color: line.on ? Theme.accent : Theme.textFaint
                 Rectangle { anchors.centerIn: parent; width: 6; height: 6; radius: 1; color: Theme.accent; visible: line.on }
             }
+            Icon {
+                id: indicator
+                visible: Theme.liquid && line.on
+                x: 10
+                anchors.verticalCenter: parent.verticalCenter
+                pixel: true
+                name: "check"
+                color: Theme.accent
+                size: 18
+            }
             Text {
-                anchors.left: mark.right
+                anchors.left: Theme.liquid ? indicator.right : mark.right
                 anchors.leftMargin: 10
                 anchors.right: parent.right
                 anchors.rightMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
-                text: line.modelData.label
+                text: line.option.label
                 elide: Text.ElideRight
                 color: line.on ? Theme.text : Theme.textDim
                 font.family: Theme.family
@@ -66,7 +80,7 @@ Column {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: list.chosen(line.modelData.name)
+                onClicked: list.chosen(line.option.name)
             }
             FocusRing { anchors.margins: -1; radius: line.radius + 1 }
         }

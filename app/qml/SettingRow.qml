@@ -10,7 +10,7 @@ Item {
     property bool stacked: false
 
     width: parent ? parent.width : 0
-    implicitHeight: Math.max(56, words.implicitHeight + 24) + (stacked ? slot.childrenRect.height + 10 : 0)
+    implicitHeight: Math.max(Theme.liquid ? 60 : 56, words.implicitHeight + 24) + (stacked ? slot.childrenRect.height + 10 : 0)
 
     Column {
         id: words
@@ -26,16 +26,17 @@ Item {
             color: Theme.text
             font.family: Theme.family
             font.pixelSize: Theme.body
-            font.weight: Font.Medium
+            font.weight: Theme.liquid ? Font.DemiBold : Font.Medium
+            wrapMode: Theme.liquid ? Text.Wrap : Text.NoWrap
         }
         Text {
             visible: row.note !== ""
             width: parent.width
             text: row.note
             wrapMode: Text.WordWrap
-            color: Theme.textFaint
+            color: Theme.liquid ? Theme.textDim : Theme.textFaint
             font.family: Theme.family
-            font.pixelSize: Theme.small
+            font.pixelSize: Theme.liquid ? 13 : Theme.small
             lineHeight: 1.25
         }
     }

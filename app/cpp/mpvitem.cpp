@@ -112,9 +112,11 @@ public:
     QOpenGLFramebufferObject* fbo = framebufferObject();
     mpv_opengl_fbo target{ static_cast<int>(fbo->handle()), fbo->width(), fbo->height(), 0 };
     int flip = 0;
+    int blockForTarget = 0;
     mpv_render_param params[]{
       { MPV_RENDER_PARAM_OPENGL_FBO, &target },
       { MPV_RENDER_PARAM_FLIP_Y, &flip },
+      { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &blockForTarget },
       { MPV_RENDER_PARAM_INVALID, nullptr },
     };
     mpv_render_context_render(m_shared->gl, params);
@@ -144,6 +146,11 @@ MpvItem::MpvItem(QQuickItem* parent) : QQuickFramebufferObject(parent), m_shared
     { "config", "no" },          // the user's mpv.conf is for mpv, not for this
     { "terminal", "no" },
     { "vo", "libmpv" },
+    // Let mpv schedule the update callback when the frame is due. Its
+    // default 50 ms lead assumes render() will wait for the audio clock,
+    // which would stall every animation on Qt's shared render thread.
+    // Pair zero lead with BLOCK_FOR_TARGET_TIME=0 to keep A/V in sync.
+    { "video-timing-offset", "0" },
     { "hwdec", "auto-safe" },
     { "keep-open", "yes" },      // stay on the last frame at the end
     { "pause", "yes" },
@@ -179,6 +186,7 @@ MpvItem::MpvItem(QQuickItem* parent) : QQuickFramebufferObject(parent), m_shared
   }
   mpv_observe_property(m_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
   mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+  mpv_observe_property(m_mpv, 0, "video-out-params/aspect", MPV_FORMAT_DOUBLE);
   mpv_observe_property(m_mpv, 0, "pause", MPV_FORMAT_FLAG);
   mpv_observe_property(m_mpv, 0, "eof-reached", MPV_FORMAT_FLAG);
   mpv_set_wakeup_callback(
@@ -249,6 +257,7 @@ void MpvItem::setSource(const QString& path)
     return;
   }
   m_source = path;
+  m_resumePosition = -1;
   // Another file: its mix is built for the tracks it has.
   if (m_mpv && m_mixed > 0) {
     mpv_set_property_string(m_mpv, "af", "");
@@ -287,6 +296,8 @@ void MpvItem::renderReady()
   if (!m_canDraw) {
     m_canDraw = true;
     emit canDrawChanged();
+  } else if (m_loaded && m_resumePosition < 0) {
+    m_resumePosition = m_position;
   }
   load();
 }
@@ -456,8 +467,15 @@ void MpvItem::drainEvents()
         }
         break;
       case MPV_EVENT_FILE_LOADED:
-        m_loaded = true;
-        emit loadedChanged();
+        if (m_resumePosition >= 0) {
+          // A rebuilt scene graph is still the same edit. Signalling a
+          // fresh load here would seek back to the first kept segment.
+          seek(m_resumePosition, true);
+          m_resumePosition = -1;
+        } else if (!m_loaded) {
+          m_loaded = true;
+          emit loadedChanged();
+        }
         if (!m_gains.isEmpty()) {
           applyGains();
         }
@@ -477,6 +495,9 @@ void MpvItem::drainEvents()
           if (name == "time-pos") {
             m_position = value;
             emit positionChanged();
+          } else if (name == "video-out-params/aspect" && value > 0 && value != m_displayAspect) {
+            m_displayAspect = value;
+            emit displayAspectChanged();
           } else if (name == "duration") {
             m_duration = value;
             emit durationChanged();

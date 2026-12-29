@@ -1,12 +1,114 @@
 import QtQuick
 import Zenith
 
-// Editing one clip: the video, with export in the corner beside it and
-// under that the clip and the library's others, down the window's whole
-// height; under the video the things to do to the clip, and under those
-// the timeline.
+// Both layouts own the same player, edit, export job and timeline.
 FocusScope {
     id: page
+    readonly property bool forma: Theme.editorOptIn
+    FormaTrack { id: geometry; visible: false }
+    readonly property var plan: forma ? geometry.layoutFor(width, height, recording.tracks.length) : []
+    readonly property bool compact: !plan.length
+    readonly property real inset: compact ? 16 : plan[2].x
+    readonly property real topEdge: compact ? 44 : plan[1].y
+    readonly property real dock: compact ? 117 + 43 * Math.max(1, Math.min(3, recording.tracks.length)) : plan[2].height
+    readonly property real rail: compact ? 220 : plan[1].width
+    readonly property real railX: compact ? width - inset - rail : plan[1].x
+    readonly property real rowHeight: height - topEdge - dock - 8
+    readonly property real barWidth: compact ? Math.min(510, width - 600) : plan[3].width
+    readonly property int mixerLane: Math.max(37, Math.min(108, Math.round((height - 600) / 10 + 37),
+        Math.floor((height * 0.47 - 134) / Math.max(1, Math.min(8, audioRows.count))) - 6))
+    readonly property real mixerHeight: Math.min(height - topEdge - 176, Math.max(dock, timeline.implicitHeight + 54))
+    readonly property real mixGap: compact ? 16 : 28
+    readonly property real mixRail: Math.min(540, Math.max(300, width * 0.235))
+    readonly property bool mixerView: mixing && !cinema
+    readonly property bool guidesVisible: forma && !cinema && !mixing && toolPanel.tab === 2 && !unavailable
+    readonly property real displayAspect: player.displayAspect || (recording.width && recording.height ? recording.width / recording.height : 16/9)
+    // A FocusScope keeps its last focused child. Move to a concrete target
+    // so completing a rename really returns letters and arrows to the editor.
+    Item { id: editorKeys }
+    function focusEditor() {
+        if (forma) editorKeys.forceActiveFocus()
+        else page.forceActiveFocus()
+    }
+    readonly property alias editorHeader: formaHeader
+    readonly property alias exportDialog: exportSheet
+    readonly property alias exportDock: exportButton
+    function showExport() {
+        if (volumeOwner?.wheelPending) finishHold()
+        if (!forma || holding || scrubbing || cinema || confirmOriginal.open || saveProblem.open) return
+        page.focusEditor()
+        exportSheet.show()
+        exporting.focusOptions()
+    }
+    readonly property alias inspector: toolPanel
+    readonly property alias videoItem: player
+    readonly property bool mixing: forma && expandedTracks
+    function mix() {
+        if (holding || scrubbing || cinema || exportSheet.open) return
+        expandedTracks = !expandedTracks
+        timelineView.contentY = 0
+        page.focusEditor()
+    }
+    readonly property bool formaTransport: forma || Qt.application.arguments.includes("--forma-transport")
+    readonly property bool formaPlaying: playPaint.painted
+    readonly property bool formaTrimming: timeline.forma
+    readonly property alias formaTimeline: timeline
+    // Watch the whole editor, since a tab or modal may reflow the timeline
+    // under the pointer without an actual movement.
+    HoverHandler {
+        enabled: page.forma
+        blocking: false
+        readonly property point pointer: point.scenePosition
+        onPointerChanged: if (timeline) timeline.peekSuppressed = false
+    }
+    onMixingChanged: if (timeline) timeline.dismissPeek()
+    Connections {
+        target: toolPanel
+        function onTabChanged() { timeline.dismissPeek() }
+    }
+    readonly property bool modalVisible: commands.open || exportSheet.open || confirmOriginal.open || saveProblem.open
+    onModalVisibleChanged: if (timeline) timeline.dismissPeek()
+    readonly property real formaProbe: timeline.timeAt(timeline.span / 2)
+    property bool expandedTracks: Qt.application.arguments.includes("--forma-demo") && Qt.application.arguments.includes("--forma-expanded")
+    readonly property real originalTracks: Math.min(timeline.implicitHeight + 24, page.height - 272)
+    readonly property real compactTracks: Math.max(192, Math.round(page.height * 0.30))
+    readonly property bool canExpand: Theme.feedback && originalTracks > compactTracks
+    readonly property size videoSize: Qt.size(stage.width,stage.height)
+    property bool cinema: Theme.feedback && Qt.application.arguments.includes("--forma-demo") && Qt.application.arguments.includes("--forma-cinema")
+    // Only the chrome enters. The player, focus and timeline coordinates
+    // are final on the first frame, even when changing modes in quick succession.
+    property real arrival: 360
+    property bool tracksOnly: false
+    property int entrance: 0
+    function arrive(tracks) {
+        if (!Theme.feedback || Theme.quiet) return
+        tracksOnly = tracks
+        entrance++
+        welcome.restart()
+    }
+    function reveal(delay, duration) {
+        const t = Math.max(0, Math.min(1, (arrival - delay) / duration))
+        return 1 - Math.pow(1 - t, 3)
+    }
+    NumberAnimation {
+        id: welcome
+        target: page
+        property: "arrival"
+        from: 0
+        to: 360
+        duration: 360
+    }
+    onCinemaChanged: {
+        if (timeline) timeline.dismissPeek()
+        if (welcome) arrive(false)
+    }
+    onExpandedTracksChanged: if (welcome && (page.forma || page.canExpand)) arrive(true)
+    function toggleCinema() {
+        if (!Theme.feedback || page.holding || page.scrubbing || exportSheet.open || confirmOriginal.open || saveProblem.open) return
+        if (!cinema && solo >= 0) audition(-1)
+        cinema = !cinema
+        page.focusEditor()
+    }
     required property var entry
     signal closed()
     // Another clip is to be opened in this one's place.
@@ -88,19 +190,47 @@ FocusScope {
     }
     Sheet {
         id: saveProblem
+        cue: "warning"
         title: "Unsaved edit"
         Text { width: parent.width; wrapMode: Text.Wrap; color: Theme.text; text: "The last edit could not be saved. Stay to try again, or leave without it." }
         actions: Row {
             spacing: 12
-            Btn { text: "Stay"; primary: true; onClicked: saveProblem.close() }
-            Btn { text: "Discard and leave"; onClicked: { syncRest.stop(); Editor.discard(); page.discardChanges = true; saveProblem.close(); page.closed() } }
+            Btn { forma: Theme.feedback; text: "Stay"; primary: true; onClicked: saveProblem.close() }
+            Btn { forma: Theme.feedback; text: "Discard and leave"; onClicked: { syncRest.stop(); Editor.discard(); page.discardChanges = true; saveProblem.close(); page.closed() } }
         }
     }
-    function gains() { return edit.gains.map(g => g.muted ? 0 : g.volume) }
+    // Solo is monitor-only. Leave the persisted gains and export draft alone.
+    property int solo: -1
+    function gains() { return edit.gains.map((g, i) => g.muted || (solo >= 0 && solo !== i) ? 0 : g.volume) }
+    function audition(index) {
+        if (volumeOwner?.wheelPending) finishHold()
+        if (holding || scrubbing || cinema) return
+        solo = solo === index ? -1 : index
+        player.setTrackGains(gains())
+    }
+    function channelPeak(i) {
+        const wave = timeline.waves[i]
+        if (!wave?.length) return -1
+        const fraction = (player.position - timeline.sync / 1000) / timeline.duration
+        if (fraction < 0 || fraction > 1) return 0
+        const gain = edit.gains[i]
+        if (!gain || gain.muted || (solo >= 0 && solo !== i)) return 0
+        return wave[Math.min(wave.length - 1, Math.floor(fraction * wave.length))] * gain.volume
+    }
+    readonly property real peak: {
+        if (!mixerView && !guidesVisible) return -1
+        let peak = -1
+        for (let i = 0; i < edit.gains.length; ++i) peak = Math.max(peak, channelPeak(i))
+        return peak
+    }
     function apply(state) {
+        const previous = edit.segments
         const parts = edit.segments.length
         edit = JSON.parse(state)
         if (edit.error) { page.say(edit.error) }
+        else if (page.formaTransport && edit.segments.length !== parts) {
+            timeline.traceEdit(previous, edit.segments)
+        }
         revision += 1
         // The parts were renumbered: what was chosen may be another part now.
         if (edit.segments.length !== parts || timeline.selected >= edit.segments.length) { timeline.selected = -1 }
@@ -151,10 +281,10 @@ FocusScope {
         }
         actions: Row {
             spacing: 10
-            Btn { text: "Cancel"; primary: true; onClicked: confirmOriginal.close() }
-            Btn { text: "Copy original"; onClicked: { confirmOriginal.close(); page.copySource(confirmOriginal.review) } }
+            Btn { forma: Theme.feedback; text: "Cancel"; primary: true; onClicked: confirmOriginal.close() }
+            Btn { forma: Theme.feedback; text: "Copy original"; onClicked: { confirmOriginal.close(); page.copySource(confirmOriginal.review) } }
         }
-        onClosed: page.forceActiveFocus()
+        onClosed: page.focusEditor()
     }
 
     function outputTime(t) {
@@ -183,6 +313,7 @@ FocusScope {
     }
     // Play the result from its start, as it will be exported.
     function playResult() {
+        if (solo >= 0) audition(-1)
         previewing = true
         player.seek(edit.segments[0].start, true)
         player.paused = false
@@ -370,19 +501,20 @@ FocusScope {
         }
         player.setTrackGains(gains())
         player.setAudioDelay((edit.audioOffsetMs || 0) / 1000)
+        page.arrive(false)
         player.volume = Editor.listening()
         // `--zoom 3` opens zoomed in, for checking the timeline's look.
         const at = Qt.application.arguments.indexOf("--zoom")
         if (at >= 0) { Qt.callLater(() => timeline.zoomTo(parseFloat(Qt.application.arguments[at + 1]), 300)) }
     }
     Keys.onPressed: event => {
-        if (confirmOriginal.open || saveProblem.open) { return }
+        if (commands.open || exportSheet.open || confirmOriginal.open || saveProblem.open) { return }
         // Typing in a field: its keys are not shortcuts. Enter and Escape
         // leave the field, so the shortcuts work again.
         const focused = page.Window.activeFocusItem
         if (focused && focused !== page && focused.cursorPosition !== undefined) {
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Escape) {
-                page.forceActiveFocus()
+                page.focusEditor()
                 event.accepted = true
             }
             return
@@ -390,13 +522,26 @@ FocusScope {
         if (volumeOwner?.wheelPending) { finishHold() }
         // A handle or slider is held: an edit now would pull the part out
         // from under the pointer, so the keys wait.
-        if (page.holding) {
+        if (page.holding || (forma && page.scrubbing)) {
             event.accepted = true
             return
         }
         const ctrl = event.modifiers & Qt.ControlModifier
         const shift = event.modifiers & Qt.ShiftModifier
-        if (event.key === Qt.Key_Space) { togglePlay() }
+        if (forma && !cinema && event.modifiers === Qt.ControlModifier && event.key === Qt.Key_E) {
+            if (!event.isAutoRepeat) showExport()
+        } else if (forma && !cinema && event.modifiers === Qt.ControlModifier && event.key === Qt.Key_K) {
+            if (!event.isAutoRepeat) commands.show()
+        } else if (forma && !cinema && event.modifiers === Qt.NoModifier && [Qt.Key_M, Qt.Key_V].includes(event.key)) {
+            if (!event.isAutoRepeat) {
+                if (event.key === Qt.Key_M) mix()
+                else { if (mixing) mix(); toolPanel.tab = 2 }
+            }
+        } else if (Theme.feedback && event.key === Qt.Key_C && event.modifiers === Qt.NoModifier) {
+            if (!event.isAutoRepeat) page.toggleCinema()
+        } else if (page.cinema && event.key === Qt.Key_Escape) { page.toggleCinema() }
+        else if (page.cinema && [Qt.Key_S,Qt.Key_Q,Qt.Key_W,Qt.Key_Delete,Qt.Key_Backspace,Qt.Key_Z,Qt.Key_Y].includes(event.key)) { event.accepted = true; return }
+        else if (event.key === Qt.Key_Space) { togglePlay() }
         else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { playResult() }
         else if (event.key === Qt.Key_S && !ctrl) { splitHere() }
         else if (event.key === Qt.Key_Q && !ctrl) { trimHere(true) }
@@ -416,13 +561,68 @@ FocusScope {
         event.accepted = true
     }
 
+    Rectangle {
+        anchors.fill: parent
+        visible: page.forma
+        z: -1
+        color: page.cinema ? "black" : Theme.bg
+        gradient: page.cinema || Theme.customBackground ? null : editorBackdrop
+        Gradient {
+            id: editorBackdrop
+            GradientStop { position: 0; color: Theme.bg }
+            GradientStop { position: 0.21; color: Theme.backdropGlow }
+            GradientStop { position: 0.56; color: Theme.backdropShade }
+            GradientStop { position: 1; color: Theme.bg }
+        }
+    }
+    FormaHeader {
+        id: formaHeader
+        visible: page.forma && !page.cinema
+        enabled: !exportSheet.open
+        x: page.inset
+        width: parent.width - 2*x
+        height: page.topEdge
+        title: page.title
+        fps: page.recording.fps
+        favorite: toolPanel.favorite
+        listening: player.volume
+        edited: !!page.edit.changed && !page.mixing
+        kept: page.edit.kept || 0
+        mixing: page.mixing
+        solo: page.solo >= 0
+        onClearSolo: page.audition(-1)
+        onCommands: if (!page.holding && !page.scrubbing) commands.show()
+        onBack: { page.focusEditor(); page.closed() }
+        onRename: name => page.rename(name)
+        onStar: toolPanel.star()
+        onCinema: page.toggleCinema()
+        onListen: value => player.volume = value
+        onReview: { page.focusEditor(); page.playResult() }
+        onDone: page.focusEditor()
+    }
     Item {
         id: header
-        height: 56
+        opacity: page.tracksOnly ? 1 : 0.62 + 0.38 * page.reveal(0, 180)
+        visible: !page.forma && !page.cinema
+        height: page.cinema ? 0 : 56
+        Btn {
+            id: watch
+            visible: Theme.feedback
+            forma: true
+            anchors.right: parent.right
+            anchors.rightMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+            implicitHeight: 32
+            icon: "cinema"
+            text: "Cinema"
+            tip: "Show the video without editing panels (C)"
+            onClicked: page.toggleCinema()
+        }
         anchors.left: parent.left
         anchors.right: side.left
         IconButton {
             id: back
+            shell: Theme.shell
             x: 16
             anchors.verticalCenter: parent.verticalCenter
             icon: "back"
@@ -430,19 +630,36 @@ FocusScope {
             onClicked: page.closed()
         }
         Btn {
+            id: trackView
+            visible: page.canExpand
+            enabled: !page.holding
+            forma: true
+            anchors.right: watch.left
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            implicitHeight: 32
+            icon: page.width < 1120 ? "" : "tracks"
+            text: page.expandedTracks ? "Compact tracks" : "Expand tracks"
+            tip: page.expandedTracks ? "Give the picture more room" : "Give the timeline more room"
+            onClicked: {
+                page.expandedTracks = !page.expandedTracks
+                page.focusEditor()
+            }
+        }
+        Btn {
             id: review
             visible: page.edit.changed
-            anchors.right: parent.right
+            anchors.right: trackView.visible ? trackView.left : watch.visible ? watch.left : parent.right
             anchors.rightMargin: 16
             anchors.verticalCenter: parent.verticalCenter
             implicitHeight: 32
-            text: "Preview edit · " + Theme.timecode(page.edit.kept || 0)
-            onClicked: { page.forceActiveFocus(); page.playResult() }
+            text: page.canExpand && header.width < 740 ? "Preview" : "Preview edit · " + Theme.timecode(page.edit.kept || 0)
+            onClicked: { page.focusEditor(); page.playResult() }
         }
         Column {
             anchors.left: back.right
             anchors.leftMargin: 10
-            anchors.right: review.visible ? review.left : parent.right
+            anchors.right: review.visible ? review.left : trackView.visible ? trackView.left : watch.visible ? watch.left : parent.right
             anchors.rightMargin: 14
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
@@ -458,7 +675,7 @@ FocusScope {
                     elide: Text.ElideRight
                     color: titleArea.containsMouse ? Theme.action : Theme.text
                     font.family: Theme.family
-                    font.pixelSize: 15
+                    font.pixelSize: Theme.shell ? 16 : 15
                     font.weight: Font.DemiBold
                     MouseArea {
                         id: titleArea
@@ -484,7 +701,7 @@ FocusScope {
                         if (!visible) { return }
                         visible = false
                         if (keep) { page.rename(text) }
-                        page.forceActiveFocus()
+                        page.focusEditor()
                     }
                     Keys.onReturnPressed: finish(true)
                     Keys.onEnterPressed: finish(true)
@@ -493,6 +710,8 @@ FocusScope {
                 }
             }
             Text {
+                width: parent.width
+                elide: Text.ElideRight
                 text: page.recording.game + "  ·  " + Theme.day(page.recording.savedAt) + " " + Theme.clock(page.recording.savedAt)
                 textFormat: Text.PlainText
                 color: Theme.textFaint
@@ -504,18 +723,37 @@ FocusScope {
 
     Rectangle {
         id: stage
-        anchors.top: header.bottom
-        anchors.bottom: transport.top
-        anchors.left: parent.left
-        anchors.right: side.left
-        anchors.leftMargin: 20
-        anchors.rightMargin: 20
+        x: page.cinema ? 0 : page.forma ? page.inset : 20
+        y: page.cinema ? 0 : !page.forma ? header.height : page.mixing ? page.topEdge : page.compact ? page.topEdge : page.plan[0].y
+        width: page.cinema ? parent.width : !page.forma ? side.x - 40 :
+               page.mixing ? Math.min(height * 16/9, parent.width - 2*x - page.mixGap - page.mixRail) :
+               page.compact ? page.railX - x - 16 : Math.round(page.plan[0].width)
+        height: page.cinema ? transport.y : !page.forma ? transport.y - y :
+                page.mixing ? transport.y - page.topEdge - 10 : page.compact ? page.rowHeight : page.plan[0].height
         color: "#000000"
         clip: true
 
         MpvPlayer {
             id: player
-            anchors.fill: parent
+            // A new item size allocates a new OpenGL framebuffer. During a
+            // resize, reuse the last one and scale its *picture* uniformly.
+            // The stage clips any excess black bars. The final frame is
+            // rendered at native size, with the same bounds as the guides.
+            property size raster: Qt.size(0, 0)
+            readonly property size viewport: Qt.size(stage.width, stage.height)
+            function fitRaster() { raster = viewport }
+            Component.onCompleted: fitRaster()
+            onViewportChanged: if (page.forma && settleRaster) settleRaster.restart()
+            Timer { id: settleRaster; interval: 100; onTriggered: player.fitRaster() }
+            // Subtract before centering. Rounding the two centers separately
+            // can leave a half-pixel translation on an odd-height Mixer.
+            x: (stage.width - width) / 2
+            y: (stage.height - height) / 2
+            width: page.forma && raster.width > 0 ? raster.width : stage.width
+            height: page.forma && raster.height > 0 ? raster.height : stage.height
+            scale: page.forma && width > 0 && height > 0
+                ? Math.min(stage.width, stage.height * page.displayAspect) / Math.min(width, height * page.displayAspect)
+                : 1
             source: page.unavailable ? "" : page.recording.path
             visible: !page.unavailable
             onLoadedChanged: if (loaded) { seek(page.edit.segments.length ? page.edit.segments[0].start : 0, true) }
@@ -559,11 +797,54 @@ FocusScope {
             font.pixelSize: Theme.body
             lineHeight: 1.3
         }
-        MouseArea { anchors.fill: parent; onClicked: { page.forceActiveFocus(); page.togglePlay() } }
+        FrameGuides {
+            visible: page.guidesVisible
+            aspect: page.displayAspect
+            grid: toolPanel.grid
+            shape: toolPanel.frameShape
+            timecode: toolPanel.timecode
+            position: player.position
+        }
+        // Corner masks leave the native OpenGL image on its own surface.
+        Repeater {
+            model: page.forma && !page.cinema ? 4 : 0
+            Canvas {
+                required property int index
+                width: 18; height: 18
+                x: index % 2 ? stage.width - width : 0
+                y: index >= 2 ? stage.height - height : 0
+                rotation: [0,90,270,180][index]
+                readonly property color backing: Theme.backdropAt((stage.y + y + height/2) / Math.max(1, page.height))
+                onBackingChanged: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.clearRect(0,0,width,height)
+                    ctx.fillStyle = backing
+                    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(18,0)
+                    ctx.arc(18,18,18,-Math.PI/2,-Math.PI,true); ctx.closePath(); ctx.fill()
+                }
+            }
+        }
+        MouseArea { anchors.fill: parent; onClicked: { page.focusEditor(); page.togglePlay() } }
+    }
+
+    Item {
+        id: mixerPanel
+        visible: page.mixerView
+        x: stage.x + stage.width + page.mixGap
+        width: Math.max(0, page.width - page.inset - x)
+        y: stage.y
+        height: stage.height
+        MixerChannels {
+            anchors.fill: parent
+            editor: page
+            panel: exporting
+        }
     }
 
     // The marks of a viewfinder, just outside the picture's corners.
     Item {
+        visible: !page.cinema && !page.formaTransport
         anchors.fill: stage
         anchors.margins: -7
         Brackets {}
@@ -571,26 +852,47 @@ FocusScope {
 
     Item {
         id: transport
-        height: 56
-        anchors.bottom: bottom.top
+        opacity: 0.55 + 0.45 * page.reveal(0, 210)
+        height: page.forma ? (page.cinema ? 60 : 38) : 56
+        anchors.bottom: page.cinema ? parent.bottom : bottom.top
         anchors.left: parent.left
-        anchors.right: side.left
-        anchors.leftMargin: 20
-        anchors.rightMargin: 20
+        anchors.right: page.forma || page.cinema ? parent.right : side.left
+        anchors.leftMargin: page.forma ? page.inset : 20
+        anchors.rightMargin: anchors.leftMargin
+        FormaBar {
+            id: bar
+            visible: page.forma
+            anchors.fill: parent
+            barWidth: page.cinema ? Math.min(510, width - 300) : page.barWidth
+            barX: (width - barWidth) / 2 + (page.cinema ? 0 : 10)
+            barY: (height - 38)/2
+            tracks: page.audioRows.count
+            cinema: page.cinema
+            mixing: page.mixing
+            position: page.previewing ? page.outputTime(player.position) : player.position
+            duration: page.previewing ? page.edit.kept : page.edit.duration
+            onMixer: page.mix()
+        }
         // Three groups: the time, the player's buttons, the editing. As
         // the window gets small they are kept from running into each
         // other: the buttons lose their words, the player's outer buttons
         // go (their keys stay), then the second time, then zooming
         // is left to Ctrl and the wheel. The volume's number is only for
         // wide windows.
-        readonly property bool tight: width < 1470
+        readonly property bool tight: page.forma || width < 1470
         readonly property bool narrow: width < 900
         readonly property bool small: width < 700
+        // At smaller widths the same commands stay available via Ctrl+K.
+        readonly property bool extended: page.forma && bar.barWidth >= 450
+        readonly property real editRoom: width - bar.barX - bar.barWidth
+        readonly property bool trimButtons: !page.forma || editRoom >= 400
+        readonly property bool showZoom: !page.forma || editRoom >= 325
         // How many buttons are on each side of play.
         readonly property int flanks: width >= 1180 ? 3 : width >= 1000 ? 2 : width >= 780 ? 1 : 0
 
         Row {
             id: times
+            visible: !page.forma
             anchors.verticalCenter: parent.verticalCenter
             spacing: 12
             // Where playback is, as a camera burns the time into a picture.
@@ -629,43 +931,71 @@ FocusScope {
         // The player: play in the middle, and on each side of it a frame,
         // a cut, and the start or the end, nearest first. In the middle of
         // the bar while there is room; otherwise between the other two.
+        component TransportButton: IconButton {
+            id: button
+            property bool boxed: page.forma && parent !== playing
+            FormaSkin { active: boxed; kind: "capsule"; z: -1 }
+            externalPaint: face.painted
+            FormaSkin {
+                id: face
+                active: page.formaTransport && button.visible
+                kind: "transport"
+                model: ({icon: button.icon, selected: button.active, entrance: page.entrance})
+                over: button.formaHover ? 1 : 0
+                down: button.formaPressed ? 1 : 0
+            }
+        }
         Row {
             id: playing
-            anchors.verticalCenter: parent.verticalCenter
-            x: Math.round(Math.max(times.width + 12, Math.min((parent.width - width) / 2, editing.x - 12 - width)))
+            y: (page.forma ? bar.barY + 19 : parent.height/2) - height/2
+            x: page.forma ? bar.barX + (bar.barWidth - width)/2 : Math.round(Math.max(times.width + 12, Math.min((parent.width - width) / 2, editing.x - 12 - width)))
             spacing: 4
-            IconButton {
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 3
+                visible: page.forma ? transport.extended : transport.flanks >= 3
                 icon: "restart"
                 active: page.previewing
                 tip: page.edit.changed ? "Play the result from its start (Enter)" : "Play from the start (Enter)"
-                onClicked: { page.forceActiveFocus(); page.playResult() }
+                onClicked: { page.focusEditor(); page.playResult() }
             }
-            IconButton {
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 2
+                visible: page.forma || transport.flanks >= 2
                 icon: "prevCut"
                 tip: "To the cut before (Up)"
-                onClicked: { page.forceActiveFocus(); page.toCut(-1) }
+                onClicked: { page.focusEditor(); page.toCut(-1) }
             }
-            IconButton {
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 1
+                visible: page.forma ? transport.extended : transport.flanks >= 1
                 icon: "left"
                 tip: "A frame back (Left)"
-                onClicked: { page.forceActiveFocus(); player.paused = true; player.step(-1) }
+                onClicked: { page.focusEditor(); player.paused = true; player.step(-1) }
             }
-            Item { width: 2; height: 1; visible: transport.flanks >= 1 }
+            Item { width: 2; height: 1; visible: page.forma ? transport.extended : transport.flanks >= 1 }
             Rectangle {
-                width: 44
-                height: 44
+                width: page.forma ? 34 : 44
+                height: width
+                activeFocusOnTab: page.forma
+                Keys.onReturnPressed: page.togglePlay()
+                Keys.onSpacePressed: page.togglePlay()
+                FocusRing {}
                 radius: Theme.radius
-                color: playArea.containsMouse ? Theme.actionHover : Theme.action
+                color: playPaint.painted ? "transparent" : playArea.containsMouse ? Theme.actionHover : Theme.action
                 Accessible.role: Accessible.Button
                 Accessible.name: player.paused ? "Play" : "Pause"
                 Accessible.onPressAction: page.togglePlay()
+                FormaSkin {
+                    id: playPaint
+                    active: page.formaTransport
+                    kind: "play"
+                    action: true
+                    model: ({playing: !player.paused, entrance: page.entrance})
+                    over: playArea.containsMouse ? 1 : 0
+                    down: playArea.pressed ? 1 : 0
+                }
                 Icon {
+                    visible: !playPaint.painted
                     anchors.centerIn: parent
                     anchors.horizontalCenterOffset: player.paused ? 1 : 0
                     name: player.paused ? "play" : "pause"
@@ -673,34 +1003,45 @@ FocusScope {
                     size: 20
                     color: Theme.actionInk
                 }
-                MouseArea { id: playArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { page.forceActiveFocus(); page.togglePlay() } }
+                MouseArea { id: playArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { page.focusEditor(); page.togglePlay() } }
                 Tip { shown: playArea.containsMouse; text: player.paused ? "Play (Space)" : "Pause (Space)" }
             }
-            Item { width: 2; height: 1; visible: transport.flanks >= 1 }
-            IconButton {
+            Item { width: 2; height: 1; visible: page.forma ? transport.extended : transport.flanks >= 1 }
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 1
+                visible: page.forma ? transport.extended : transport.flanks >= 1
                 icon: "right"
                 tip: "A frame on (Right)"
-                onClicked: { page.forceActiveFocus(); player.paused = true; player.step(1) }
+                onClicked: { page.focusEditor(); player.paused = true; player.step(1) }
             }
-            IconButton {
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 2
+                visible: page.forma || transport.flanks >= 2
                 icon: "nextCut"
                 tip: "To the cut after (Down)"
-                onClicked: { page.forceActiveFocus(); page.toCut(1) }
+                onClicked: { page.focusEditor(); page.toCut(1) }
             }
-            IconButton {
+            TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.flanks >= 3
-                icon: "last"
-                tip: "To the end (End)"
-                onClicked: { page.forceActiveFocus(); player.paused = true; page.go(page.edit.segments[page.edit.segments.length - 1].end - page.frame, true) }
+                visible: page.forma || transport.flanks >= 3
+                readonly property bool compactRestart: page.forma && !transport.extended
+                icon: compactRestart ? "restart" : "last"
+                active: compactRestart && page.previewing
+                tip: compactRestart ? "Play the edit from the start (Enter)" : "To the end (End)"
+                onClicked: { page.focusEditor(); if (compactRestart) { page.playResult(); return } player.paused = true; page.go(page.edit.segments[page.edit.segments.length - 1].end - page.frame, true) }
             }
         }
         Row {
             id: editing
+            Btn {
+                visible: page.cinema
+                anchors.verticalCenter: parent.verticalCenter
+                forma: true
+                text: "Exit cinema"
+                icon: "x"
+                tip: "Restore the editor (C or Esc)"
+                onClicked: page.toggleCinema()
+            }
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: transport.small ? 4 : 8
@@ -708,43 +1049,50 @@ FocusScope {
             // tracks it is done to.
             Row {
                 anchors.verticalCenter: parent.verticalCenter
+                visible: !page.cinema
                 spacing: 2
-                IconButton { icon: "undo"; tip: "Undo (Ctrl+Z)"; enabled: !!page.edit.canUndo || !!page.volumeOwner?.wheelPending; onClicked: { page.forceActiveFocus(); page.undoEdit() } }
-                IconButton { icon: "redo"; tip: "Redo (Ctrl+Shift+Z)"; enabled: !!page.edit.canRedo && !page.holding; onClicked: { page.forceActiveFocus(); page.redoEdit() } }
+                TransportButton { icon: "undo"; tip: "Undo (Ctrl+Z)"; enabled: !!page.edit.canUndo || !!page.volumeOwner?.wheelPending; onClicked: { page.focusEditor(); page.undoEdit() } }
+                TransportButton { icon: "redo"; tip: "Redo (Ctrl+Shift+Z)"; enabled: !!page.edit.canRedo && !page.holding; onClicked: { page.focusEditor(); page.redoEdit() } }
                 Item { width: 6; height: 1 }
-                IconButton { icon: "startHere"; tip: "The part starts at the playhead (Q)"; onClicked: { page.forceActiveFocus(); page.trimHere(true) } }
-                IconButton { icon: "endHere"; tip: "The part ends at the playhead (W)"; onClicked: { page.forceActiveFocus(); page.trimHere(false) } }
+                TransportButton { visible: transport.trimButtons; icon: "startHere"; tip: "The part starts at the playhead (Q)"; onClicked: { page.focusEditor(); page.trimHere(true) } }
+                TransportButton { visible: transport.trimButtons; icon: "endHere"; tip: "The part ends at the playhead (W)"; onClicked: { page.focusEditor(); page.trimHere(false) } }
             }
             Btn {
+                forma: page.formaTransport
                 anchors.verticalCenter: parent.verticalCenter
+                visible: !page.cinema
                 icon: "split"
                 text: transport.tight ? "" : "Split"
                 tip: "Split at the playhead (S)"
-                onClicked: { page.forceActiveFocus(); page.splitHere() }
+                onClicked: { page.focusEditor(); page.splitHere() }
             }
             Btn {
+                forma: page.formaTransport
                 anchors.verticalCenter: parent.verticalCenter
+                destructive: page.formaTransport
+                visible: !page.cinema
                 icon: "trash"
                 text: transport.tight ? "" : "Remove part"
                 tip: "Remove the part chosen, or the one the playhead is in (Delete)"
                 enabled: page.edit.segments.length > 1
-                onClicked: { page.forceActiveFocus(); page.removeSelected() }
+                onClicked: { page.focusEditor(); page.removeSelected() }
             }
             // Zooming the timeline under this bar.
             Row {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: !transport.small
+                visible: !page.cinema && !transport.small
                 spacing: 2
                 Item { width: 6; height: 1 }
-                IconButton {
+                TransportButton {
                     icon: "minus"
                     tip: "Zoom the timeline out"
                     enabled: timeline.zoom > 1
-                    onClicked: { page.forceActiveFocus(); timeline.zoomTo(timeline.zoom / 1.6, timeline.cx(timeline.position) - timeline.scroll) }
+                    onClicked: { page.focusEditor(); timeline.zoomTo(timeline.zoom / 1.6, timeline.cx(timeline.position) - timeline.scroll) }
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 30
+                    visible: transport.showZoom
+                    width: page.forma ? 36 : 30
                     horizontalAlignment: Text.AlignHCenter
                     text: "\u00d7" + (timeline.zoom >= 10 ? Math.round(timeline.zoom) : timeline.zoom.toFixed(1))
                     color: timeline.zoom > 1.01 ? Theme.textDim : Theme.textFaint
@@ -752,17 +1100,19 @@ FocusScope {
                     font.pixelSize: 11
                     font.features: { "tnum": 1 }
                 }
-                IconButton {
+                TransportButton {
                     icon: "plus"
                     tip: "Zoom the timeline in (Ctrl + wheel)"
                     enabled: timeline.zoom < timeline.maxZoom
-                    onClicked: { page.forceActiveFocus(); timeline.zoomTo(timeline.zoom * 1.6, timeline.cx(timeline.position) - timeline.scroll) }
+                    onClicked: { page.focusEditor(); timeline.zoomTo(timeline.zoom * 1.6, timeline.cx(timeline.position) - timeline.scroll) }
                 }
             }
-            Item { width: transport.small ? 2 : 8; height: 1 }
-            Icon { anchors.verticalCenter: parent.verticalCenter; name: "volume"; size: 16; color: Theme.textFaint }
+            Item { visible: !page.forma; width: transport.small ? 2 : 8; height: 1 }
+            Icon { visible: !page.forma; anchors.verticalCenter: parent.verticalCenter; name: "volume"; pixel: page.formaTransport; size: 16; color: Theme.textFaint }
             Slider {
                 id: listening
+                visible: !page.forma
+                shell: page.formaTransport
                 anchors.verticalCenter: parent.verticalCenter
                 width: transport.width >= 1560 ? 90 : 64
                 value: player.volume
@@ -775,7 +1125,7 @@ FocusScope {
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: transport.width >= 1560
+                visible: !page.forma && transport.width >= 1560
                 width: 34
                 horizontalAlignment: Text.AlignRight
                 text: Math.round(player.volume * 100) + "%"
@@ -789,25 +1139,56 @@ FocusScope {
 
     Rectangle {
         id: bottom
+        opacity: 0.42 + 0.58 * page.reveal(40, 260)
+        visible: !page.cinema
         anchors.bottom: parent.bottom
         anchors.left: parent.left
-        anchors.right: side.left
-        height: Math.min(timeline.implicitHeight + 24, page.height - 272)
+        anchors.right: page.forma ? parent.right : side.left
+        height: page.forma ? (page.mixing ? page.mixerHeight : page.dock) - 38 : page.canExpand && !page.expandedTracks ? page.compactTracks : page.originalTracks
         color: Theme.bg
-        Rectangle { width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
+        Rectangle { visible: !page.forma; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
 
         Flickable {
             id: timelineView
+            readonly property bool mixer: page.forma || Qt.application.arguments.includes("--forma-mixer")
+            function revealChannel() {
+                if (!visible || !page.Window.window) { return }
+                const item = page.Window.window.activeFocusItem
+                for (let i = 0; i < page.audioRows.count; ++i) {
+                    const row = page.audioRows.itemAt(i)
+                    if (!row || (item !== row.volumeSlider && item !== row.muteButton && item !== row.soloButton)) { continue }
+                    const top = row.mapToItem(contentItem, 0, 0).y
+                    const target = Math.min(top - 5, Math.max(contentY, top + row.height + 5 - height))
+                    contentY = Math.max(0, Math.min(target, contentHeight - height))
+                    return
+                }
+            }
+            onHeightChanged: if (mixer) { Qt.callLater(revealChannel) }
+            Timer {
+                interval: 350
+                running: timelineView.mixer && Qt.application.arguments.includes("--forma-demo")
+                    && Qt.application.arguments.includes("--forma-bottom")
+                onTriggered: {
+                    if (page.audioRows.count) {
+                        page.audioRows.itemAt(page.audioRows.count - 1).volumeSlider.forceActiveFocus(Qt.TabFocusReason)
+                    }
+                }
+            }
             anchors.fill: parent
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            contentHeight: timeline.implicitHeight + 24
+            // Avoid a sliver of the next row below the three-lane editor.
+            // The complete set remains reachable by scrolling and in Mixer.
+            anchors.bottomMargin: page.forma && !page.mixing && page.audioRows.count > 3
+                ? Math.max(0, bottom.height - timeline.threeLaneHeight - 1) : 0
+            contentHeight: timeline.implicitHeight + (page.forma ? 0 : 24)
             Connections {
                 target: page.Window.window
                 function onActiveFocusItemChanged() {
                     const item = page.Window.window.activeFocusItem
                     for (let p = item; p; p = p.parent) {
                         if (p !== timeline) { continue }
+                        if (timelineView.mixer) { Qt.callLater(timelineView.revealChannel) }
                         const top = item.mapToItem(timelineView.contentItem, 0, 0).y
                         timelineView.contentY = Math.max(0, Math.min(top, Math.max(timelineView.contentY, top + item.height + 8 - timelineView.height)))
                         return
@@ -815,37 +1196,43 @@ FocusScope {
                 }
             }
             Timeline {
-            id: timeline
-            verticalOverflow: timelineView.contentHeight > timelineView.height
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 20
-            anchors.rightMargin: 20
-            anchors.topMargin: 12
-            height: implicitHeight
-            entry: page.recording
-            edit: page.edit
-            position: player.position
-            onScrubbed: (t, exact) => {
-                page.forceActiveFocus()
-                page.scrubbing = !exact
-                page.previewing = false
-                page.go(t, exact)
-            }
-            onHandleGrabbed: page.edgeGrab()
-            onHandleMoved: (index, start, t) => page.edgeMove(index, start, t)
-            onHandleReleased: page.edgeRelease()
-            onVolumeGrabbed: owner => page.volumeGrab(owner)
-            onVolumeMoved: (owner, track, volume) => page.volumeMove(track, volume, owner)
-            onVolumeReleased: owner => page.volumeRelease(owner)
-            onMuteToggled: track => page.toggleMute(track)
-            // The keyboard stays on the sync while its keys move it.
-            onSyncMoved: ms => { if (!timeline.syncFocused) { page.forceActiveFocus() } page.syncMove(ms) }
+                id: timeline
+                filmAspect: page.displayAspect
+                mixerLane: page.mixerLane
+                mixing: page.mixing
+                solo: page.solo
+                onSoloRequested: index => page.audition(index)
+                onMixerRequested: page.mix()
+                verticalOverflow: timelineView.contentHeight > timelineView.height
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: page.forma ? page.inset : 20
+                anchors.rightMargin: page.forma ? page.inset + 10 : 20
+                anchors.topMargin: page.forma ? 1 : 12
+                height: implicitHeight
+                entry: page.recording
+                edit: page.edit
+                position: player.position
+                onScrubbed: (t, exact) => {
+                    page.focusEditor()
+                    page.scrubbing = !exact
+                    page.previewing = false
+                    page.go(t, exact)
+                }
+                onHandleGrabbed: page.edgeGrab()
+                onHandleMoved: (index, start, t) => page.edgeMove(index, start, t)
+                onHandleReleased: page.edgeRelease()
+                onVolumeGrabbed: owner => page.volumeGrab(owner)
+                onVolumeMoved: (owner, track, volume) => page.volumeMove(track, volume, owner)
+                onVolumeReleased: owner => page.volumeRelease(owner)
+                onMuteToggled: track => page.toggleMute(track)
+                // The keyboard stays on the sync while its keys move it.
+                onSyncMoved: ms => { if (!timeline.syncFocused) { page.focusEditor() } page.syncMove(ms) }
             }
         }
         Rectangle {
-            visible: timelineView.visibleArea.heightRatio < 1
+            visible: (!page.forma || page.mixing || timelineView.moving) && timelineView.visibleArea.heightRatio < 1
             color: Theme.textDim
             width: 4
             height: timelineView.visibleArea.heightRatio * parent.height
@@ -859,31 +1246,42 @@ FocusScope {
     // and the library's others.
     Item {
         id: side
-        // A wide window has width the picture cannot use: some goes here.
-        // One width or the other, never in between: while the window is
-        // being sized only the picture's side gives, and what is in this
-        // column is not laid out again at every step.
-        width: page.width >= 2000 ? 440 : 340
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.right: parent.right
-        Rectangle { width: 1; height: parent.height; color: Theme.line; opacity: 0.6 }
+        opacity: page.tracksOnly ? 1 : 0.4 + 0.6 * page.reveal(78, 280)
+        visible: !page.cinema && !page.mixing
+        width: page.forma ? page.rail : page.width >= 2000 ? 440 : 340
+        x: page.forma ? page.railX : parent.width - width
+        y: page.forma ? page.topEdge : 0
+        height: page.forma ? page.rowHeight : parent.height
+        Rectangle { visible: !page.forma; width: 1; height: parent.height; color: Theme.line; opacity: 0.6 }
+        FormaExportDock {
+            id: exportButton
+            visible: page.forma
+            anchors.bottom: parent.bottom
+            width: parent.width
+            compact: page.compact || side.height < 410
+            panel: exporting
+            onRequested: page.showExport()
+        }
         ExportPanel {
             id: exporting
+            parent: page.forma ? exportHost : side
             width: parent.width
             revision: page.revision
             clipId: page.recording.id
             edit: page.edit
-            blocked: page.holding || page.unavailable
+            blocked: page.holding || page.unavailable || page.scrubbing
             title: page.title
             onRenamed: name => page.rename(name)
-            onEntered: page.forceActiveFocus()
+            onEntered: page.forma ? exporting.focusOptions() : page.focusEditor()
             onSay: message => page.say(message)
         }
         ToolPanel {
             id: toolPanel
-            anchors.top: exporting.bottom
-            anchors.bottom: parent.bottom
+            unavailable: page.unavailable
+            peak: page.peak
+            anchors.top: page.forma ? parent.top : exporting.bottom
+            anchors.bottom: page.forma ? exportButton.top : parent.bottom
+            anchors.bottomMargin: page.forma ? 12 : 0
             width: parent.width
             entry: page.recording
             currentTitle: page.title
@@ -892,6 +1290,59 @@ FocusScope {
             onCopyOriginal: page.copySource()
             onFrameWanted: page.saveFrame()
             onSay: message => page.say(message)
+        }
+    }
+
+    EditorCommands {
+        id: commands
+        editor: page
+        onClosed: page.focusEditor()
+    }
+
+    Sheet {
+        id: exportSheet
+        title: "Export settings"
+        cue: ""
+        panelWidth: 492
+        Item { id: exportHost; width: parent.width; height: exporting.height }
+        actions: Btn { x: exporting.contentInset; forma: page.forma; text: "Close"; onClicked: exportSheet.close() }
+        onClosed: page.focusEditor()
+    }
+    Item {
+        id: peek
+        visible: !page.cinema && timeline.peek && !timeline.grabbing
+        z: 2
+        width: 132
+        height: 98
+        x: Math.max(8, Math.min((page.forma ? page.width : side.x) - width - 8,
+             timeline.x + timeline.gutter + timeline.probeX - width/2))
+        y: transport.y - height - 6
+        readonly property real at: timeline.timeAt(timeline.probeX)
+        FormaSkin {
+            active: peek.visible
+            kind: "preview"
+            model: ({label: Theme.timecode(peek.at)})
+        }
+        Item {
+            x: 4; y: 4; width: 124; height: 69
+            clip: true
+            FilmFrame {
+                id: sample
+                anchors.fill: parent
+                fit: true
+                aspect: page.displayAspect
+                count: Math.max(1, timeline.filmCount)
+                file: peek.visible ? timeline.film : ""
+                cell: Math.min(count - 1, Math.floor(count * peek.at / timeline.duration))
+            }
+            Text {
+                visible: !sample.ready
+                anchors.centerIn: parent
+                text: "Preview"
+                color: Theme.textDim
+                font.family: Theme.family
+                font.pixelSize: Theme.small
+            }
         }
     }
 }

@@ -5,6 +5,42 @@ import Zenith
 // that are kept, and where playback is. Times are seconds of the clip.
 Item {
     id: timeline
+    readonly property bool forma: Theme.editorOptIn || Qt.application.arguments.includes("--forma-transport")
+    readonly property bool demoPeek: forma && Qt.application.arguments.includes("--forma-demo")
+        && Qt.application.arguments.includes("--forma-peek")
+    // A layout change can move the strip underneath a stationary pointer.
+    // Only physical movement in window coordinates should reveal it again.
+    property bool peekSuppressed: false
+    function dismissPeek() { peekSuppressed = true }
+    readonly property bool peek: forma && (demoPeek || scrubArea.pressed || (!peekSuppressed && !scrubArea.justSought && scrubArea.containsMouse && scrubArea.mouseY < 22 + filmHeight))
+    readonly property real probeX: demoPeek ? span * 0.62 : Math.max(0, Math.min(span, scrubArea.mouseX))
+    property int filmCount: 0
+    property real filmAspect: 16/9
+    property int traceId: 0
+    property var trace: null
+    function traceEdit(before, after) {
+        if (!forma || Qt.application.arguments.includes("--forma-still")) { return }
+        // The longer list either introduces a split, or contains a whole
+        // section absent from the shorter one. Compare in source seconds.
+        if (Math.abs(before.length - after.length) !== 1) { return }
+        const growing = before.length < after.length
+        const shortList = growing ? before : after
+        const longList = growing ? after : before
+        let i = 0
+        while (i < shortList.length && longList[i].start === shortList[i].start &&
+            longList[i].end === shortList[i].end) { ++i }
+        const part = longList[i]
+        const split = i < shortList.length && shortList[i].start === part.start &&
+            shortList[i].end > part.end
+        trace = {id: ++traceId, begin: split ? part.end : part.start,
+            end: part.end, restoring: growing !== split}
+        clearTrace.restart()
+    }
+    Timer { id: clearTrace; interval: 460; onTriggered: timeline.trace = null }
+    property bool mixing: false
+    signal mixerRequested()
+    property int solo: -1
+    signal soloRequested(int index)
     property bool verticalOverflow: false
     required property var entry
     // The editor's state: {duration, segments, gains}.
@@ -35,9 +71,10 @@ Item {
     // The keyboard is on the sync: it stays there while its keys move it.
     readonly property bool syncFocused: syncValue.activeFocus
 
-    readonly property int gutter: 168
-    readonly property int filmHeight: 56
-    readonly property int trackHeight: 40
+    readonly property int gutter: Theme.editorOptIn ? 210 : 168
+    readonly property int filmHeight: Theme.editorOptIn && !mixing ? 44 : Theme.editorOptIn ? 50 : 56
+    property int mixerLane: 37
+    readonly property int trackHeight: mixing ? mixerLane : Theme.editorOptIn ? 37 : 40
     // The part of the width that shows time, and how far it is zoomed in:
     // at 1 the whole clip fits, and `scroll` is how far the view has moved.
     readonly property real span: Math.max(1, width - gutter)
@@ -70,6 +107,7 @@ Item {
     property var waves: []
     property string waveKey: ""
 
+    readonly property int threeLaneHeight: 22 + filmHeight + 8 + 3 * (trackHeight + 6)
     implicitHeight: 22 + filmHeight + 8 + entry.tracks.length * (trackHeight + 6)
 
     // A time as a distance along the zoomed content, and back from a
@@ -98,7 +136,7 @@ Item {
     // the one already there stays until the new one is made.
     function wantFilm() {
         const cached = Media.filmstrip(entry.path, entry.seconds, tiles)
-        if (cached !== "") { film = cached }
+        if (cached !== "") { filmCount = tiles; film = cached }
     }
     function load() {
         wantFilm()
@@ -119,7 +157,7 @@ Item {
     Connections {
         target: Media
         function onFilmstripReady(path, count, file) {
-            if (path === timeline.entry.path && count === timeline.tiles) { timeline.film = file }
+            if (path === timeline.entry.path && count === timeline.tiles) { timeline.filmCount = count; timeline.film = file }
         }
         function onWaveformsReady(key, buckets, peaks) {
             if (key === timeline.waveKey && buckets === timeline.buckets) {
@@ -134,7 +172,23 @@ Item {
         y: 22
         width: timeline.gutter
         height: timeline.filmHeight
+        Text {
+            visible: Theme.editorOptIn && !timeline.mixing && timeline.verticalOverflow
+            x: 4; height: 24
+            text: "Audio   " + Math.min(3, timeline.entry.tracks.length) + " / " + timeline.entry.tracks.length + "   ›"
+            color: more.containsMouse ? Theme.accent : Theme.textDim
+            font.family: Theme.family; font.weight: Font.DemiBold; font.pixelSize: 13
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: "Open all audio tracks"
+            Accessible.onPressAction: timeline.mixerRequested()
+            Keys.onReturnPressed: timeline.mixerRequested()
+            Keys.onSpacePressed: timeline.mixerRequested()
+            MouseArea { id: more; anchors.fill: parent; cursorShape: Qt.PointingHandCursor; hoverEnabled: true; onClicked: timeline.mixerRequested() }
+            FocusRing {}
+        }
         Row {
+            anchors.verticalCenterOffset: Theme.editorOptIn && !timeline.mixing && timeline.verticalOverflow ? 9 : 0
             x: 4
             anchors.verticalCenter: parent.verticalCenter
             height: 26
@@ -154,6 +208,7 @@ Item {
                 implicitHeight: 26
                 iconSize: 14
                 icon: "minus"
+                shell: (Theme.editorOptIn || Qt.application.arguments.includes("--forma-mixer"))
                 tip: "Sound 100 ms earlier"
                 enabled: timeline.sync > -timeline.syncMost
                 onClicked: timeline.syncBy(-100)
@@ -212,6 +267,7 @@ Item {
                 implicitHeight: 26
                 iconSize: 14
                 icon: "plus"
+                shell: (Theme.editorOptIn || Qt.application.arguments.includes("--forma-mixer"))
                 tip: "Sound 100 ms later"
                 enabled: timeline.sync < timeline.syncMost
                 onClicked: timeline.syncBy(100)
@@ -232,14 +288,38 @@ Item {
                 id: row
                 readonly property alias volumeSlider: level
                 readonly property alias muteButton: mute
+                readonly property alias soloButton: soloButton
+                readonly property int soloSpace: Theme.editorOptIn ? 38 : 0
                 required property int index
                 required property string modelData
                 readonly property var gain: timeline.edit.gains[index] || { volume: 1, muted: false }
                 width: labels.width
                 height: timeline.trackHeight
+                readonly property bool useForma: formaPaint.status === Loader.Ready
+                Loader {
+                    id: formaPaint
+                    anchors.fill: parent
+                    anchors.rightMargin: row.soloSpace
+                    active: (Theme.editorOptIn || Qt.application.arguments.includes("--forma-mixer")) ||
+                            (row.index === 0 && Qt.application.arguments.includes("--forma-track"))
+                    sourceComponent: Component {
+                        FormaTrack {
+                            state: ({
+                                reduced: Qt.application.arguments.includes("--forma-still"),
+                                name: row.modelData, volume: row.gain.volume, muted: row.gain.muted,
+                                hover: level.formaHover ? 2 : mute.formaHover ? 1 : 0,
+                                down: level.formaPressed ? 2 : mute.formaPressed ? 1 : 0,
+                                bg: Theme.bg, text: Theme.text, dim: Theme.textDim, line: Theme.textFaint,
+                                face: Theme.hover, action: Theme.action,
+                                record: Theme.onWindow(Theme.record)
+                            })
+                        }
+                    }
+                }
 
                 IconButton {
                     id: mute
+                    externalPaint: row.useForma
                     anchors.verticalCenter: parent.verticalCenter
                     implicitWidth: 28
                     implicitHeight: 28
@@ -249,15 +329,29 @@ Item {
                     tip: (row.gain.muted ? "Unmute " : "Mute ") + row.modelData
                     onClicked: timeline.muteToggled(row.index)
                 }
+                IconButton {
+                    id: soloButton
+                    visible: Theme.editorOptIn
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 30; height: 30
+                    shell: visible
+                    icon: "solo"
+                    active: timeline.solo === row.index
+                    tip: (active ? "Stop soloing " : "Solo ") + row.modelData + " (monitor only)"
+                    onClicked: timeline.soloRequested(row.index)
+                }
                 Column {
                     anchors.left: mute.right
                     anchors.leftMargin: 6
                     anchors.verticalCenter: parent.verticalCenter
-                    width: timeline.gutter - 28 - 6 - 16
+                    width: timeline.gutter - 28 - 6 - 16 - row.soloSpace
                     spacing: 1
                     Item {
                         width: parent.width
                         height: trackName.implicitHeight
+                        opacity: row.useForma ? 0 : 1
                         Text {
                             id: trackName
                             width: parent.width - percent.width - 6
@@ -282,6 +376,7 @@ Item {
                     }
                     Slider {
                         id: level
+                        externalPaint: row.useForma
                         width: parent.width
                         implicitHeight: 14
                         from: 0
@@ -315,10 +410,22 @@ Item {
         // the clip, the wheel to scroll, Ctrl and the wheel to zoom.
         MouseArea {
             id: scrubArea
+            hoverEnabled: timeline.forma
             anchors.fill: parent
             onPressed: mouse => timeline.scrubbed(timeline.timeAt(mouse.x), false)
-            onPositionChanged: mouse => { if (pressed) { timeline.scrubbed(timeline.timeAt(mouse.x), false) } }
-            onReleased: mouse => timeline.scrubbed(timeline.timeAt(mouse.x), true)
+            // The filmstrip is sampled. After a seek let the actual player
+            // frame stand alone until the pointer moves again.
+            property bool justSought: false
+            onExited: justSought = false
+            onPositionChanged: mouse => {
+                justSought = false
+                if (pressed) timeline.scrubbed(timeline.timeAt(mouse.x), false)
+            }
+            onCanceled: timeline.scrubbed(timeline.timeAt(mouseX), true)
+            onReleased: mouse => {
+                justSought = true
+                timeline.scrubbed(timeline.timeAt(mouse.x), true)
+            }
             onDoubleClicked: mouse => {
                 const at = timeline.timeAt(mouse.x)
                 timeline.selected = timeline.edit.segments.findIndex(s => at >= s.start && at < s.end)
@@ -385,9 +492,35 @@ Item {
                 radius: Theme.radius
                 color: Theme.surface
                 clip: true
+                Repeater {
+                    id: filmSlots
+                    readonly property int slots: Math.max(1, Math.round(timeline.content / (timeline.filmHeight * 16/9)))
+                    readonly property real step: timeline.content / slots
+                    readonly property int first: Math.floor(timeline.scroll / step)
+                    readonly property int needed: timeline.forma && timeline.filmCount > 0
+                        ? Math.min(slots - first, Math.ceil(timeline.span / step) + 1) : 0
+                    // Replacing an integer Repeater model recreates every
+                    // image. Grow in small blocks and reuse the visible
+                    // slots when the window shrinks or scrolls.
+                    property int capacity
+                    onNeededChanged: if (needed > capacity) capacity = 8 * Math.ceil(needed / 8)
+                    model: capacity
+                    delegate: FilmFrame {
+                        required property int index
+                        visible: index < filmSlots.needed
+                        readonly property int slot: visible ? filmSlots.first + index : 0
+                        x: Math.round(slot * filmSlots.step)
+                        width: Math.round((slot + 1) * filmSlots.step) - x
+                        height: timeline.filmHeight
+                        aspect: timeline.filmAspect
+                        file: timeline.film
+                        count: timeline.filmCount
+                        cell: Math.floor((slot + 0.5) * count / filmSlots.slots)
+                    }
+                }
                 Image {
                     anchors.fill: parent
-                    source: Library.fileUrl(timeline.film)
+                    source: timeline.forma ? "" : Library.fileUrl(timeline.film)
                     // The longest strip is 120 frames of 160 across: wider
                     // than many graphics cards take a picture (16384). Read
                     // no wider than they do, its frames are still taller
@@ -427,7 +560,8 @@ Item {
                             offset: timeline.scroll - timeline.cx(timeline.sync / 1000)
                             peaks: timeline.waves[lane.index] || []
                             gain: lane.gain.muted ? 0.15 : lane.gain.volume
-                            tint: lane.gain.muted ? Theme.line : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
+                            opacity: timeline.solo < 0 || timeline.solo === lane.index ? 1 : 0.36
+                            tint: lane.gain.muted ? Theme.line : Theme.editorOptIn ? Theme.accent : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
                         }
                     }
                 }
@@ -472,7 +606,7 @@ Item {
                         anchors.fill: parent
                         radius: Theme.radius
                         color: "transparent"
-                        border.width: 2
+                        border.width: Theme.editorOptIn && !piece.chosen ? 0 : 2
                         border.color: piece.chosen ? Theme.text : Theme.accent
                     }
                     Repeater {
@@ -482,11 +616,22 @@ Item {
                             required property bool modelData
                             x: modelData ? (piece.narrow ? -width : 0) : (piece.narrow ? piece.width : piece.width - width)
                             width: 10
-                            height: piece.height
+                            height: Theme.editorOptIn ? timeline.filmHeight + 4 : piece.height
                             radius: 2
                             // To be taken hold of, so in the colour of things to do.
-                            color: grip.pressed || grip.containsMouse ? Theme.actionHover : Theme.action
-                            Rectangle { anchors.centerIn: parent; width: 2; height: 18; radius: 1; color: Theme.actionInk; opacity: 0.7 }
+                            color: gripPaint.painted ? "transparent" : grip.pressed || grip.containsMouse ? Theme.actionHover : Theme.action
+                            FormaSkin {
+                                id: gripPaint
+                                active: timeline.forma && (grip.pressed || (piece.x + handle.x >= timeline.scroll - 16
+                                        && piece.x + handle.x <= timeline.scroll + timeline.span + 16))
+                                kind: "grip"
+                                action: true
+                                anchors.leftMargin: -2
+                                anchors.rightMargin: -2
+                                over: grip.containsMouse ? 1 : 0
+                                down: grip.pressed ? 1 : 0
+                            }
+                            Rectangle { visible: !gripPaint.painted; anchors.centerIn: parent; width: 2; height: 18; radius: 1; color: Theme.actionInk; opacity: 0.7 }
                             MouseArea {
                                 id: grip
                                 anchors.fill: parent
@@ -524,6 +669,15 @@ Item {
                 }
             }
 
+            Rectangle {
+                visible: timeline.peek && !timeline.grabbing
+                x: timeline.probeX + timeline.scroll - 0.5
+                y: ruler.height
+                width: 1
+                height: strip.height - y
+                color: Theme.accentWords
+                opacity: 0.85
+            }
             // Where playback is.
             Item {
                 x: timeline.cx(timeline.position) - 1
@@ -531,8 +685,26 @@ Item {
                 width: 2
                 height: strip.height - 14
                 Rectangle { anchors.fill: parent; color: Theme.text }
-                Rectangle { width: 12; height: 12; radius: 3; x: -5; y: -4; rotation: 45; color: Theme.text }
+                Rectangle { width: 12; height: 12; radius: 3; x: -5; y: -4; rotation: timeline.forma ? 0 : 45; color: Theme.text }
             }
+        }
+    }
+
+    // Keep the temporary surface bounded even on a very long zoomed clip.
+    Item {
+        id: pulse
+        x: timeline.gutter + origin
+        width: Math.max(0, Math.min(timeline.span, end + 24) - origin)
+        height: timeline.height
+        readonly property real begin: timeline.trace ? timeline.cx(timeline.trace.begin) - timeline.scroll : 0
+        readonly property real end: timeline.trace ? timeline.cx(timeline.trace.end) - timeline.scroll : 0
+        readonly property real origin: Math.max(0, begin - 24)
+        FormaSkin {
+            active: timeline.trace !== null && pulse.width > 0
+            kind: "trace"
+            model: ({id: timeline.trace?.id, start: pulse.begin - pulse.origin, stop: pulse.end - pulse.origin,
+                     restoring: timeline.trace?.restoring, film: timeline.filmHeight, track: timeline.trackHeight,
+                     lanes: timeline.entry.tracks.length})
         }
     }
 

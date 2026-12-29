@@ -30,6 +30,42 @@ fn sample(dir: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn fractional_frame_cuts_exclude_the_next_picture_in_both_export_modes() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("frames.mp4");
+    // Microsecond timestamps as in the recorder's MP4s. Only the kept
+    // frames are white, so a correct duration alone cannot hide a bad cut.
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=2"])
+        .args(["-vf", "drawbox=color=white:t=fill:enable='lt(n,32)+between(n,37,52)'"])
+        .args(["-c:v", "libx264", "-video_track_timescale", "1000000"])
+        .arg(&input).status().unwrap();
+    assert!(status.success());
+    let mut edit = Edit::new(2.0, 0);
+    // position + one nominal frame may be a few microseconds off the
+    // timestamp of the following frame.
+    edit.split(32.0 / 30.0 + 0.000006);
+    edit.split(37.0 / 30.0 + 0.000006);
+    edit.remove(1);
+    edit.trim_end(53.0 / 30.0);
+    let source = Source { width: 320, height: 180, fps: 30.0, seconds: edit.kept(), has_audio: false };
+    let fit = plan(source, Preset::Discord).unwrap();
+    for (name, picture) in [("full.mp4", Picture::Full), ("share.mp4", Picture::Fit(fit))] {
+        let output = dir.path().join(name);
+        let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture, sound: Sound::Mixed };
+        run(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
+        let frames = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&output)
+            .args(["-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]).output().unwrap();
+        assert!(frames.status.success());
+        assert_eq!(frames.stdout.len(), 48, "{picture:?} {:?}", frames.stdout);
+        assert!(frames.stdout.iter().all(|v| *v > 230), "{picture:?} {:?}", frames.stdout);
+    }
+}
+
+#[test]
 fn an_edited_clip_is_exported_under_the_limit() {
     if !have_ffmpeg() {
         eprintln!("skipped: no ffmpeg");
@@ -193,6 +229,33 @@ fn a_cancelled_or_failed_export_leaves_nothing() {
 }
 
 #[test]
+fn library_thumbnail_skips_a_fade_but_frame_extraction_stays_exact() {
+    if !have_ffmpeg() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("fade.mp4");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=10:d=3"])
+        .args(["-vf", "drawbox=color=white:t=fill:enable='gte(t,1.5)'", "-c:v", "libx264"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let cache = zenith_core::media::Cache::new(dir.path().join("cache"));
+    let card = cache.thumbnail(&input, 3.0).unwrap();
+    let exact = dir.path().join("exact.jpg");
+    zenith_core::media::thumbnail(&input, 1.0, 640, &exact).unwrap();
+    let brightness = |path: &Path| {
+        let frame = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path)
+            .args(["-vf", "scale=1:1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+            .output().unwrap();
+        assert!(frame.status.success());
+        frame.stdout[0]
+    };
+    assert!(brightness(&card) > 200);
+    assert!(brightness(&exact) < 30);
+}
+
+#[test]
 fn a_clip_gets_its_pictures_and_waveforms() {
     use zenith_core::media::Cache;
     if !have_ffmpeg() {
@@ -210,12 +273,52 @@ fn a_clip_gets_its_pictures_and_waveforms() {
     let strip = cache.filmstrip(&input, 12.0, 8).unwrap();
     assert_eq!(probe_image(&strip), (160 * 8, 90));
 
+    // The sample has one keyframe per second. Inspect the final half-second
+    // after the last keyframe at a closer zoom.
+    let zoomed = cache.filmstrip(&input, 12.0, 24).unwrap();
+    let last = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(zoomed)
+        .args(["-vf", "crop=160:90:iw-160:0", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(last.status.success() && last.stdout.iter().any(|&pixel| pixel > 100), "empty filmstrip tail");
+
     let wave = cache.waveform(&input, 1, 50).unwrap();
     assert_eq!(wave.len(), 50);
     assert!(wave.iter().all(|p| (0.05..=1.0).contains(p)), "a steady tone: {wave:?}");
     assert_eq!(cache.waveform(&input, 1, 50).unwrap(), wave);
     assert!(cache.waveform(&input, 9, 50).is_err(), "there is no tenth track");
     assert!(cache.thumbnail(&dir.path().join("missing.mp4"), 1.0).is_err());
+}
+
+#[test]
+fn card_previews_keep_still_detail_and_do_not_replace_timeline_strips() {
+    use zenith_core::media::Cache;
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path().join("cache"));
+    let input = dir.path().join("clip.mp4");
+    let mut previous = None;
+    for (size, expected) in [("1280x720", (4 * 640, 3 * 360)), ("720x1280", (4 * 360, 3 * 640))] {
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=10")])
+            .args(["-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-g", "4"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let timeline = cache.filmstrip(&input, 2.0, 12).unwrap();
+        let preview = cache.card_preview(&input, 2.0).unwrap();
+        assert_ne!(preview, timeline);
+        assert_eq!(probe_image(&timeline).0, 12 * 160);
+        assert_eq!(probe_image(&preview), expected);
+        assert_eq!(cache.card_preview(&input, 2.0).unwrap(), preview);
+        assert_ne!(previous.as_ref(), Some(&preview), "replacing a clip must invalidate its cached sheet");
+        previous = Some(preview);
+    }
 }
 
 fn probe_image(file: &Path) -> (u32, u32) {

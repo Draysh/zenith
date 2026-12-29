@@ -11,12 +11,19 @@ Column {
     property bool troubleOnly: false
     readonly property var shown: troubleOnly ? report.checks.filter(c => c.level === "problem") : report.checks
     signal say(string message)
-    function refresh() { Settings.doctorStart() }
+    property bool busy: false
+    function refresh() {
+        busy = true
+        Settings.doctorStart()
+    }
     // Started, the recorder takes a moment to answer: asked again after it.
     Timer { id: again; interval: 1500; onTriggered: list.refresh() }
     Connections {
         target: Settings
-        function onDoctorReady(report) { list.report = JSON.parse(report) }
+        function onDoctorReady(report) {
+            list.busy = false
+            list.report = JSON.parse(report)
+        }
     }
     Component.onCompleted: refresh()
     width: parent ? parent.width : 0
@@ -39,13 +46,15 @@ Column {
                 y: 15
                 width: 22
                 height: 22
-                radius: Theme.radius
-                color: row.modelData.level === "ok" ? "#266FE08A" : row.modelData.level === "warning" ? "#33FFB454" : "#33FF5A3C"
+                radius: Theme.liquid ? width/2 : Theme.radius
+                readonly property color ink: row.modelData.level === "ok" ? Theme.goodWords : row.modelData.level === "warning" ? Theme.warnWords : Theme.record
+                color: Theme.liquid ? Qt.rgba(ink.r, ink.g, ink.b, 0.13) : row.modelData.level === "ok" ? "#266FE08A" : row.modelData.level === "warning" ? "#33FFB454" : "#33FF5A3C"
                 Icon {
+                    pixel: Theme.liquid
                     anchors.centerIn: parent
-                    size: 13
-                    name: row.modelData.level === "ok" ? "check" : row.modelData.level === "warning" ? "minus" : "x"
-                    color: row.modelData.level === "ok" ? Theme.goodWords : row.modelData.level === "warning" ? Theme.warnWords : Theme.record
+                    size: Theme.liquid ? 16 : 13
+                    name: Theme.liquid && row.modelData.level !== "ok" ? "warning" : row.modelData.level === "ok" ? "check" : row.modelData.level === "warning" ? "minus" : "x"
+                    color: mark.ink
                 }
             }
             Column {

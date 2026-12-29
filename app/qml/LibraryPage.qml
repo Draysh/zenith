@@ -7,8 +7,10 @@ import Zenith
 // what is done next is done to all of them.
 Item {
     id: page
+    readonly property bool forma: Theme.editorOptIn
     signal openClip(var clip)
     signal settingsWanted()
+    signal gameSettingsWanted()
     signal say(string message)
     // Clips went to the trash and can still be brought back: `undoTrash`
     // does that, `finishTrash` lets them go.
@@ -20,8 +22,8 @@ Item {
     property string place: ""
     // Only clips with this tag, in every game.
     property string tag: ""
-    // "day" or "game"
-    property string grouping: "day"
+    // A flat listing keeps sparse libraries usable when only one clip was saved per day.
+    property string grouping: forma ? "recent" : "day"
     property string sort: "newest"
     property var shelves: []
     // Each game's cover, by the game's name, for the cards.
@@ -66,6 +68,8 @@ Item {
     property alias scroller: grid
     property alias detailsDialog: detailsSheet
     property alias copyDialog: originalCopy
+    property alias moveDialog: moveSheet
+    property alias selectionBar: selection
     // For `--librarytest`: what is typed in the search, and a way out of
     // whichever sheet is open.
     property alias searchText: search.text
@@ -122,6 +126,8 @@ Item {
     property real listStarted: 0
     property string readProblem: ""
     property bool loading: false
+    // Keep old rows painted while a new filter loads, but never act on them.
+    readonly property bool actionsReady: !readProblem && (!forma || (!loading && !searching.running))
     property real readyMs: 0
     property bool awaitingPaint: false
     function refresh(listOnly) {
@@ -156,13 +162,17 @@ Item {
     }
     function acceptList(listed) {
         readProblem = listed.error || ""
-        if (readProblem) { loading = false; say(readProblem); return }
+        // A failed refresh can leave a complete but stale list in memory.
+        // Keep the error visible until recovery instead of repeating a
+        // transient message each time the background poll retries.
+        if (readProblem) { loading = false; return }
         const before = listStarted
         listMs = Date.now() - before
         // Long lists are grouped in short batches. Superseded searches
         // never publish partial rows or move the keyboard cursor.
         const serial = listSerial
-        const byDate = sort === "newest" || sort === "oldest"
+        const chronological = sort === "newest" || sort === "oldest"
+        const byDate = grouping === "day" && (forma || chronological)
         const byGame = grouping === "game"
         const sortLabel = sorts.find(s => s.name === sort).label
         const byKey = new Map()
@@ -197,7 +207,9 @@ Item {
             const cursorId = clips[current]?.id
             const anchorId = clips[anchor]?.id
             groups = Array.from(byKey, ([name, list]) => ({ name: name, clips: list }))
-            if (byGame) {
+            // A duration or size sort can interleave days. Keyboard navigation
+            // and range selection must follow the grouped cards on screen.
+            if (byGame || (byDate && !chronological)) {
                 const flat = []
                 for (const g of groups) { for (const clip of g.clips) { flat.push(clip) } }
                 clips = flat
@@ -255,7 +267,10 @@ Item {
         picked = now
         pickedCount = ids.length
     }
-    function clearPicked() { setPicked([]) }
+    function clearPicked() {
+        setPicked([])
+        if (forma) byKeys = false
+    }
     function togglePicked(index) {
         const id = clips[index].id
         const ids = Object.keys(picked).map(Number)
@@ -281,22 +296,33 @@ Item {
     }
     // Pointer actions can leave a hidden current index. Only the explicit
     // selection or a visible keyboard cursor can be a shortcut target.
-    function keyboardTargets() {
-        if (pickedCount) { return pickedClips }
-        if (!byKeys || current < 0 || !grid.activeFocus) { return [] }
+    function cursorVisible() {
+        if (current < 0 || current >= clips.length) return false
         const row = rowOf(current)
         const top = grid.tops[row] + rows[row].headH
-        return top < grid.contentY + grid.height && top + grid.cardHeight > grid.contentY ? [clips[current]] : []
+        return top < grid.contentY + grid.height && top + grid.cardHeight > grid.contentY
+    }
+    function keyboardTargets() {
+        if (!actionsReady) return []
+        if (pickedCount) { return pickedClips }
+        return byKeys && grid.activeFocus && cursorVisible() ? [clips[current]] : []
     }
     function idsOf(list) { return JSON.stringify(list.map(c => c.id)) }
     function clipsWord(n) { return n === 1 ? "1 clip" : n + " clips" }
 
+    function focusFromPointer() {
+        byKeys = false
+        grid.forceActiveFocus()
+        // Entering an unfocused grid sets its initial keyboard cursor.
+        // Leave that cursor hidden for a pointer selection.
+        if (forma) byKeys = false
+    }
+
     // A card was clicked: with Ctrl, Shift, or while clips are being
     // picked, it is picked; otherwise it opens.
     function press(index, modifiers) {
-        if (loading) { return }
-        byKeys = false
-        grid.forceActiveFocus()
+        if (loading || !actionsReady) { return }
+        focusFromPointer()
         if (modifiers & Qt.ShiftModifier) { pickRange(index) }
         else if ((modifiers & Qt.ControlModifier) || pickedCount > 0) { togglePicked(index) }
         else { current = index; openClip(clips[index]) }
@@ -345,7 +371,7 @@ Item {
     }
     function finishTrash() { Library.finishTrash() }
     function details(list) { if (list.length > 0) { detailsSheet.edit(list) } }
-    function move(list) { if (list.length > 0) { moveSheet.list = list; moveSheet.ask(list.length, shelves) } }
+    function move(list) { if (list.length > 0) moveSheet.ask(list, shelves) }
 
     // The row a clip is in, and the clip a row up or down from another:
     // the one under it, or the row's last when the row is shorter.
@@ -423,37 +449,50 @@ Item {
 
     // Everything under a sheet waits for it: no key or Tab reaches it.
     Item {
+        id: workspace
         anchors.fill: parent
         enabled: !originalCopy.open && !detailsSheet.open && !moveSheet.open && !sure.open
 
+        // The grid need not already own focus for Select All. Keep the
+        // text editor and any sheet's shortcuts local to those controls.
+        Shortcut {
+            sequence: StandardKey.SelectAll
+            enabled: page.forma && workspace.visible && workspace.enabled && grid.enabled &&
+                     page.actionsReady && !search.editing && !sortOrder.open && !grid.activeFocus
+            onActivated: {
+                grid.forceActiveFocus(Qt.ShortcutFocusReason)
+                page.setPicked(page.clips.map(c => c.id))
+            }
+        }
         Rectangle {
             id: side
-            width: page.width < 1080 ? 172 : 248
+            width: page.forma ? Math.round(Math.max(174, Math.min(256, page.width * 0.184))) : page.width < 1080 ? 172 : 248
             anchors.top: parent.top
             anchors.bottom: parent.bottom
-            color: Theme.bg
+            color: page.forma ? "transparent" : Theme.bg
 
             // Dots gathering in the bottom corner, under the list.
-            Frit { anchors.bottom: parent.bottom; anchors.left: parent.left; width: parent.width; height: 230; rotation: 180 }
+            Frit { visible: !page.forma; anchors.bottom: parent.bottom; anchors.left: parent.left; width: parent.width; height: 230; rotation: 180 }
 
             Flickable {
                 anchors.fill: parent
-                anchors.margins: 12
+                anchors.margins: page.forma && page.width >= 1080 ? 16 : 12
+                anchors.leftMargin: page.forma && page.width >= 1080 ? 24 : 12
                 contentHeight: places.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 Column {
                     id: places
                     width: parent.width
-                    spacing: 2
+                    spacing: page.forma ? 4 : 2
                     component Heading: Text {
                         leftPadding: 12
-                        topPadding: 16
+                        topPadding: page.forma ? 23 : 16
                         bottomPadding: 6
                         color: Theme.textFaint
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
-                        font.letterSpacing: 1.6
+                        font.pixelSize: page.forma ? 13 : 11
+                        font.letterSpacing: page.forma ? 0 : 1.6
                     }
                     SideItem {
                         label: "All clips"
@@ -468,7 +507,7 @@ Item {
                         selected: page.place === "★"
                         onClicked: { page.tag = ""; page.place = "★" }
                     }
-                    Heading { visible: page.shelves.length > 0; text: "GAMES" }
+                    Heading { visible: page.shelves.length > 0; text: page.forma ? "Games" : "GAMES" }
                     Repeater {
                         model: page.shelves
                         SideItem {
@@ -481,7 +520,7 @@ Item {
                             onClicked: { page.tag = ""; page.place = modelData.game }
                         }
                     }
-                    Heading { visible: page.tags.length > 0; text: "TAGS" }
+                    Heading { visible: page.tags.length > 0; text: page.forma ? "Tags" : "TAGS" }
                     Repeater {
                         model: page.tags
                         SideItem {
@@ -495,7 +534,7 @@ Item {
                     }
                 }
             }
-            Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line; opacity: 0.6 }
+            Rectangle { visible: !page.forma; anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line; opacity: 0.6 }
         }
 
         Item {
@@ -507,14 +546,14 @@ Item {
 
             Item {
                 id: bar
-                height: 92
+                height: page.forma ? 84 : 92
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.leftMargin: 28
                 anchors.rightMargin: 28
                 // Over the grid: what scrolls up goes under the bar.
                 z: 1
-                Rectangle { anchors.fill: parent; anchors.leftMargin: -28; anchors.rightMargin: -28; color: Theme.bg }
+                Rectangle { anchors.fill: parent; anchors.leftMargin: -28; anchors.rightMargin: -28; color: page.forma ? "transparent" : Theme.bg }
 
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
@@ -522,11 +561,18 @@ Item {
                     anchors.right: barTools.left
                     anchors.rightMargin: 12
                     elide: Text.ElideRight
-                    text: page.tag !== "" ? "#" + page.tag : page.place === "" ? "All clips" : page.place === "★" ? "Favourites" : page.place
-                    color: Theme.accentWords
+                    textFormat: Text.PlainText
+                    text: page.tag !== "" ? "#" + page.tag : page.place === "" ? (page.forma ? "Clips" : "All clips") : page.place === "★" ? "Favourites" : page.place
+                    color: page.forma ? Theme.text : Theme.accentWords
                     font.family: Theme.titleFamily
-                    font.pixelSize: page.width < 1080 ? 30 : 46
-                    font.capitalization: Font.AllUppercase
+                    font.pixelSize: page.forma ? (page.width < 1080 ? 26 : 33) : page.width < 1080 ? 30 : 46
+                    Rectangle {
+                        visible: page.forma && !parent.truncated
+                        x: parent.implicitWidth + 3; y: parent.baselineOffset - 5
+                        width: 5; height: 5; color: Theme.accent
+                    }
+                    font.weight: page.forma ? Font.DemiBold : Font.Normal
+                    font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
                 }
                 Row {
                     id: barTools
@@ -536,25 +582,35 @@ Item {
                     SearchField {
                         id: search
                         // Narrower in a small window, so the title keeps some room.
-                        implicitWidth: Math.max(150, Math.min(260, bar.width - 444))
-                        placeholder: width < 205 ? "Search" : "Search clips, tags, notes"
+                        implicitWidth: page.forma ? Math.max(140, Math.min(276, bar.width - 510)) : Math.max(150, Math.min(260, bar.width - 444))
+                        placeholder: width < (page.forma ? 232 : 205) ? "Search" : "Search clips, tags, notes"
                         onTextChanged: searching.restart()
                     }
                     Segmented {
-                        options: [
-                            { key: "day", label: "By day", icon: "clock" },
-                            { key: "game", label: "By game", icon: "gamepad" }
+                        shell: page.forma
+                        readonly property bool compact: page.forma && page.width < 1080
+                        width: page.forma ? (compact ? 222 : 290) : implicitWidth
+                        readonly property var grouped: [
+                            { key: "day", label: "By day", icon: compact ? "" : "clock" },
+                            { key: "game", label: "By game", icon: compact ? "" : "gamepad" }
                         ]
+                        options: page.forma ? [{ key: "recent", label: page.sort === "newest" ? "Recent" : "All",
+                                                  icon: compact ? "" : "grid" }].concat(grouped) : grouped
                         value: page.grouping
-                        onChosen: key => page.grouping = key
+                        onChosen: key => {
+                            if (page.forma && sortOrder.activeFocus) page.forceActiveFocus(Qt.MouseFocusReason)
+                            page.grouping = key
+                        }
                     }
                     SortButton {
+                        id: sortOrder
                         anchors.verticalCenter: parent.verticalCenter
                         options: page.sorts
                         value: page.sort
                         onChosen: name => page.sort = name
                     }
                     IconButton {
+                        shell: page.forma
                         anchors.verticalCenter: parent.verticalCenter
                         icon: "folder"
                         tip: "Open the clip folder"
@@ -566,7 +622,7 @@ Item {
             // The first clip there is: what can be done with it, once.
             Rectangle {
                 id: hint
-                visible: page.firstClipHint && page.total > 0 && search.text === "" && page.place === "" && page.tag === ""
+                visible: !page.readProblem && page.firstClipHint && (page.forma ? page.total === 1 : page.total > 0) && search.text === "" && page.place === "" && page.tag === ""
                 anchors.top: bar.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -609,6 +665,7 @@ Item {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 enabled: !page.readProblem
+                visible: !page.readProblem
                 rows: page.rows
                 gap: 20
                 base: grid.cardHeight
@@ -616,12 +673,18 @@ Item {
                 endSpace: 20 + page.lift
 
                 readonly property int inner: width - 56
-                readonly property int columns: Math.max(1, Math.floor((inner + 20) / (page.width < 1080 ? 330 : 400)))
-                // A card's width goes in steps of 8, and what is left over goes
+                // Keep three columns at minimum size, then let preview detail grow on a large monitor.
+                readonly property int pitch: Math.min(354, 246 + Math.max(0, page.width - 1280) * 0.1)
+                // Grow the cards in small libraries. Filtering or sorting must not resize them.
+                readonly property int capacity: Math.max(3, Math.floor((inner + 20) / pitch))
+                readonly property int columns: page.forma ? Math.min(capacity, Math.max(3, page.total, Math.ceil(inner / 780)))
+                                                         : Math.max(1, Math.floor((inner + 20) / (page.width < 1080 ? 330 : 400)))
+                // Card widths change in steps. The remaining width goes
                 // between the cards. So a window being sized mostly moves the
                 // cards apart, which costs nothing, and only now and then has
                 // every card in view lay out its words and picture anew.
-                readonly property int cardWidth: Math.floor((inner - (columns - 1) * 20) / columns / 8) * 8
+                readonly property int cardWidth: Math.max(1, Math.floor((inner - (columns - 1) * 20) / columns / step) * step)
+                readonly property int step: page.forma ? 2 : 8
                 readonly property real between: columns > 1 ? (inner - columns * cardWidth) / (columns - 1) : 20
                 readonly property int cardHeight: Math.round(cardWidth * 9 / 16) + 54
                 // The most cards that have been side by side: each row
@@ -634,19 +697,20 @@ Item {
 
                 // The cards are one stop for Tab; the arrows move among them.
                 activeFocusOnTab: true
-                onActiveFocusChanged: if (activeFocus && page.current < 0 && page.clips.length > 0) {
+                onActiveFocusChanged: if (activeFocus && page.clips.length > 0 && (page.current < 0 || page.forma)) {
                     // Tab came in: start at the first card in view.
-                    page.current = page.rows[rowAt(contentY + 60)].first
-                    page.byKeys = true
+                    if (!page.cursorVisible()) page.current = page.rows[rowAt(contentY + 60)].first
+                    if (!page.forma || !page.pickedCount) page.byKeys = true
                 }
                 Accessible.role: Accessible.List
                 Accessible.name: "Clips"
                 Keys.onPressed: event => handleKey(event)
                 function handleKey(event) {
-                    if (page.loading) { return }
+                    if (page.loading || !page.actionsReady) { return }
                     const ctrl = event.modifiers & Qt.ControlModifier
                     const shift = event.modifiers & Qt.ShiftModifier
-                    const here = page.current >= 0 ? page.clips[page.current] : null
+                    const here = page.forma ? (page.byKeys && grid.activeFocus && page.cursorVisible() ? page.clips[page.current] : null)
+                                            : page.clips[page.current]
                     event.accepted = true
                     if (event.key === Qt.Key_Left) { page.go(page.current - 1, shift) }
                     else if (event.key === Qt.Key_Right) { page.go(page.current + 1, shift) }
@@ -687,8 +751,12 @@ Item {
                             text: line.head ? line.head.name : ""
                             color: Theme.text
                             font.family: Theme.titleFamily
-                            font.pixelSize: 22
-                            font.capitalization: Font.AllUppercase
+                            font.pixelSize: page.forma ? 17 : 22
+                            textFormat: Text.PlainText
+                            width: Math.min(implicitWidth, Math.max(0, grid.inner - groupCount.width - 40))
+                            elide: Text.ElideRight
+                            font.weight: page.forma ? Font.DemiBold : Font.Normal
+                            font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
                         }
                         Rectangle {
                             anchors.left: groupName.right
@@ -698,17 +766,21 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             height: 1
                             color: Theme.line
+                            visible: !page.forma
                         }
                         Text {
                             id: groupCount
-                            anchors.right: parent.right
+                            anchors.right: page.forma ? undefined : parent.right
+                            anchors.left: page.forma ? groupName.right : undefined
+                            anchors.leftMargin: page.forma ? 12 : 0
                             anchors.verticalCenter: parent.verticalCenter
                             text: line.head ? page.clipsWord(line.head.count) : ""
                             color: Theme.textFaint
                             font.family: Theme.monoFamily
-                            font.pixelSize: 11
-                            font.letterSpacing: 1.6
-                            font.capitalization: Font.AllUppercase
+                            font.pixelSize: page.forma ? 13 : 11
+                            font.letterSpacing: page.forma ? 0 : 1.6
+                            font.weight: page.forma ? Font.DemiBold : Font.Normal
+                            font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
                         }
                     }
                     Row {
@@ -734,19 +806,27 @@ Item {
                                 readonly property int at: line.row ? line.row.first + place.index : -1
                                 entry: line.row && place.index < line.row.clips.length ? line.row.clips[place.index] : null
                                 visible: entry !== null
+                                enabled: page.actionsReady
                                 cover: entry !== null ? page.covers[entry.game] || "" : ""
                                 width: grid.cardWidth
+                                viewportTop: page.y + grid.y
                                 above: line.row ? grid.contentY - (line.parent.y + line.row.headH) : 0
                                 selected: entry !== null && page.picked[entry.id] === true
                                 selecting: page.pickedCount > 0
+                                batchCount: page.forma && selected ? page.pickedCount : 0
+                                batchFavorite: batchCount > 1 && selection.allFavorite
                                 current: entry !== null && page.byKeys && grid.activeFocus && page.current === at
                                 Component.onCompleted: page.cardsMade += 1
                                 onPressed: modifiers => page.press(at, modifiers)
-                                onPicked: { page.byKeys = false; grid.forceActiveFocus(); page.togglePicked(at) }
-                                onFavoriteToggled: page.favorite(page.targets(entry))
-                                onCopied: page.copy(page.targets(entry))
-                                onTrashed: page.trash(page.targets(entry))
-                                onDetailsAsked: page.details(page.targets(entry))
+                                onPicked: {
+                                    if (!page.actionsReady) return
+                                    page.focusFromPointer()
+                                    page.togglePicked(at)
+                                }
+                                onFavoriteToggled: if (page.actionsReady) page.favorite(page.targets(entry))
+                                onCopied: if (page.actionsReady) page.copy(page.targets(entry))
+                                onTrashed: if (page.actionsReady) page.trash(page.targets(entry))
+                                onDetailsAsked: if (page.actionsReady) page.details(page.targets(entry))
                                 }
                             }
                         }
@@ -756,7 +836,7 @@ Item {
 
             // How far down the library the view is: a thin mark at the edge.
             Rectangle {
-                visible: grid.contentHeight > grid.height
+                visible: grid.visible && grid.contentHeight > grid.height
                 anchors.right: parent.right
                 anchors.rightMargin: 6
                 y: grid.y + (grid.height - height) * grid.contentY / Math.max(1, grid.contentHeight - grid.height)
@@ -769,10 +849,12 @@ Item {
             }
 
             SelectionBar {
+                id: selection
+                enabled: !page.readProblem && (!page.forma || (page.actionsReady && count > 0))
                 anchors.horizontalCenter: grid.horizontalCenter
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 16
-                count: page.pickedCount
+                count: page.readProblem ? 0 : page.pickedCount
                 allFavorite: page.pickedClips.length > 0 && page.pickedClips.every(c => c.favorite)
                 wide: main.width > 760
                 onFavorite: page.favorite(page.pickedClips)
@@ -780,32 +862,44 @@ Item {
                 onMove: page.move(page.pickedClips)
                 onCopy: page.copy(page.pickedClips)
                 onTrash: page.trash(page.pickedClips)
-                onCleared: page.clearPicked()
+                onCleared: { if (page.forma) grid.forceActiveFocus(); page.clearPicked() }
             }
 
             // Nothing to show: say why, and what to do about it, in an empty
             // viewfinder.
             Item {
-                visible: page.clips.length === 0
+                visible: empty.visible
                 anchors.centerIn: grid
                 width: empty.implicitWidth + 96
                 height: empty.implicitHeight + 80
-                Brackets { arm: 22 }
+                Brackets { visible: !page.forma; arm: 22 }
             }
             Column {
                 id: empty
-                visible: page.clips.length === 0
+                Item {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: 144; height: 88
+                    visible: page.forma && grid.height >= 575
+                    FormaSkin { kind: "empty"; active: parent.visible }
+                }
+                visible: !!page.readProblem || page.clips.length === 0
+                readonly property bool onboarding: !page.readProblem && !page.loading && page.total === 0 &&
+                                                   search.text === "" && page.place === "" && page.tag === ""
                 anchors.centerIn: grid
                 spacing: 10
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.min(implicitWidth, Math.max(80, grid.width - 90))
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
                     text: page.readProblem ? "Library unavailable" : page.loading ? "Loading clips" : search.text !== "" ? "No clip matches “" + search.text + "”"
                         : page.place === "★" ? "No favourites yet"
                         : "No clips yet"
                     color: Theme.text
                     font.family: Theme.titleFamily
                     font.pixelSize: 30
-                    font.capitalization: Font.AllUppercase
+                    font.weight: page.forma ? Font.DemiBold : Font.Normal
+                    font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
                 }
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -813,7 +907,9 @@ Item {
                     width: Math.min(540, Math.max(100, grid.width - 144))
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
-                    text: page.readProblem ? "Retrying automatically" : page.loading ? "" : search.text !== "" ? "Try another word, a tag, or a game's name."
+                    text: page.readProblem ? (page.version < 0 ? "Zenith could not open the clip index. Check that your library is accessible." : page.readProblem) +
+                                             "\nZenith will try again automatically."
+                        : page.loading ? "" : search.text !== "" ? "Try another word, a tag, or a game's name."
                         : page.place === "★" ? "Star a clip to keep it here."
                         : page.firstWords(page.recorder)
                     color: Theme.textDim
@@ -822,15 +918,24 @@ Item {
                     lineHeight: 1.3
                 }
                 Btn {
-                    visible: search.text === "" && page.place === "" && (page.games.count === 0 || page.recorder.state === "consent")
+                    visible: !!page.readProblem
+                    enabled: !page.loading
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    implicitHeight: 34
+                    icon: "refresh"
+                    text: "Retry"
+                    onClicked: page.refresh()
+                }
+                Btn {
+                    visible: empty.onboarding && (page.games.count === 0 || page.recorder.state === "consent")
                     anchors.horizontalCenter: parent.horizontalCenter
                     implicitHeight: 34
                     text: page.recorder.state === "consent" ? "Settings" : "Game settings"
-                    onClicked: page.settingsWanted()
+                    onClicked: page.recorder.state === "consent" ? page.settingsWanted() : page.gameSettingsWanted()
                 }
                 // A recorder that is not running is started from here.
                 Btn {
-                    visible: search.text === "" && page.place === "" && !page.recorder.running
+                    visible: empty.onboarding && !page.recorder.running
                     anchors.horizontalCenter: parent.horizontalCenter
                     implicitHeight: 34
                     icon: "play"
@@ -861,12 +966,12 @@ Item {
     Rectangle {
         anchors.fill: parent
         visible: drop.containsDrag
-        color: "#D906090B"
+        color: page.forma && Theme.customBackground ? Theme.bg : "#D906090B"
         Item {
             anchors.centerIn: parent
             width: dropWords.implicitWidth + 96
             height: dropWords.implicitHeight + 80
-            Brackets { arm: 22 }
+            Brackets { visible: !page.forma; arm: 22 }
             Text {
                 id: dropWords
                 anchors.centerIn: parent
@@ -874,13 +979,15 @@ Item {
                 color: Theme.text
                 font.family: Theme.titleFamily
                 font.pixelSize: 30
-                font.capitalization: Font.AllUppercase
+                font.weight: page.forma ? Font.DemiBold : Font.Normal
+                font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
             }
         }
     }
 
     Sheet {
         id: originalCopy
+        cue: page.forma ? "warning" : "question"
         title: "Copy original recordings?"
         property var list: []
         property string review: ""
@@ -892,6 +999,7 @@ Item {
             width: parent.width
             wrapMode: Text.Wrap
             color: Theme.text
+            font: page.forma ? Qt.font({family: Theme.family, pixelSize: Theme.body}) : Qt.application.font
             text: (originalCopy.changed ? "The selection changed since you last reviewed it. " : "") +
                   (originalCopy.recovery ? "Previous edits are available to review. " : "") +
                   "Originals include removed footage and muted audio. Open each clip and use Export to share its edited version."
@@ -916,17 +1024,19 @@ Item {
     }
     MoveSheet {
         id: moveSheet
-        property var list: []
         onChosen: game => {
-            const problem = Library.moveToGame(page.idsOf(list), game)
+            const moving = moveSheet.movingTo(game)
+            if (!moving.length) return
+            const problem = Library.moveToGame(page.idsOf(moving), game)
             page.refresh()
-            page.say(problem !== "" ? problem : (list.length === 1 ? "Moved to " : page.clipsWord(list.length) + " moved to ") + game + ".")
+            page.say(problem !== "" ? problem : (moving.length === 1 ? "Moved to " : page.clipsWord(moving.length) + " moved to ") + game + ".")
             grid.forceActiveFocus()
         }
         onClosed: grid.forceActiveFocus()
     }
     Sheet {
         id: sure
+        cue: page.forma ? "warning" : "question"
         property var list: []
         title: "Move " + list.length + " clips to the trash?"
         onClosed: grid.forceActiveFocus()
@@ -945,6 +1055,7 @@ Item {
             Btn { text: "Keep them"; onClicked: sure.close() }
             Btn {
                 primary: true
+                destructive: page.forma
                 icon: "trash"
                 text: "Move to the trash"
                 onClicked: { sure.open = false; page.trashNow(sure.list); grid.forceActiveFocus() }

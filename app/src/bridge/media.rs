@@ -37,6 +37,11 @@ pub mod ffi {
         /// `count` frames along the clip in one picture; as `thumbnail`.
         #[qinvokable]
         fn filmstrip(self: Pin<&mut Media>, path: &QString, seconds: f64, count: i32) -> QString;
+        /// A 4×3 sheet for card scrubbing, independent of the timeline.
+        #[qinvokable]
+        fn card_preview(self: Pin<&mut Media>, path: &QString, seconds: f64) -> QString;
+        #[qinvokable]
+        fn card_preview_unwanted(self: &Media, path: &QString);
         /// A single extraction for all the clip's tracks. The returned key
         /// lets a new timeline ignore results from an older file.
         #[qinvokable]
@@ -49,6 +54,8 @@ pub mod ffi {
         #[qsignal]
         fn filmstrip_ready(self: Pin<&mut Media>, path: QString, count: i32, file: QString);
         #[qsignal]
+        fn card_preview_ready(self: Pin<&mut Media>, path: QString, file: QString);
+        #[qsignal]
         fn waveforms_ready(self: Pin<&mut Media>, key: QString, buckets: i32, peaks: QString);
     }
 
@@ -57,8 +64,11 @@ pub mod ffi {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Job {
-    Thumbnail { path: PathBuf, seconds_ms: u64 },
+    // Include the cache identity so a replacement at the same path can queue
+    // immediately. Recheck it when delivering a completed image to Qt.
+    Thumbnail { path: PathBuf, cached: PathBuf, seconds_ms: u64 },
     Filmstrip { path: PathBuf, seconds_ms: u64, count: u32 },
+    CardPreview { path: PathBuf, cached: PathBuf, seconds_ms: u64 },
     Waveforms { path: PathBuf, key: String, tracks: u32, buckets: usize },
 }
 
@@ -109,8 +119,13 @@ fn work(shared: Arc<Shared>, qt: cxx_qt::CxxQtThread<ffi::Media>) {
         // A failure is left silent on the screen (the card keeps its
         // placeholder) and said once here.
         let sent = match job {
-            Job::Thumbnail { path, seconds_ms } => match cache.thumbnail(&path, seconds_ms as f64 / 1000.0) {
-                Ok(file) => qt.queue(move |media| media.thumbnail_ready(text(&path), text(&file))),
+            Job::Thumbnail { path, cached, .. } if cache.thumbnail_path(&path) != cached => Ok(()),
+            Job::Thumbnail { path, cached, seconds_ms } => match cache.thumbnail(&path, seconds_ms as f64 / 1000.0) {
+                Ok(file) => qt.queue(move |media| {
+                    if file == cached && self::cache().thumbnail_path(&path) == cached {
+                        media.thumbnail_ready(text(&path), text(&file));
+                    }
+                }),
                 Err(e) => {
                     eprintln!("zenith-clips: no thumbnail for {}: {e}", path.display());
                     failed = true;
@@ -121,6 +136,19 @@ fn work(shared: Arc<Shared>, qt: cxx_qt::CxxQtThread<ffi::Media>) {
                 Ok(file) => qt.queue(move |media| media.filmstrip_ready(text(&path), count as i32, text(&file))),
                 Err(e) => {
                     eprintln!("zenith-clips: no filmstrip for {}: {e}", path.display());
+                    failed = true;
+                    Ok(())
+                }
+            },
+            Job::CardPreview { path, cached, .. } if cache.card_preview_path(&path) != cached => Ok(()),
+            Job::CardPreview { path, cached, seconds_ms } => match cache.card_preview(&path, seconds_ms as f64 / 1000.0) {
+                Ok(file) => qt.queue(move |media| {
+                    if file == cached && self::cache().card_preview_path(&path) == cached {
+                        media.card_preview_ready(text(&path), text(&file));
+                    }
+                }),
+                Err(e) => {
+                    eprintln!("zenith-clips: no card preview for {}: {e}", path.display());
                     failed = true;
                     Ok(())
                 }
@@ -173,7 +201,7 @@ impl ffi::Media {
         if cached.is_file() {
             return text(&cached);
         }
-        self.submit(Job::Thumbnail { path, seconds_ms: (seconds.max(0.0) * 1000.0) as u64 });
+        self.submit(Job::Thumbnail { path, cached, seconds_ms: (seconds.max(0.0) * 1000.0) as u64 });
         QString::default()
     }
 
@@ -191,6 +219,21 @@ impl ffi::Media {
         }
         self.submit(Job::Filmstrip { path, seconds_ms: (seconds.max(0.0) * 1000.0) as u64, count });
         QString::default()
+    }
+
+    fn card_preview(self: Pin<&mut Self>, path: &QString, seconds: f64) -> QString {
+        let path = PathBuf::from(path.to_string());
+        let cached = cache().card_preview_path(&path);
+        if cached.is_file() {
+            return text(&cached);
+        }
+        self.submit(Job::CardPreview { path, cached, seconds_ms: (seconds.max(0.0) * 1000.0) as u64 });
+        QString::default()
+    }
+
+    fn card_preview_unwanted(&self, path: &QString) {
+        let unwanted = PathBuf::from(path.to_string());
+        self.shared.queue.lock().unwrap().withdraw_urgent(|job| matches!(job, Job::CardPreview { path, .. } if *path == unwanted));
     }
 
     fn waveforms(self: Pin<&mut Self>, path: &QString, tracks: i32, buckets: i32) -> QString {

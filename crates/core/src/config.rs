@@ -177,6 +177,37 @@ pub enum Quality {
 }
 
 impl Quality {
+    /// Local AV1 capture targets in kbit/s. Interpolate by pixel count so
+    /// ultrawide and custom sizes use the same budget as comparable 16:9 video.
+    fn av1_capture_kbps(self, pixels: f64, fps: u32) -> Option<f64> {
+        // 60 fps at 720p, 1080p and 1440p, then the relative cost of
+        // 30 and 120 fps. Adjacent frames share detail at higher frame rates.
+        let (hd, full_hd, qhd, at_30, at_120) = match self {
+            Self::High => (10_000., 16_000., 25_000., 0.60, 1.60),
+            Self::Ultra => (16_000., 25_000., 40_000., 0.625, 1.625),
+            Self::Low | Self::Medium => return None,
+        };
+        const HD: f64 = 1280. * 720.;
+        const FULL_HD: f64 = 1920. * 1080.;
+        const QHD: f64 = 2560. * 1440.;
+        let base = if pixels <= HD {
+            hd * pixels / HD
+        } else if pixels <= FULL_HD {
+            hd + (full_hd - hd) * (pixels - HD) / (FULL_HD - HD)
+        } else if pixels <= QHD {
+            full_hd + (qhd - full_hd) * (pixels - FULL_HD) / (QHD - FULL_HD)
+        } else {
+            qhd * pixels / QHD
+        };
+        let rate = match fps {
+            0..=30 => at_30 * fps as f64 / 30.,
+            31..=60 => at_30 + (1. - at_30) * (fps - 30) as f64 / 30.,
+            61..=120 => 1. + (at_120 - 1.) * (fps - 60) as f64 / 60.,
+            _ => at_120 * fps as f64 / 120.,
+        };
+        Some(base * rate)
+    }
+
     /// Bits per pixel per frame for H.264.
     fn bits_per_pixel(self) -> f64 {
         match self {
@@ -361,8 +392,15 @@ impl Capture {
     /// The constant video bitrate for this quality on a monitor of `native` size.
     pub fn bitrate_kbps(&self, native: (u32, u32)) -> u32 {
         let (w, h) = self.resolution.on(native);
-        let bits = w as f64 * h as f64 * self.fps as f64 * self.quality.bits_per_pixel() * self.codec.efficiency();
-        ((bits / 1000.0).round() as u32).clamp(1_000, 150_000)
+        let pixels = w as f64 * h as f64;
+        let target = match self.codec {
+            Codec::Av1 => self.quality.av1_capture_kbps(pixels, self.fps),
+            _ => None,
+        };
+        let kbps = target.unwrap_or_else(|| {
+            pixels * self.fps as f64 * self.quality.bits_per_pixel() * self.codec.efficiency() / 1000.
+        });
+        (kbps.round() as u32).clamp(1_000, 150_000)
     }
 
     /// Roughly how much memory the replay buffer holds, in megabytes: the
@@ -838,6 +876,52 @@ mod tests {
         assert_eq!(Resolution::height(1080).on((3440, 1440)), (1920, 804));
         assert_eq!(Resolution::height(1440).on((1920, 1080)), (1920, 1080));
         assert_eq!(Resolution::Native.on((2560, 1440)), (2560, 1440));
+    }
+
+    #[test]
+    fn av1_local_capture_targets_and_buffer() {
+        let mut c = Capture { codec: Codec::Av1, buffer_secs: 90, ..Capture::default() };
+        for (height, fps, high, ultra) in [
+            (720, 30, 6000, 10000),
+            (720, 60, 10000, 16000),
+            (1080, 60, 16000, 25000),
+            (1440, 60, 25000, 40000),
+            (1440, 120, 40000, 65000),
+        ] {
+            c.resolution = Resolution::height(height);
+            c.fps = fps;
+            for (quality, target) in [(Quality::High, high), (Quality::Ultra, ultra)] {
+                c.quality = quality;
+                assert_eq!(c.bitrate_kbps((2560, 1440)), target, "{height}p{fps} {quality:?}");
+            }
+        }
+        c.fps = 30;
+        c.quality = Quality::High;
+        // A 1440p request on a 720p source still records at 720p.
+        assert_eq!(c.buffer_megabytes((1280, 720), 3), 71);
+        c.quality = Quality::Low;
+        assert_eq!(c.bitrate_kbps((1280, 720)), 1000);
+        c.quality = Quality::Medium;
+        assert_eq!(c.bitrate_kbps((1280, 720)), 1161);
+    }
+
+    #[test]
+    fn av1_custom_sizes_and_rates_keep_quality_order_and_limits() {
+        let mut c = Capture { codec: Codec::Av1, ..Capture::default() };
+        for size in [(256, 144), (1600, 900), (2560, 1080), (3440, 1440), (7680, 4320)] {
+            let mut last = [0; 4];
+            for fps in 10..=240 {
+                c.fps = fps;
+                let rates = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra].map(|quality| {
+                    c.quality = quality;
+                    c.bitrate_kbps(size)
+                });
+                assert!(rates.windows(2).all(|pair| pair[0] <= pair[1]));
+                assert!(rates.iter().zip(last).all(|(&rate, prev)| rate >= prev && (1000..=150000).contains(&rate)));
+                last = rates;
+            }
+        }
+        assert_eq!(c.bitrate_kbps((7680, 4320)), 150_000);
     }
 
     #[test]

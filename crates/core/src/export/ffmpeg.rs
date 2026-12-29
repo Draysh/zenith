@@ -56,7 +56,7 @@ fn limiter(gain: f64) -> &'static str {
 }
 
 fn secs(t: f64) -> String {
-    format!("{t:.3}")
+    format!("{t:.6}")
 }
 
 /// Where the sound of a kept stretch is read from when the edit moves the
@@ -146,7 +146,15 @@ fn inputs(job: &Job, with_sound: bool) -> Vec<String> {
     let mut v = Vec::new();
     for s in &job.edit.segments {
         v.extend(crate::media::FILES_ONLY.map(String::from));
-        v.extend(["-ss".into(), secs(s.start), "-t".into(), secs(s.len()), "-i".into(), file.clone()]);
+        // The player keeps [start, end). A decoded timestamp can be a
+        // few microseconds earlier than position + 1/fps. Count frames
+        // within the editor's half-millisecond tolerance as on the cut,
+        // hence included at the start and excluded at the end. Use the
+        // same boundary on both sides of a split and leave file edges alone.
+        let boundary = |t: f64| if t < job.edit.duration { (t - 0.0005).max(0.0) } else { t };
+        let start = boundary(s.start);
+        let end = boundary(s.end);
+        v.extend(["-ss".into(), secs(start), "-t".into(), secs(end - start), "-i".into(), file.clone()]);
     }
     if with_sound && job.edit.audio_offset_ms != 0 {
         for s in &job.edit.segments {
@@ -448,7 +456,7 @@ mod tests {
         let cmds = commands(&j, Path::new("/c/log"));
         assert_eq!(cmds.len(), 2);
         let second = cmds[1].join(" ");
-        assert!(second.contains("-ss 0.000 -t 10.000 -i /c/in.mp4 -protocol_whitelist file -ss 20.000 -t 40.000 -i /c/in.mp4"), "{second}");
+        assert!(second.contains("-ss 0.000000 -t 9.999500 -i /c/in.mp4 -protocol_whitelist file -ss 19.999500 -t 40.000500 -i /c/in.mp4"), "{second}");
         assert!(second.contains("[0:v][t0_0][t0_1][1:v][t1_0][t1_1]concat=n=2:v=1:a=2[vc][joined0][joined1];"), "{second}");
         assert!(second.contains("-map [vo] -map [ao0] -map [ao1]"), "{second}");
         assert!(second.contains("-pass:v 2") && second.contains("-b:v 2000k") && second.ends_with("-movflags +faststart /c/out.mp4"));
@@ -467,14 +475,14 @@ mod tests {
         // Later by 250 ms: the sound for 0 s is silence, for 20 s it is what the file has at 19.75 s.
         e.set_audio_offset(250);
         let cmd = commands(&job(e.clone(), Picture::Full, Sound::Mixed), Path::new("/c/log"))[0].join(" ");
-        assert!(cmd.contains("-ss 20.000 -t 40.000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 0.000 -t 9.750 -i /c/in.mp4 -protocol_whitelist file -vn -ss 19.750 -t 40.000 -i /c/in.mp4"), "{cmd}");
+        assert!(cmd.contains("-ss 19.999500 -t 40.000500 -i /c/in.mp4 -protocol_whitelist file -vn -ss 0.000000 -t 9.750000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 19.750000 -t 40.000000 -i /c/in.mp4"), "{cmd}");
         assert!(cmd.contains("[2:a:0]adelay=250:all=1,volume=1.000[a0];[3:a:0]volume=1.000[a1];"), "{cmd}");
         assert!(cmd.contains("[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[vc][joined0];"), "{cmd}");
         // Earlier: read from further on, with nothing put before it.
         e.set_audio_offset(-250);
         let cmds = commands(&job(e, fit(), Sound::Mixed), Path::new("/c/log"));
         let second = cmds[1].join(" ");
-        assert!(second.contains("-vn -ss 0.250 -t 10.000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 20.250 -t 40.000 -i /c/in.mp4") && !second.contains("adelay"), "{second}");
+        assert!(second.contains("-vn -ss 0.250000 -t 10.000000 -i /c/in.mp4 -protocol_whitelist file -vn -ss 20.250000 -t 40.000000 -i /c/in.mp4") && !second.contains("adelay"), "{second}");
         assert!(!cmds[0].join(" ").contains("-vn"), "the first pass reads no sound");
     }
 

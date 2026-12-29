@@ -2,6 +2,7 @@
 # Native Qt regression gate. Never use the caller's settings, recorder or Trash.
 set -eu
 binary=$(realpath "${1:?pass the zenith-clips executable}")
+shift # Optional editor switches apply to every test window.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/runtime" QT_QPA_PLATFORM=offscreen
@@ -24,7 +25,7 @@ check_log() {
 profile library
 # A stale feed path points at a real, distinct recording.
 ffmpeg -v error -f lavfi -i color=red:size=160x90 -t 1 "$scratch/other.mp4"
-timeout 75s "$binary" --librarytest "$video" --dense-tags --recovery-test --sharing-tests "$scratch/other.mp4" --size 900x600 &
+timeout 75s "$binary" "$@" --librarytest "$video" --dense-tags --recovery-test --sharing-tests "$scratch/other.mp4" --size 900x600 &
 pid=$!
 i=0
 while ! grep -q '4 clips trashed leave' "$log" 2>/dev/null; do
@@ -33,7 +34,7 @@ while ! grep -q '4 clips trashed leave' "$log" 2>/dev/null; do
     sleep 0.05
 done
 # A second, ordinary window must not finalize the first window's live batch.
-timeout 15s "$binary" --shot "$scratch/check.png"
+timeout 15s "$binary" "$@" --shot "$scratch/check.png"
 # Simulate a backup tool changing only the modified time of the imported test clip.
 i=0
 while ! grep -q 'librarytest: touch clip ' "$log"; do
@@ -73,7 +74,7 @@ grep -q 'each imported track has a distinct mute action' "$log"
 live=$(sed -n 's/^.*librarytest: live export //p' "$log")
 test "$(ffprobe -v error -select_streams v -show_entries stream=width -of csv=p=0 "$live")" = 480
 profile settings
-timeout 20s "$binary" --settings --selftest --size 900x600
+timeout 20s "$binary" "$@" --settings --selftest --size 900x600
 check_log 'selftest: settings'
 grep -q 'selftest: focused settings exit passed' "$log"
 grep -q 'selftest: command update handoff passed' "$log"
@@ -82,20 +83,20 @@ grep -q 'selftest: stale settings cannot re-enable the microphone' "$log"
 grep -q '^microphone = false' "$XDG_CONFIG_HOME/zenith-clips/config.toml"
 grep -q '^buffer_secs = 90' "$XDG_CONFIG_HOME/zenith-clips/config.toml"
 profile settings-close
-timeout 20s "$binary" --settings --selftest --size 900x600 --close-settings
+timeout 20s "$binary" "$@" --settings --selftest --size 900x600 --close-settings
 grep -Fq "/Before close\"" "$XDG_CONFIG_HOME/zenith-clips/config.toml"
 echo "Closing Settings committed the focused folder."
 profile setup
-timeout 15s "$binary" --welcome --welcome-at 2 --selftest --size 900x600 --defer-consent
+timeout 15s "$binary" "$@" --welcome --welcome-at 2 --selftest --size 900x600 --defer-consent
 check_log 'recording allowed false'
 grep -q 'selftest: stale untouched setup blocked and choices reviewed' "$log"
 test ! -e "$XDG_DATA_HOME/zenith-clips/welcomed"
-timeout 15s "$binary" --welcome --welcome-at 2 --selftest --size 900x600
+timeout 15s "$binary" "$@" --welcome --welcome-at 2 --selftest --size 900x600
 check_log 'recording allowed true'
 grep -q 'selftest: consent invalidates a queued microphone change' "$log"
 test -f "$XDG_DATA_HOME/zenith-clips/welcomed"
 profile editor
-timeout 55s "$binary" --edit --selftest --test-clip "$video" --size 900x600 || { cat "$log"; exit 1; }
+timeout 55s "$binary" "$@" --edit --selftest --test-clip "$video" --size 900x600 || { cat "$log"; exit 1; }
 check_log 'selftest: undone; the clip is as it was'
 file=$(sed -n 's/^.*selftest: exported \(.*\) [0-9]* bytes ok$/\1/p' "$log")
 test -s "$file"
@@ -118,7 +119,7 @@ sleep 1
 mv "$2" "$ZENITH_TEST_DIR/disposed.mp4"
 STUB
 chmod +x "$scratch/fake-bin/gio"
-PATH="$scratch/fake-bin:$PATH" timeout 8s "$binary" --selftest --test-clip "$video" --close-on-undo
+PATH="$scratch/fake-bin:$PATH" timeout 8s "$binary" "$@" --selftest --test-clip "$video" --close-on-undo
 test ! -e "$ZENITH_TEST_DIR/disposed.mp4"
 i=0
 while [ ! -f "$ZENITH_TEST_DIR/disposed.mp4" ]; do
@@ -140,7 +141,7 @@ mkdir -p "$folder" "$XDG_DATA_HOME/zenith-clips" "$XDG_CONFIG_HOME/zenith-clips"
 touch "$XDG_DATA_HOME/zenith-clips/welcomed"
 printf '[updates]\ncheck=false\n' > "$XDG_CONFIG_HOME/zenith-clips/config.toml"
 cp "$video" "$folder/target.mp4"
-timeout 15s "$binary" --shot "$scratch/indexed.png"
+timeout 15s "$binary" "$@" --shot "$scratch/indexed.png"
 test "$(sqlite3 "$XDG_DATA_HOME/zenith-clips/library.db" 'SELECT count(*) FROM clips')" = 1
 cp "$video" "$folder/unrelated.mp4"
 export REAL_FFMPEG REAL_FFPROBE
@@ -164,7 +165,7 @@ esac
 exec "$REAL_FFMPEG" "$@"
 STUB
 chmod +x "$ZENITH_TEST_DIR/bin/ffmpeg" "$ZENITH_TEST_DIR/bin/ffprobe"
-PATH="$ZENITH_TEST_DIR/bin:$PATH" timeout 15s "$binary" --open "$folder/target.mp4" --shot "$scratch/direct.png"
+PATH="$ZENITH_TEST_DIR/bin:$PATH" timeout 15s "$binary" "$@" --open "$folder/target.mp4" --shot "$scratch/direct.png"
 test -s "$scratch/direct.png"
 test -f "$ZENITH_TEST_DIR/blocked"
 check_log 'no waveforms for .*target.mp4'

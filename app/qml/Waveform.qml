@@ -5,9 +5,8 @@ import QtQuick
 // whole track is at this zoom, and `offset` how far the view has moved.
 //
 // While the window is being sized the bars are not drawn again at every
-// step: what is drawn is stretched to the width of the moment, so it
-// moves in the same picture as everything around it, and is drawn anew
-// once the width rests.
+// step. Stretch the previous image to follow the timeline width and the
+// mixer lane height until both dimensions settle.
 Item {
     id: wave
     property var peaks: []
@@ -16,34 +15,34 @@ Item {
     property real gain: 1
     property real total: width
     property real offset: 0
-    // The width the bars were last drawn for, and whether it is on its way
-    // to another.
-    property real drawn: 0
-    property bool sizing: false
+    property size drawn: Qt.size(0, 0)
 
-    function draw() { drawn = width; paper.requestPaint() }
+    function draw() { drawn = Qt.size(width, height); paper.requestPaint() }
+    function resize() {
+        if (drawn.width < 1 || drawn.height < 1) draw()
+        else rest.restart()
+    }
     // What comes with a new width (the track's whole width, where the
     // view is) waits for the width to rest; a zoom or a scroll does not.
-    function moved() { Qt.callLater(() => { if (!wave.sizing) { paper.requestPaint() } }) }
+    function moved() { if (!rest.running) paper.requestPaint() }
 
     onPeaksChanged: paper.requestPaint()
     onTintChanged: paper.requestPaint()
     onGainChanged: paper.requestPaint()
-    onHeightChanged: paper.requestPaint()
-    onTotalChanged: moved()
-    onOffsetChanged: moved()
-    onWidthChanged: {
-        if (drawn < 1) { draw(); return }
-        sizing = true
-        rest.restart()
-    }
-    Timer { id: rest; interval: 140; onTriggered: { wave.sizing = false; wave.draw() } }
+    onHeightChanged: resize()
+    onWidthChanged: resize()
+    onTotalChanged: Qt.callLater(moved)
+    onOffsetChanged: Qt.callLater(moved)
+    Timer { id: rest; interval: 140; onTriggered: wave.draw() }
 
     Canvas {
         id: paper
-        width: wave.drawn
-        height: wave.height
-        transform: Scale { xScale: wave.drawn > 0 ? wave.width / wave.drawn : 1 }
+        width: wave.drawn.width
+        height: wave.drawn.height
+        transform: Scale {
+            xScale: wave.drawn.width > 0 ? wave.width / wave.drawn.width : 1
+            yScale: wave.drawn.height > 0 ? wave.height / wave.drawn.height : 1
+        }
 
         onPaint: {
             const ctx = getContext("2d")

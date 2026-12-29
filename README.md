@@ -21,6 +21,13 @@ at a size that fits Discord.
   contacts is GitHub, to see whether there is a newer version; that can be
   switched off in the settings.
 
+## Try the Forma preview
+
+Launch `zenith-clips --forma-editor` on Linux or start `zenith-clips.exe`
+with `--forma-editor` on Windows. The [preview](docs/forma-editor.md)
+shares clips and settings with the classic interface. Omit the switch to
+return to classic. Add `--forma-still` to reduce motion.
+
 ## Install
 
 On Windows, run the setup program from the
@@ -119,6 +126,20 @@ During games controls when the buffer runs. The selected display can include
 the desktop, other windows and notifications, including for 30 seconds after
 a game closes. Windows can switch from a game window to monitor capture.
 Linux normally keeps the buffer in memory. Windows uses a temporary disk ring.
+
+AV1 High and Ultra reserve more space for fast motion. These are constant
+video bitrate targets in Mbps. Audio adds to the buffer and file size.
+
+| Recording | High | Ultra |
+|---|---:|---:|
+| 720p at 30 fps | 6 | 10 |
+| 720p at 60 fps | 10 | 16 |
+| 1080p at 60 fps | 16 | 25 |
+| 1440p at 60 fps | 25 | 40 |
+| 1440p at 120 fps | 40 | 65 |
+
+Other sizes and frame rates scale from these targets. Settings shows the
+estimate for the selected display. Export size limits are independent.
 
 Check both game sound and chat before exporting. Unrecognized voice programs
 can remain in game sound. On Windows, if multiple detected voice apps cannot

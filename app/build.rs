@@ -66,7 +66,7 @@ fn main() {
         .qt_module("Quick")
         .qt_module("OpenGL")
         .files(bridges)
-        .cpp_files(["cpp/mpvitem.h", "cpp/mpvitem.cpp"])
+        .cpp_files(["cpp/mpvitem.h", "cpp/mpvitem.cpp", "cpp/forma_track.h", "cpp/forma_item.cpp", "cpp/forma_accessible.cpp"])
         // The folder's own list of its singletons, beside the files: a file
         // finds its neighbours through the folder first.
         .qrc_resources([
@@ -74,6 +74,7 @@ fn main() {
             // The typefaces, so the look does not depend on what is installed.
             "fonts/Anton-Regular.ttf",
             "fonts/Inter.ttf",
+            "fonts/Outfit-Regular.ttf", "fonts/Outfit-SemiBold.ttf", "fonts/SpaceGrotesk-VF.ttf",
             "fonts/IBMPlexMono-Regular.ttf",
             "fonts/IBMPlexMono-Medium.ttf",
         ])

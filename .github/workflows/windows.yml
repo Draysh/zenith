@@ -78,8 +78,6 @@ jobs:
           gh release download $env:MPV_RELEASE --repo shinchiro/mpv-winbuild-cmake --pattern $env:MPV_FILE --dir deps
           Checked "deps\$env:MPV_FILE" $env:MPV_SHA256
           7z x "deps\$env:MPV_FILE" -odeps\mpv -y | Out-Null
-          # The library as MSVC links it, from the list of what it exports.
-          lib /def:deps\mpv\mpv.def /name:libmpv-2.dll /out:deps\mpv\mpv.lib /machine:x64
           gh release download $env:FFMPEG_RELEASE --repo BtbN/FFmpeg-Builds --pattern "$env:FFMPEG_BUILD.zip" --dir deps
           Checked "deps\$env:FFMPEG_BUILD.zip" $env:FFMPEG_SHA256
           Expand-Archive "deps\$env:FFMPEG_BUILD.zip" -DestinationPath deps
@@ -95,15 +93,6 @@ jobs:
       - name: Build
         shell: pwsh
         run: .\dist\windows\build.ps1
-      # Kept a day, for trying a build that is not a release. A full
-      # artifact store must not stop the build: the release does not use it.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: inputs.release_tag == ''
-        continue-on-error: true
-        with:
-          name: windows-setup
-          path: out/*-setup.exe
-          retention-days: 1
       - name: Tests
         env:
           # A green run means the tests that need ffmpeg ran.
@@ -121,6 +110,10 @@ jobs:
         shell: pwsh
         timeout-minutes: 15
         run: .\dist\windows\smoke.ps1 -DisposableVM
+      - name: Exercise installed Forma settings, consent, editing and export
+        shell: pwsh
+        timeout-minutes: 8
+        run: .\tests\windows-forma.ps1 -AppDir "$env:LOCALAPPDATA\Programs\Zenith" -WorkDir "$env:RUNNER_TEMP"
       - name: Into the release's draft
         id: upload
         if: inputs.release_tag != ''

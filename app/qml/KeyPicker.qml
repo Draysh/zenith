@@ -19,13 +19,30 @@ Rectangle {
     Accessible.role: Accessible.Button
     Accessible.name: listening ? "Press the key to use" : "Clip key: " + value + ". Press to change."
     Accessible.onPressAction: { armed = true; forceActiveFocus() }
-    onActiveFocusChanged: if (!activeFocus) { armed = false }
+    onActiveFocusChanged: if (!activeFocus) { armed = false; problem = "" }
+    onVisibleChanged: if (!visible) { armed = false; problem = "" }
 
-    implicitWidth: Math.max(180, label.implicitWidth + 32)
+    implicitWidth: Math.max(180, Math.ceil(label.implicitWidth) + (Theme.liquid ? 68 : 32))
     implicitHeight: 36
     radius: Theme.radius
-    color: listening ? Theme.raised : area.containsMouse ? Theme.raised : Theme.surface
-    border.width: listening ? 2 : 1
+    color: Theme.liquid ? "transparent" : listening ? Theme.raised : area.containsMouse ? Theme.raised : Theme.surface
+    border.width: Theme.liquid ? 0 : listening ? 2 : 1
+    FormaSkin {
+        active: picker.visible && Theme.liquid
+        kind: "field"
+        model: ({focus: picker.listening})
+        over: area.containsMouse ? 1 : 0
+    }
+    Icon {
+        visible: Theme.liquid
+        anchors.left: parent.left
+        anchors.leftMargin: 12
+        anchors.verticalCenter: parent.verticalCenter
+        name: "keyboard"
+        pixel: true
+        size: 18
+        color: picker.listening ? Theme.accent : Theme.textDim
+    }
     border.color: listening ? Theme.action : Theme.line
     Behavior on color { ColorAnimation { duration: Theme.quick } }
 
@@ -73,6 +90,13 @@ Rectangle {
     }
 
     Keys.onPressed: event => {
+        if (Theme.liquid && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+            armed = false
+            problem = ""
+            event.accepted = false
+            return
+        }
+        if (Theme.liquid && event.isAutoRepeat) { event.accepted = true; return }
         if (!armed) {
             if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 armed = true
@@ -98,6 +122,7 @@ Rectangle {
     Text {
         id: label
         anchors.centerIn: parent
+        anchors.horizontalCenterOffset: Theme.liquid ? 10 : 0
         text: picker.listening ? "Press the key…" : picker.value
         color: picker.listening ? Theme.action : Theme.text
         font.family: picker.listening ? Theme.family : Theme.monoFamily

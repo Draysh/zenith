@@ -86,6 +86,7 @@ jobs:
   linux:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
+      source_digest: ${{ steps.upload.outputs.source_digest }}
     needs: draft
     if: needs.draft.outputs.new == 'true'
     runs-on: ubuntu-latest
@@ -95,7 +96,7 @@ jobs:
       TAG: ${{ needs.draft.outputs.tag }}
     steps:
       - name: What the build needs
-        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg glib2 noto-fonts github-cli
+        run: pacman -Syu --noconfirm git rustup qt6-base qt6-declarative mpv sqlite ffmpeg glib2 noto-fonts github-cli python
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The Rust that rust-toolchain.toml names, the same as everywhere else.
       - run: rustup show
@@ -128,6 +129,10 @@ jobs:
         run: ./dist/release/build-linux.sh
       - name: Verify the installed Linux package
         run: sh tests/package-linux.sh out/*.tar.gz
+      - name: Assemble matching source and runtime recipes
+        run: |
+          bash dist/release/runtime-sources.sh "out/zenith-${TAG#v}-linux-x86_64.tar.gz" runtime.tar.gz
+          sh dist/release/source.sh out runtime.tar.gz
       - name: Into the draft
         id: upload
         env:
@@ -137,7 +142,10 @@ jobs:
           file="out/zenith-${TAG#v}-linux-x86_64.tar.gz"
           hash=$(sha256sum "$file")
           echo "digest=${hash%% *}" >> "$GITHUB_OUTPUT"
-          gh release upload "$TAG" "$file" --repo "$RELEASES" --clobber
+          src="out/zenith-${TAG#v}-source.tar.gz"
+          source_hash=$(sha256sum "$src")
+          echo "source_digest=${source_hash%% *}" >> "$GITHUB_OUTPUT"
+          gh release upload "$TAG" "$file" "$src" --repo "$RELEASES" --clobber
       # Kept for the next release, and for the checks of every branch.
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -166,6 +174,7 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.draft.outputs.tag }}
+      SOURCE_SHA256: ${{ needs.linux.outputs.source_digest }}
       LINUX_SHA256: ${{ needs.linux.outputs.digest }}
       WINDOWS_SHA256: ${{ needs.windows.outputs.digest }}
     steps:
@@ -180,6 +189,9 @@ jobs:
           gh release download "$TAG" --repo "$RELEASES" --dir out
           sh dist/release/verify-draft.sh out
           ./dist/release/notes.sh "$TAG" > notes.md
+          cp notes.md app-notes.md
+          printf '\n[Source code and build recipes](https://github.com/%s/releases/download/%s/zenith-%s-source.tar.gz) · [Browse this revision](https://github.com/%s/tree/%s) · [Windows runtime sources](https://github.com/%s/blob/%s/docs/windows-runtime.md)\n' \
+            "$RELEASES" "$TAG" "${TAG#v}" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> notes.md
           ls -la out
       # Built before the key is handed over: what is compiled on the way
       # (every dependency's build script) never sees it.
@@ -191,15 +203,15 @@ jobs:
           ZENITH_SIGNING_PASSWORD: ${{ secrets.ZENITH_SIGNING_PASSWORD }}
         run: |
           sh dist/release/verify-draft.sh out
-          ./target/release/zenith-sign manifest "${TAG#v}" notes.md out
-          ./target/release/zenith-sign sign "out/zenith-${TAG#v}-linux-x86_64.tar.gz" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe" out/latest.json
+          ./target/release/zenith-sign manifest "${TAG#v}" app-notes.md out
+          ./target/release/zenith-sign sign "out/zenith-${TAG#v}-linux-x86_64.tar.gz" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe" "out/zenith-${TAG#v}-source.tar.gz" out/latest.json
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
           test "$(./dist/release/state.sh "$TAG")" = true
           gh release upload "$TAG" --repo "$RELEASES" --clobber \
-            "out/zenith-${TAG#v}-linux-x86_64.tar.gz.minisig" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe.minisig" out/latest.json out/latest.json.minisig
+            "out/zenith-${TAG#v}-linux-x86_64.tar.gz.minisig" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe.minisig" "out/zenith-${TAG#v}-source.tar.gz.minisig" out/latest.json out/latest.json.minisig
           gh release download "$TAG" --repo "$RELEASES" --dir final
           sh dist/release/verify-draft.sh final
           for signature in out/*.minisig out/latest.json; do

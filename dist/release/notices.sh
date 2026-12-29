@@ -38,7 +38,8 @@ fi
 cargo tree --locked --prefix none --edges normal --format '{p} {l}' -p zenith -p zenith-daemon > "$dest/rust-dependencies.txt"
 sed -i -E 's/ \(\*\)$//; s@ \(/[^)]*\)@@g; /^$/d' "$dest/rust-dependencies.txt"
 LC_ALL=C sort -u -o "$dest/rust-dependencies.txt" "$dest/rust-dependencies.txt"
+python3 dist/release/rust-notices.py "$dest"
 (cd "$1" && find . -type f | LC_ALL=C sort > notices/files.txt)
-for name in LICENSE NOTICES.md OFL-Anton.txt OFL-IBMPlexMono.txt OFL-Inter.txt Forma-MIT.txt Forma-third-party.txt OFL-Outfit.txt OFL-SpaceGrotesk.txt rust-dependencies.txt files.txt; do
+for name in LICENSE NOTICES.md OFL-Anton.txt OFL-IBMPlexMono.txt OFL-Inter.txt Forma-MIT.txt Forma-third-party.txt OFL-Outfit.txt OFL-SpaceGrotesk.txt rust-dependencies.txt rust-notices.txt files.txt; do
     test -s "$dest/$name"
 done

@@ -12,8 +12,15 @@ printf linux > "$linux"
 printf windows > "$windows"
 LINUX_SHA256=$(digest "$linux")
 WINDOWS_SHA256=$(digest "$windows")
-export LINUX_SHA256 WINDOWS_SHA256
+src="$dir/zenith-1.2.3-source.tar.gz"
+SOURCE_SHA256=$(printf source | sha256sum | cut -d' ' -f1)
+export LINUX_SHA256 WINDOWS_SHA256 SOURCE_SHA256
+reject missing-source
+printf wrong > "$src"
+reject altered-source
+printf source > "$src"
 verify
+touch "$src.minisig"
 touch "$linux.minisig" "$windows.minisig" "$dir/latest.json" "$dir/latest.json.minisig"
 verify
 touch "$dir/old-setup.exe"

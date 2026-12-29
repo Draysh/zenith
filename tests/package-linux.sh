@@ -65,6 +65,8 @@ for file in LICENSE dist/NOTICES.md app/fonts/OFL-*.txt; do
 done
 (cd "$runtime" && find . -type f | LC_ALL=C sort) > "$scratch/actual"
 cmp "$scratch/actual" "$runtime/notices/files.txt"
+grep -q '^=== rusqlite ' "$runtime/notices/rust-notices.txt"
+grep -q '^=== cxx-qt ' "$runtime/notices/rust-notices.txt"
 grep -q 'zenith-core ' "$runtime/notices/rust-dependencies.txt"
 if test -f "$runtime/notices/runtime-packages.txt"; then
     for pair in qt6-base:LGPL-3.0-only.txt icu:LICENSE libjpeg-turbo:README.ijg; do

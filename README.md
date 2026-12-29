@@ -43,7 +43,7 @@ cd dist/arch && makepkg -si
 systemctl --user enable --now zenithd
 ```
 
-On any other Linux distribution, unpack the `.tar.gz` from the
+On any other Linux distribution, unpack the file ending in `-linux-x86_64.tar.gz` from the
 [latest release](https://github.com/Draysh/zenith-releases/releases/latest)
 and run the `install.sh` in it:
 
@@ -98,6 +98,14 @@ user folder). Settings are in the app, and on Linux in
 
 Games are found through Steam (and, on Windows, the other launchers); for anything else, set Capture to
 "Always" in the settings.
+
+## Source downloads
+
+The release file ending in `-source.tar.gz` includes the matching Zenith
+revision, locked Rust sources, build scripts and Linux runtime recipes.
+Extract `linux-runtime-sources.tar.gz` inside it for the Arch packages,
+patches, upstream references and Qt source snapshots. See the
+[Windows runtime guide](docs/windows-runtime.md) for Windows source links.
 
 ## Working on it
 

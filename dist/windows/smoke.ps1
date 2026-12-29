@@ -17,7 +17,7 @@
 #
 # Nothing here waits without a limit: a program that hangs is ended and
 # said to have hung, so the build never sits on it.
-param([switch]$DisposableVM, [switch]$CaptureDesktop)
+param([switch]$DisposableVM, [switch]$CaptureDesktop, [string]$Previous)
 . (Join-Path $PSScriptRoot "smoke-result.ps1")
 if (-not $DisposableVM) { throw "Run with -DisposableVM in a fresh test VM. This installs and updates Zenith." }
 foreach ($folder in @("$env:APPDATA\Zenith", "$env:LOCALAPPDATA\Zenith", "$env:LOCALAPPDATA\Programs\Zenith")) {
@@ -75,10 +75,30 @@ function Stop-Zenith {
 
 # --- 1. install ------------------------------------------------------------
 $setup = Get-ChildItem out\*-setup.exe | Select-Object -First 1
+$app = Join-Path $env:LOCALAPPDATA "Programs\Zenith"
+if ($Previous) {
+    $expected = "f648749391a3f9b7c9caee17c13502b2899dff4378b54b0255ed4d33fa4d3d7b"
+    if ((Get-FileHash -LiteralPath $Previous -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) {
+        throw "Expected the published 0.12.2 installer"
+    }
+    if ((Run $Previous "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" 300) -ne 0) { throw "Previous install failed" }
+    Start-Sleep -Seconds 5
+    Stop-Zenith
+    $old = (Get-FileHash "$app\zenith-clips.exe" -ErrorAction Stop).Hash
+    # An update must preserve a disabled Start with Windows setting.
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    Remove-ItemProperty -LiteralPath $key -Name Zenith -ErrorAction Stop
+}
 Say "== install $($setup.Name)"
 $installCode = Run $setup.FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$out\install.log`"" 300
 if ($installCode -ne 0) { throw "Installation failed with code $installCode" }
-$app = Join-Path $env:LOCALAPPDATA "Programs\Zenith"
+if ($Previous) {
+    $installed = (Get-FileHash "$app\zenith-clips.exe" -ErrorAction Stop).Hash
+    $built = (Get-FileHash "out\stage\zenith-clips.exe" -ErrorAction Stop).Hash
+    if ($installed -eq $old -or $installed -ne $built) { throw "Candidate did not replace 0.12.2" }
+    if (Get-ItemPropertyValue $key Zenith -ErrorAction SilentlyContinue) { throw "Update enabled autostart" }
+    Say "RESULT upgraded from 0.12.2 and kept autostart disabled"
+}
 $inventory = Join-Path $app "notices\files.txt"
 if (-not (Test-Path $inventory)) { throw "No installed runtime inventory" }
 foreach ($entry in Get-Content $inventory) {

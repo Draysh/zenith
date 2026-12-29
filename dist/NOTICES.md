@@ -18,7 +18,11 @@ Windows packages include Qt, libmpv, FFmpeg with its shared codec libraries
 and SQLite. The Windows build workflow records the exact runtime archives and
 checksums. Components retain their respective licenses.
 
-Before publishing, review the inventory for newly bundled libraries and
-include their upstream notices and corresponding source as applicable.
+Find the matching source archive beside your installer at
+https://github.com/Draysh/zenith-releases/releases. It contains Zenith,
+the Rust dependencies, build scripts and linux-runtime-sources.tar.gz.
+For the Windows media libraries and Qt see docs/windows-runtime.md
+in the source archive or windows-runtime.md in the Windows notices.
+See rust-notices.txt for the Rust dependency notices.
 Linux installs these files in ~/.local/lib/zenith/<version>/notices.
 Windows installs them in the notices folder next to zenith-clips.exe.

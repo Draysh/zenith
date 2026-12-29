@@ -1,7 +1,7 @@
 # Build Zenith for Windows and its setup program:
 #   out\Zenith-<version>-windows-x86_64-setup.exe
 #
-# Needs, besides Rust and Qt 6 (qmake and windeployqt on the PATH):
+# Needs Rust, Python 3.11+ and Qt 6.8.3 (qmake and windeployqt on the PATH):
 #   MPV_DIR     a libmpv development folder: include\mpv\*.h, libmpv-2.dll, optional mpv.lib
 #   FFMPEG_DIR  an ffmpeg build: bin\ffmpeg.exe, bin\ffprobe.exe and their DLLs, LICENSE.txt
 #   ISCC        Inno Setup's compiler (default: its usual place)
@@ -47,6 +47,9 @@ foreach ($filter in "ddagrab", "gfxcapture") {
 $notices = Join-Path $stage "notices"
 New-Item -ItemType Directory -Force $notices | Out-Null
 Copy-Item (Join-Path $env:FFMPEG_DIR "LICENSE.txt") (Join-Path $notices "FFmpeg-LICENSE.txt")
+if ((& qmake -query QT_VERSION) -ne '6.8.3') { throw 'Review the Qt runtime source and notice pins before changing Qt' }
+& python dist/windows/runtime.py $stage
+if ($LASTEXITCODE -ne 0) { throw 'Could not verify Windows runtime sources and notices' }
 Copy-Item vendor\forma-engine\LICENSE (Join-Path $notices "Forma-MIT.txt")
 Copy-Item vendor\forma-engine\THIRD_PARTY.txt (Join-Path $notices "Forma-third-party.txt")
 Copy-Item vendor\forma-engine\assets\Outfit-LICENSE (Join-Path $notices "OFL-Outfit.txt")
@@ -56,11 +59,13 @@ cargo tree --locked --prefix none --edges normal --format "{p} {l}" -p zenith -p
     ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \([A-Za-z]:[^)]*\)', '' } |
     Sort-Object -Unique | Set-Content (Join-Path $notices "rust-dependencies.txt") -Encoding utf8
 if ($LASTEXITCODE -ne 0) { throw "Could not enumerate Rust dependencies" }
+& python dist/release/rust-notices.py $notices
+if ($LASTEXITCODE -ne 0) { throw "Could not collect Rust notices" }
 New-Item -ItemType File -Force (Join-Path $notices "files.txt") | Out-Null
 $root = (Resolve-Path $stage).Path
 Get-ChildItem $stage -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) } |
     Sort-Object | Set-Content (Join-Path $notices "files.txt") -Encoding utf8
-foreach ($notice in @("LICENSE", "NOTICES.md", "FFmpeg-LICENSE.txt", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "Forma-MIT.txt", "Forma-third-party.txt", "OFL-Outfit.txt", "OFL-SpaceGrotesk.txt", "rust-dependencies.txt")) {
+foreach ($notice in @("LICENSE", "NOTICES.md", "FFmpeg-LICENSE.txt", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "Forma-MIT.txt", "Forma-third-party.txt", "OFL-Outfit.txt", "OFL-SpaceGrotesk.txt", "rust-dependencies.txt", "rust-notices.txt", "windows-runtime.md", "windows-binaries.sha256")) {
     if (-not (Test-Path (Join-Path $notices $notice))) { throw "Missing $notice" }
 }
 $iscc = if ($env:ISCC) { $env:ISCC } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }

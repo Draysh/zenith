@@ -106,14 +106,33 @@ jobs:
           cargo test --locked -p zenith-core -p zenith-daemon -p zenith-rec --features zenith-core/bundled-sqlite
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tests\windows-smoke.ps1
-      - name: Install, update and save synthetic clips on the disposable runner
+      - name: Download the previous installer for the upgrade check
+        shell: pwsh
+        run: |
+          $uri = 'https://github.com/Draysh/zenith-releases/releases/download/v0.12.2/Zenith-0.12.2-windows-x86_64-setup.exe'
+          Invoke-WebRequest -Uri $uri -OutFile "$env:RUNNER_TEMP/previous.exe"
+      - name: Install, upgrade and save synthetic clips on the disposable runner
         shell: pwsh
         timeout-minutes: 15
-        run: .\dist\windows\smoke.ps1 -DisposableVM
+        run: .\dist\windows\smoke.ps1 -DisposableVM -Previous "$env:RUNNER_TEMP/previous.exe"
       - name: Exercise installed Forma settings, consent, editing and export
         shell: pwsh
         timeout-minutes: 8
         run: .\tests\windows-forma.ps1 -AppDir "$env:LOCALAPPDATA\Programs\Zenith" -WorkDir "$env:RUNNER_TEMP"
+      - name: Verify normal uninstall on the disposable runner
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/Zenith'
+          $uninstallers = @(Get-ChildItem -LiteralPath $app -Filter 'unins*.exe')
+          if ($uninstallers.Count -ne 1) { throw 'Expected one test uninstaller' }
+          $process = Start-Process -FilePath $uninstallers[0].FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw 'Uninstall failed' }
+          foreach ($name in 'zenith-clips.exe','zenithd.exe','zenith-rec.exe') {
+              if (Test-Path (Join-Path $app $name)) { throw "$name remained after uninstall" }
+          }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (Get-ItemPropertyValue $key Zenith -ErrorAction SilentlyContinue) { throw 'Autostart remained' }
       - name: Into the release's draft
         id: upload
         if: inputs.release_tag != ''

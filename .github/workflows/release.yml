@@ -189,9 +189,6 @@ jobs:
           gh release download "$TAG" --repo "$RELEASES" --dir out
           sh dist/release/verify-draft.sh out
           ./dist/release/notes.sh "$TAG" > notes.md
-          cp notes.md app-notes.md
-          printf '\n[Source code and build recipes](https://github.com/%s/releases/download/%s/zenith-%s-source.tar.gz) · [Browse this revision](https://github.com/%s/tree/%s) · [Windows runtime sources](https://github.com/%s/blob/%s/docs/windows-runtime.md)\n' \
-            "$RELEASES" "$TAG" "${TAG#v}" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> notes.md
           ls -la out
       # Built before the key is handed over: what is compiled on the way
       # (every dependency's build script) never sees it.
@@ -203,7 +200,7 @@ jobs:
           ZENITH_SIGNING_PASSWORD: ${{ secrets.ZENITH_SIGNING_PASSWORD }}
         run: |
           sh dist/release/verify-draft.sh out
-          ./target/release/zenith-sign manifest "${TAG#v}" app-notes.md out
+          ./target/release/zenith-sign manifest "${TAG#v}" notes.md out
           ./target/release/zenith-sign sign "out/zenith-${TAG#v}-linux-x86_64.tar.gz" "out/Zenith-${TAG#v}-windows-x86_64-setup.exe" "out/zenith-${TAG#v}-source.tar.gz" out/latest.json
       - name: Publish
         env:
@@ -217,6 +214,9 @@ jobs:
           for signature in out/*.minisig out/latest.json; do
             cmp "$signature" "final/${signature#out/}"
           done
+          # Append download links to the public page after signing the in-app notes.
+          printf '\n[Source code and build recipes](https://github.com/%s/releases/download/%s/zenith-%s-source.tar.gz) · [Browse this revision](https://github.com/%s/tree/%s) · [Windows runtime sources](https://github.com/%s/blob/%s/docs/windows-runtime.md)\n' \
+            "$RELEASES" "$TAG" "${TAG#v}" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> notes.md
           sh dist/release/publish.sh
       # The released commit is named by its version from now on.
       - name: The tag

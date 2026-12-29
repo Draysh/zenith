@@ -132,7 +132,7 @@ jobs:
               if (Test-Path (Join-Path $app $name)) { throw "$name remained after uninstall" }
           }
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-          if (Get-ItemPropertyValue $key Zenith -ErrorAction SilentlyContinue) { throw 'Autostart remained' }
+          if ((Get-Item -LiteralPath $key -ErrorAction Stop).GetValueNames() -contains "Zenith") { throw 'Autostart remained' }
       - name: Into the release's draft
         id: upload
         if: inputs.release_tag != ''

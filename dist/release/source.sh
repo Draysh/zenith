@@ -17,6 +17,17 @@ tree="$scratch/$name"
 mkdir -p "$tree" "$out"
 tar -xf "$scratch/checkout.tar" -C "$tree"
 cp "$runtime" "$tree/linux-runtime-sources.tar.gz"
+# Also include Windows media sources and the recipes used to build
+# their dependencies. Do not execute code from the downloaded archives.
+mkdir "$tree/windows-sources"
+while read -r hash url; do
+    project=$(printf '%s' "$url" | cut -d/ -f5)
+    revision=${url##*/}
+    case "$project$revision" in ''|*[!A-Za-z0-9._-]*) exit 1 ;; esac
+    archive="$tree/windows-sources/$project-$revision.tar.gz"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 "$url" -o "$archive"
+    printf '%s  %s\n' "$hash" "$archive" | sha256sum -c -
+done < "$tree/dist/windows/runtime-sources.sha256"
 printf '%s\n' "$GITHUB_SHA" > "$tree/REVISION"
 (
     cd "$tree"

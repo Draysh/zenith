@@ -266,6 +266,13 @@ inline bool keepLog(const QString& path)
     setvbuf(stderr, nullptr, _IONBF, 0);
     // Rust writes to what Windows calls the error output, not to C's.
     SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+    // GUI builds can route Qt messages to the Windows debugger instead.
+    if (qEnvironmentVariableIsSet("ZENITH_TEST_DIR")) {
+      qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& context, const QString& message) {
+        const auto line = qFormatLogMessage(type, context, message).toUtf8();
+        fprintf(stderr, "%s\n", line.constData());
+      });
+    }
     kept = true;
   }
   SetUnhandledExceptionFilter(wentDown);

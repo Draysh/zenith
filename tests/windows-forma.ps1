@@ -60,7 +60,7 @@ function Invoke-FormaTest([string]$Name, [string[]]$Options, [string[]]$Expected
     }
     $log = Get-Content -Raw -LiteralPath (Join-Path $folder $logName)
     if ($process.ExitCode -ne 0 -or $log -match 'binding loop|database is locked|TypeError|ReferenceError|is not a type|Cannot assign|Unable to assign|failed to load component|Cannot load font') {
-        throw "Forma $Name failed. $log"
+        throw "Forma $Name failed with exit code $($process.ExitCode). $log"
     }
     foreach ($marker in $Expected) {
         if (-not $log.Contains($marker)) { throw "Forma $Name missed '$marker'. $log" }
@@ -69,31 +69,48 @@ function Invoke-FormaTest([string]$Name, [string[]]$Options, [string[]]$Expected
     return $log
 }
 
-$null = Invoke-FormaTest 'welcome' @('--selftest','--welcome','--welcome-at','2','--defer-consent') @(
+# Independent profiles should all run even if an earlier scenario failed.
+$failures = [System.Collections.Generic.List[string]]::new()
+function Test-Scenario([scriptblock]$Action) {
+    try { & $Action } catch {
+        $failures.Add($_.Exception.Message)
+        Write-Warning $_.Exception.Message
+    }
+}
+Test-Scenario {
+    $null = Invoke-FormaTest 'welcome' @('--selftest','--welcome','--welcome-at','2','--defer-consent') @(
     'selftest: stale untouched setup blocked and choices reviewed', 'recording allowed false')
-$null = Invoke-FormaTest 'settings' @('--selftest','--settings') @(
+}
+Test-Scenario {
+    $null = Invoke-FormaTest 'settings' @('--selftest','--settings') @(
     'selftest: focused settings exit passed', 'selftest: stale settings cannot re-enable the microphone',
     'selftest: live, saved and restored palette', 'selftest: settings')
+}
 & $encoder -nostdin -v error -f lavfi -i testsrc2=size=480x270:rate=30 -f lavfi -i sine `
     -map 0:v -map 1:a -map 1:a -map 1:a -c:v libx264 -preset ultrafast -c:a aac -t 9 $video
 if ($LASTEXITCODE -ne 0) { throw 'Failed to generate the Forma test video' }
-$shot = Join-Path $root 'library.png'
-$null = Invoke-FormaTest 'library' @('--forma-demo','--test-clip',$video,'--shot',$shot) @('==== closed')
-if ([BitConverter]::ToString([IO.File]::ReadAllBytes($shot), 0, 8) -ne '89-50-4E-47-0D-0A-1A-0A') {
-    throw 'The installed Forma library did not produce a PNG'
+Test-Scenario {
+    $shot = Join-Path $root 'library.png'
+    $null = Invoke-FormaTest 'library' @('--forma-demo','--test-clip',$video,'--shot',$shot) @('==== closed')
+    if ([BitConverter]::ToString([IO.File]::ReadAllBytes($shot), 0, 8) -ne '89-50-4E-47-0D-0A-1A-0A') {
+        throw 'The installed Forma library did not produce a PNG'
+    }
 }
 foreach ($name in 'editor','still') {
-    $options = @('--selftest','--edit','--test-clip',$video)
-    if ($name -eq 'still') { $options += '--forma-still' }
-    $log = Invoke-FormaTest $name $options @(
-        'selftest: post-export feed, rename and audio labels passed', 'selftest: undone; the clip is as it was')
-    if ($log -notmatch 'selftest: exported (.+) [0-9]+ bytes ok') { throw 'No completed export' }
-    $file = Get-Item -LiteralPath $Matches[1]
-    if ($file.Length -gt 20000000) { throw 'Export exceeded the Discord preset' }
-    $media = & $probe -v error -show_entries stream=codec_type:format=duration -of json $file.FullName | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or (($media.streams.codec_type | Sort-Object) -join ',') -ne 'audio,video' -or
-        [double]$media.format.duration -lt 6.1 -or [double]$media.format.duration -gt 6.5) {
-        throw "Invalid Forma $name export"
+    Test-Scenario {
+        $options = @('--selftest','--edit','--test-clip',$video)
+        if ($name -eq 'still') { $options += '--forma-still' }
+        $log = Invoke-FormaTest $name $options @(
+            'selftest: post-export feed, rename and audio labels passed', 'selftest: undone; the clip is as it was')
+        if ($log -notmatch 'selftest: exported (.+) [0-9]+ bytes ok') { throw 'No completed export' }
+        $file = Get-Item -LiteralPath $Matches[1]
+        if ($file.Length -gt 20000000) { throw 'Export exceeded the Discord preset' }
+        $media = & $probe -v error -show_entries stream=codec_type:format=duration -of json $file.FullName | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or (($media.streams.codec_type | Sort-Object) -join ',') -ne 'audio,video' -or
+            [double]$media.format.duration -lt 6.1 -or [double]$media.format.duration -gt 6.5) {
+            throw "Invalid Forma $name export"
+        }
+        Write-Host "Verified $name export with mixed audio and trimmed video"
     }
-    Write-Host "Verified $name export with mixed audio and trimmed video"
 }
+if ($failures.Count) { throw "$($failures.Count) installed Forma scenarios failed" }

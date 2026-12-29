@@ -539,7 +539,9 @@ Window {
     // how that went on the terminal, and quit. Leaves the clip as it was.
     // `--settings --selftest`: change three settings and keep them.
     Timer {
-        interval: 1500
+        id: selfTest
+        property int waiting: 0
+        interval: waiting === 0 ? 1500 : 200
         running: Qt.application.arguments.indexOf("--selftest") >= 0
         onTriggered: {
             if (Qt.application.arguments.includes("--close-on-undo")) {
@@ -561,15 +563,27 @@ Window {
                 return !!kept.audio && kept.audio.microphone === enabled
             }
             if (Qt.application.arguments.includes("--welcome")) {
-                if (page.step !== "record" || !page.needsConsent || page.audioInView) { Qt.exit(1); return }
+                // Probing Windows capture devices can outlast the initial timer.
+                // Wait for the same decision and layout the user sees, including
+                // the six-second fallback when hardware does not answer.
+                if (page.step === "checking" && selfTest.waiting < 40) {
+                    selfTest.waiting++
+                    selfTest.restart()
+                    return
+                }
+                console.log("selftest: welcome step", page.step, "needs consent", page.needsConsent,
+                            "audio visible", page.audioInView, "waits", selfTest.waiting)
+                if (page.step !== "record" || !page.needsConsent || page.audioInView) {
+                    console.error("selftest: expected compact recording consent"); Qt.exit(1); return
+                }
                 page.reviewOptions()
-                if (!page.audioInView || Settings.recordingAllowed()) { Qt.exit(1); return }
-                if (page.cfg.audio.microphone || !setOtherMic(true)) { Qt.exit(1); return }
+                if (!page.audioInView || Settings.recordingAllowed()) { console.error("selftest: reviewing audio must not enable recording"); Qt.exit(1); return }
+                if (page.cfg.audio.microphone || !setOtherMic(true)) { console.error("selftest: second window could not change microphone"); Qt.exit(1); return }
                 page.next()
-                if (!page.saveBlocked || !page.cfg.audio.microphone || Settings.recordingAllowed()) { Qt.exit(1); return }
+                if (!page.saveBlocked || !page.cfg.audio.microphone || Settings.recordingAllowed()) { console.error("selftest: stale consent was not blocked"); Qt.exit(1); return }
                 page.discardSettings()
                 page.set("audio", "microphone", false)
-                if (!page.flush() || JSON.parse(Settings.load()).audio.microphone) { Qt.exit(1); return }
+                if (!page.flush() || JSON.parse(Settings.load()).audio.microphone) { console.error("selftest: microphone choice did not persist"); Qt.exit(1); return }
                 console.log("selftest: stale untouched setup blocked and choices reviewed")
                 if (!Qt.application.arguments.includes("--defer-consent")) {
                     // Opposite order. Another setup window queued a change

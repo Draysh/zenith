@@ -39,7 +39,8 @@ Item {
                 height: meter.compact ? 5 : 13
                 radius: 1.5
                 color: index >= meter.fraction * cells.count ? Theme.line :
-                       meter.level > 1 && index === cells.count-1 ? Theme.record : Theme.accent
+                       meter.level > 1 && index === cells.count-1 ? Theme.record :
+                       Theme.moonrise && index < cells.count * 0.90 ? Theme.text : Theme.accent
             }
             id: cells
         }

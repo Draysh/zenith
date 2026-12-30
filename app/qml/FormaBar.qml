@@ -18,7 +18,11 @@ Item {
         Text {
             text: bar.mixing ? "Mixer" : "Timeline"
             anchors.verticalCenter: parent.verticalCenter
-            font.family: Theme.titleFamily; font.weight: Font.DemiBold; font.pixelSize: 22; color: Theme.text
+            font.family: Theme.moonrise ? Theme.editorial : Theme.titleFamily
+            font.weight: Theme.moonrise ? Font.Normal : Font.DemiBold
+            font.italic: Theme.moonrise
+            font.pixelSize: Theme.moonrise ? 28 : 22
+            color: Theme.text
         }
         Btn {
             visible: !bar.mixing
@@ -37,15 +41,32 @@ Item {
     Item {
         x: bar.barX; y: bar.barY
         width: bar.barWidth; height: 38
-        FormaSkin { kind: "capsule"; active: bar.visible }
+        // Keep the timecodes legible through startup, resize or a rejected frame.
+        Rectangle {
+            anchors.fill: parent
+            visible: !capsule.painted
+            radius: width > 60 ? height / 2 : 8
+            color: Theme.surface
+        }
+        FormaSkin { id: capsule; kind: "capsule"; active: bar.visible }
+        // The middle group is 154, 186 or 274 px as the frame pair returns.
+        readonly property real gutter: width < 360 ? 8 : 16
+        readonly property real clockWidth: Math.max(0, (width - (width < 360 ? 154 : width < 450 ? 186 : 274)) / 2 - gutter - 2)
         Text {
-            x: 16; anchors.verticalCenter: parent.verticalCenter
+            width: parent.clockWidth
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 11
+            x: parent.gutter; anchors.verticalCenter: parent.verticalCenter
             text: Theme.timecode(bar.position)
             color: Theme.text; font.weight: Font.DemiBold
             font.family: Theme.family; font.pixelSize: 15; font.features: { "tnum": 1 }
         }
         Text {
-            anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
+            width: parent.clockWidth
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 11
+            horizontalAlignment: Text.AlignRight
+            anchors.right: parent.right; anchors.rightMargin: parent.gutter; anchors.verticalCenter: parent.verticalCenter
             text: Theme.timecode(bar.duration)
             color: Theme.textDim; font.family: Theme.family; font.pixelSize: 14; font.features: { "tnum": 1 }
         }

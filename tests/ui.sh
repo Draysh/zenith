@@ -25,7 +25,7 @@ check_log() {
 profile library
 # A stale feed path points at a real, distinct recording.
 ffmpeg -v error -f lavfi -i color=red:size=160x90 -t 1 "$scratch/other.mp4"
-timeout 75s "$binary" "$@" --librarytest "$video" --dense-tags --recovery-test --sharing-tests "$scratch/other.mp4" --size 900x600 &
+timeout 75s "$binary" "$@" --librarytest "$video" --input-test --dense-tags --recovery-test --sharing-tests "$scratch/other.mp4" --size 900x600 &
 pid=$!
 i=0
 while ! grep -q '4 clips trashed leave' "$log" 2>/dev/null; do
@@ -68,6 +68,20 @@ test "$(sqlite3 -cmd '.timeout 3000' "$XDG_DATA_HOME/zenith-clips/library.db" "U
 wait "$pid" || { cat "$log"; exit 1; }
 test -s "$scratch/check.png"
 check_log 'librarytest: all well'
+# Guard against passing the classic branch if the preview opt-in stops
+# enabling the grid or player. LibraryTest checks the exact geometry.
+case " $* " in
+    *" --moonrise "*)
+        grep -q 'keeps at least three columns within the viewport' "$log"
+        grep -q 'Forma video at 1280x840' "$log"
+        grep -q 'compact player and export remain available' "$log"
+        grep -q 'Delete keeps the previously selected second part' "$log"
+        grep -q 'cinema failure explains how to reach export details' "$log"
+        grep -q 'Moonrise export footer stable during completion' "$log"
+        ;;
+esac
+grep -q 'completion dismisses stop confirmation' "$log"
+grep -q 'a save veto keeps the export alive' "$log"
 grep -q 'a replaced export cannot be shared again' "$log"
 grep -q 'one undo restores the entire trim' "$log"
 grep -q 'each imported track has a distinct mute action' "$log"
@@ -172,3 +186,23 @@ check_log 'no waveforms for .*target.mp4'
 test "$(wc -l < "$ZENITH_TEST_DIR/wave-attempts")" = 1
 grep -q '0:a:7' "$ZENITH_TEST_DIR/wave-attempts"
 echo "Opened the indexed clip during an unrelated scan and attempted all eight waveforms once."
+
+# A plain 8-bit gradient produces long horizontal bands on the empty
+# library. Most rows between the sidebar and the message should mix two
+# adjacent blue values, without introducing visible grain.
+if [ "${1:-}" = --forma-editor ]; then
+    profile backdrop
+    timeout 15s "$binary" "$@" --forma-demo --size 1280x720 --shot "$scratch/backdrop.png"
+    ffmpeg -v error -i "$scratch/backdrop.png" -vf crop=256:480:320:160,extractplanes=b \
+        -frames:v 1 -pix_fmt gray -f rawvideo "$scratch/blue"
+    od -An -v -tu1 -w256 "$scratch/blue" | awk '
+        { lo = hi = $1
+          for (i = 2; i <= NF; i++) {
+              if ($i < lo) lo = $i
+              if ($i > hi) hi = $i
+          }
+          if (hi - lo == 1) mixed++
+        }
+        END { print mixed+0, "of", NR, "rows have one-level dithering"
+              if (NR != 480 || mixed < 450) exit 1 }'
+fi

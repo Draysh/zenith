@@ -10,7 +10,10 @@ Flickable {
     readonly property bool compact: height < 300
     property bool grid: false
     property bool timecode: false
-    readonly property alias details: metadata.text
+    readonly property string source: !entry || unavailable ? "" :
+        entry.game + "   ·   " + Theme.day(entry.savedAt) + " " + Theme.clock(entry.savedAt)
+    readonly property string details: sourceLabel.hasStamp && !view.unavailable ? source + "\n" + metadata.text : metadata.text
+    readonly property alias sourceLabelItem: sourceLabel
     signal frameWanted()
     signal copyOriginal()
     signal showFolder()
@@ -174,14 +177,28 @@ Flickable {
             font.pixelSize: 12
             color: Theme.textDim
         }
+        ClipNameLabel {
+            id: sourceLabel
+            sourceOnly: true
+            visible: !view.unavailable && hasStamp
+            width: parent.width
+            height: Math.ceil(metadata.font.pixelSize * 1.5)
+            title: game
+            game: view.entry?.game || ""
+            savedAt: view.entry?.savedAt || 0
+            font: metadata.font
+            Accessible.role: Accessible.StaticText
+            Accessible.name: view.source
+            HoverHandler { id: sourceHover }
+            Tip { shown: sourceHover.hovered; text: view.source }
+        }
         Text {
             id: metadata
             width: parent.width
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             text: view.unavailable ? "Recording unavailable" : view.entry ?
-                view.entry.game + "   ·   " + Theme.day(view.entry.savedAt) + " " + Theme.clock(view.entry.savedAt) +
-                (view.height < 330 && view.width >= 426 ? "   ·   " : "\n") +
+                (sourceLabel.hasStamp && !view.unavailable ? "" : view.source + (view.height < 330 && view.width >= 426 ? "   ·   " : "\n")) +
                 view.entry.width + " × " + view.entry.height + "   ·   " + Math.round(view.entry.fps * 100) / 100 + " fps   ·   " +
                 Theme.timecode(view.entry.seconds) + "   ·   " + Theme.size(view.entry.bytes) : ""
             color: view.unavailable ? Theme.warnWords : Theme.textDim

@@ -48,36 +48,69 @@ impl Pen {
 
     fn play(&mut self, progress: f32) {
         let t = progress.clamp(0., 1.);
+        let (x, y, tip, cut) = (4.25_f32, 0.75_f32, 17.85_f32, 2.55_f32);
         if t == 0. {
-            self.polygon(&[(4.25, 0.75), (17.85, 9.), (4.25, 17.25)], 2.55);
+            self.polygon(&[(x, y), (tip, 9.), (x, 18. - y)], cut);
             return;
         }
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        let left = lerp(4.25, 3.3);
-        let top = lerp(8.25, 6.85);
-        let middle = lerp(5.37, 6.85);
-        let tip = lerp(17.85, 14.7);
-        let gap = 1.8 * t;
-        let right = 6.85 * t;
-        let r = lerp(2.55, 1.35);
-        self.polygon(
-            &[
-                (left, 9. - top),
-                (9. - gap, 9. - middle),
-                (9. - gap, 9. + middle),
-                (left, 9. + top),
-            ],
-            r,
-        );
-        self.polygon(
-            &[
-                (9. + gap, 9. - middle),
-                (tip, 9. - right),
-                (tip, 9. + right),
-                (9. + gap, 9. + middle),
-            ],
-            r,
-        );
+        let bars = [(3.3, 7.2), (10.8, 14.7)];
+        let (top, r) = (9. - 6.85, 1.35);
+        if t == 1. {
+            for (l, h) in bars {
+                self.polygon(&[(l, top), (h, top), (h, 18. - top), (l, 18. - top)], r);
+            }
+            return;
+        }
+
+        // Cut the rounded Play master at x=9. At the seam the rounding
+        // starts at zero. Split the tip's Bézier at its midpoint so the
+        // two new corners unfold continuously, even on a rapid reversal.
+        let (dx, dy) = (tip - x, 9. - y);
+        let k = cut / dx.hypot(dy);
+        let seam = (9., y + (9. - x) * dy / dx);
+        let nose = tip - k * dx * 0.5;
+        let left = [
+            (x, y + cut),
+            (x, y),
+            (x + k * dx, y + k * dy),
+            seam,
+            seam,
+            seam,
+        ];
+        let right = [
+            seam,
+            seam,
+            seam,
+            (tip - k * dx, 9. - k * dy),
+            (nose, 9. - k * dy * 0.5),
+            (nose, 9.),
+        ];
+        // Let the spine lead, then the tip catch up. Both use the same
+        // spring position, with no second timer or direction-dependent pose.
+        let lead = 0.4 * t * (1. - t);
+        for ((l, h), from, phase) in [(bars[0], left, t + lead), (bars[1], right, t - lead)] {
+            let to = [
+                (l, top + r),
+                (l, top),
+                (l + r, top),
+                (h - r, top),
+                (h, top),
+                (h, top + r),
+            ];
+            let [a, b, c, d, e, f] = std::array::from_fn(|i| {
+                let (u, v) = from[i];
+                (u + (to[i].0 - u) * phase, v + (to[i].1 - v) * phase)
+            });
+            self.0.move_to(a.0, a.1);
+            self.0.quad_to(b.0, b.1, c.0, c.1);
+            self.0.line_to(d.0, d.1);
+            self.0.quad_to(e.0, e.1, f.0, f.1);
+            self.0.line_to(f.0, 18. - f.1);
+            self.0.quad_to(e.0, 18. - e.1, d.0, 18. - d.1);
+            self.0.line_to(c.0, 18. - c.1);
+            self.0.quad_to(b.0, 18. - b.1, a.0, 18. - a.1);
+            self.0.close();
+        }
     }
 }
 
@@ -164,28 +197,115 @@ impl Canvas<'_> {
     }
 }
 
+fn svg(p: Option<&Path>) -> String {
+    use std::fmt::Write;
+    use tiny_skia::PathSegment::*;
+    let mut s = String::new();
+    for op in p.into_iter().flat_map(|p| p.segments()) {
+        match op {
+            MoveTo(a) => write!(s, "M{} {}", a.x, a.y),
+            LineTo(a) => write!(s, "L{} {}", a.x, a.y),
+            QuadTo(a, b) => write!(s, "Q{} {} {} {}", a.x, a.y, b.x, b.y),
+            CubicTo(a, b, c) => {
+                write!(s, "C{} {} {} {} {} {}", a.x, a.y, b.x, b.y, c.x, c.y)
+            }
+            Close => write!(s, "Z"),
+        }
+        .unwrap();
+    }
+    s
+}
+
 impl Glyph {
+    /// Master coordinates [x, y, width, height] for the default drawing.
+    /// Vectors use 18 units. Pixel illustrations keep their cell coordinates.
+    pub fn view_box(self) -> [f32; 4] {
+        let side = if self.symbol().is_some() {
+            18.
+        } else if self.detail_frame(0).is_some() {
+            16.
+        } else {
+            self.grid().len() as f32
+        };
+        [0., 0., side, side]
+    }
+
+    /// Suggested inline baseline, measured from the top of the master.
+    /// Reserve two units below the line, or one on a compact pixel grid.
+    pub fn baseline(self) -> f32 {
+        let side = self.view_box()[3];
+        side - if side >= 16. { 2. } else { 1. }
+    }
+
+    /// Resting ink [x, y, width, height] in the default view box, including
+    /// rounded strokes. Use the full view box for layout. Empty masks have no ink.
+    pub fn ink_bounds(self) -> Option<[f32; 4]> {
+        if let Some(mark) = self.symbol() {
+            // Use the same expanded stroke as Symbol::draw. Centerline bounds
+            // alone lose the caps and joins, while control points can overstate ink.
+            let mut paths = mark.fill.iter().chain(mark.outline.iter());
+            let mut bounds = paths.next()?.compute_tight_bounds()?;
+            for path in paths {
+                bounds = bounds.join(&path.compute_tight_bounds()?)?;
+            }
+            return Some([bounds.x(), bounds.y(), bounds.width(), bounds.height()]);
+        }
+
+        let detail = self.detail_frame(0);
+        let rows = detail
+            .as_ref()
+            .map_or_else(|| self.grid(), |m| m.as_slice());
+        let n = rows.len();
+        let (mut left, mut top, mut right, mut bottom) = (n, n, 0, 0);
+        for (y, bits) in rows.iter().enumerate() {
+            for x in 0..n {
+                if bits & (1 << (n - 1 - x)) != 0 {
+                    left = left.min(x);
+                    top = top.min(y);
+                    right = right.max(x + 1);
+                    bottom = bottom.max(y + 1);
+                }
+            }
+        }
+        (right > left).then(|| {
+            [
+                left as f32,
+                top as f32,
+                (right - left) as f32,
+                (bottom - top) as f32,
+            ]
+        })
+    }
+
+    /// Button diameter and glyph viewport in logical pixels. The rounded ink
+    /// occupies about 76% of its viewport. Keep compact transports legible.
+    pub const PLAYBACK_SIZES: [(f32, f32); 5] =
+        [(0., 0.), (26., 18.), (30., 18.), (40., 24.), (62., 34.)];
+
+    /// Interpolate between optical sizes without changing the hit target.
+    pub fn playback_size(diameter: f32) -> f32 {
+        let d = diameter.max(0.);
+        for pair in Self::PLAYBACK_SIZES.windows(2) {
+            let ((x, a), (y, b)) = (pair[0], pair[1]);
+            if d <= y {
+                return a + (b - a) * (d - x) / (y - x);
+            }
+        }
+        let (x, a) = Self::PLAYBACK_SIZES.last().unwrap();
+        d * a / x
+    }
+
+    /// Filled SVG geometry on the same 18-unit master as vector_paths.
+    /// 0 is play, 1 is pause. Clip overshoot to the exact resting symbols.
+    pub fn playback_path(progress: f32) -> String {
+        let mut pen = Pen::default();
+        pen.play(progress.max(0.));
+        svg(pen.0.finish().as_ref())
+    }
+
     /// Filled and stroked SVG path data and round stroke width in a 0 0 18 18
     /// view box. Returns None for a pixel illustration or custom mask.
     pub fn vector_paths(self) -> Option<(String, String, f32)> {
-        use tiny_skia::PathSegment::*;
-        fn svg(p: Option<&Path>) -> String {
-            use std::fmt::Write;
-            let mut s = String::new();
-            for op in p.into_iter().flat_map(|p| p.segments()) {
-                match op {
-                    MoveTo(a) => write!(s, "M{} {}", a.x, a.y),
-                    LineTo(a) => write!(s, "L{} {}", a.x, a.y),
-                    QuadTo(a, b) => write!(s, "Q{} {} {} {}", a.x, a.y, b.x, b.y),
-                    CubicTo(a, b, c) => {
-                        write!(s, "C{} {} {} {} {} {}", a.x, a.y, b.x, b.y, c.x, c.y)
-                    }
-                    Close => write!(s, "Z"),
-                }
-                .unwrap();
-            }
-            s
-        }
         let mark = self.symbol()?;
         Some((
             svg(mark.fill.as_ref()),
@@ -208,8 +328,11 @@ impl Glyph {
             return [1., 0., 0., 1., 0., 0.];
         }
         let (x, y, angle, zoom) = match self {
-            Previous | Left | ArrowLeft | Undo | TrimStart => (-1.10, 0., 0., 0.),
-            Play | Next | Right | ArrowRight | Redo | TrimEnd | LastFrame => (1.10, 0., 0., 0.),
+            Previous | FirstFrame | PreviousFrame | PreviousCut | Left | ArrowLeft | Undo
+            | TrimStart => (-1.10, 0., 0., 0.),
+            Play | Next | NextFrame | NextCut | Right | ArrowRight | Redo | TrimEnd | LastFrame => {
+                (1.10, 0., 0., 0.)
+            }
             Open | Feather => (0.85, -0.85, 0., 0.),
             Up | ArrowUp | Save => (0., -1.10, 0., 0.),
             Down | Download | Sort | Filter => (0., 1.05, 0., 0.),
@@ -217,7 +340,7 @@ impl Glyph {
             Pencil => (0.95, -0.35, -8., 0.),
             Scissors => (0., -0.35, 7., -0.065),
             Settings | Repeat | Sun => (0., 0., 16., 0.),
-            Reset => (0., 0., -19., 0.),
+            Restart | Reset => (0., 0., -19., 0.),
             Favorite | Star | Heart | HeartOutline | Done | Camera => (0., -0.30, -4., 0.10),
             Question | Notice | Remove | Clock | Gamepad => (0., -0.68, -7., -0.015),
             Plus | Close | Hash | Diamond => (0., 0., 8., 0.04),

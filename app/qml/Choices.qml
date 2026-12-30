@@ -22,14 +22,26 @@ Column {
             width: list.width
             height: 34
             radius: Theme.radius
-            color: pick.containsMouse ? Theme.hover : Theme.liquid && on ? Theme.surface : "transparent"
+            color: Theme.moonrise ? "transparent" : pick.containsMouse ? Theme.hover : Theme.liquid && on ? Theme.surface : "transparent"
             Behavior on color { ColorAnimation { duration: Theme.quick } }
+
+            MoonriseSelection {
+                id: face
+                anchors.fill: parent
+                visible: Theme.moonrise
+                selected: line.on
+                hovered: pick.containsMouse
+                ink: Theme.text
+                paper: Theme.bg
+                accent: Theme.accent
+                reducedMotion: Theme.quiet
+            }
 
             // Reachable with Tab; Space or Enter picks it.
             activeFocusOnTab: true
             Keys.onPressed: event => {
                 if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    list.chosen(option.name)
+                    if (!event.isAutoRepeat) list.chosen(option.name)
                     event.accepted = true
                 }
             }
@@ -57,9 +69,9 @@ Column {
                 visible: Theme.liquid && line.on
                 x: 10
                 anchors.verticalCenter: parent.verticalCenter
-                pixel: true
+                pixel: !Theme.moonrise
                 name: "check"
-                color: Theme.accent
+                color: Theme.moonrise ? face.labelColor : Theme.accent
                 size: 18
             }
             Text {
@@ -70,7 +82,7 @@ Column {
                 anchors.verticalCenter: parent.verticalCenter
                 text: line.option.label
                 elide: Text.ElideRight
-                color: line.on ? Theme.text : Theme.textDim
+                color: Theme.moonrise && line.on ? face.labelColor : line.on ? Theme.text : Theme.textDim
                 font.family: Theme.family
                 font.pixelSize: Theme.body
                 font.weight: line.on ? Font.DemiBold : Font.Normal

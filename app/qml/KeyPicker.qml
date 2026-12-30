@@ -25,9 +25,11 @@ Rectangle {
     implicitWidth: Math.max(180, Math.ceil(label.implicitWidth) + (Theme.liquid ? 68 : 32))
     implicitHeight: 36
     radius: Theme.radius
-    color: Theme.liquid ? "transparent" : listening ? Theme.raised : area.containsMouse ? Theme.raised : Theme.surface
-    border.width: Theme.liquid ? 0 : listening ? 2 : 1
+    color: paint.painted ? "transparent" : listening || area.containsMouse ? Theme.raised : Theme.surface
+    border.width: paint.painted ? 0 : listening ? 2 : 1
     FormaSkin {
+        id: paint
+        action: true
         active: picker.visible && Theme.liquid
         kind: "field"
         model: ({focus: picker.listening})
@@ -96,7 +98,7 @@ Rectangle {
             event.accepted = false
             return
         }
-        if (Theme.liquid && event.isAutoRepeat) { event.accepted = true; return }
+        if (event.isAutoRepeat) { event.accepted = true; return }
         if (!armed) {
             if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 armed = true

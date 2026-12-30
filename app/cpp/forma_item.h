@@ -36,6 +36,15 @@ public:
       std::function<Frame(int width, int height, float scale, float dt)>;
   using Send = std::function<bool(Input, float x, float y, float amount)>;
   FormaItem(QQuickItem *parent, Render render, Send send);
+  ~FormaItem() override;
+  // GUI-thread counters for this window's adapter snapshots. Qt's scene
+  // graph textures and any renderer-owned caches are separate allocations.
+  struct WindowStats {
+    quint64 renders = 0, unchanged = 0, bytesCopied = 0, paintRequests = 0;
+    quint64 timerTicks = 0, coalescedLayouts = 0, skippedPolishes = 0;
+    quint64 snapshots = 0, snapshotBytes = 0, peakSnapshotBytes = 0;
+  };
+  static WindowStats windowStats(QQuickWindow *);
   // Describe returns scalar offsets and logical pixels. Edit receives scalar
   // offsets too. Only the Qt side deals in UTF-16 code units.
   struct Control {
@@ -52,17 +61,29 @@ public:
     QString description, validation;
     bool selected = false, expanded = false;
     int increment = 1;
+    // Ranges and SetValue use integer ticks. The accessible value is in
+    // display units, e.g. 1250 ticks at 1000 ticks per second means 1.25 s.
+    int ticksPerUnit = 1;
+    QString valueText;
+    int pageSteps = 10; // Multiples of the arrow step. Zero lets Qt handle it.
   };
   enum Edit { Focus, Trigger, SetValue, Select, Replace, Mark, Jump, Erase };
   using Describe = std::function<QList<Control>()>;
   using Apply = std::function<bool(unsigned, Edit, int, int, const QString &)>;
   void setBridge(QQmlEngine &, Describe, Apply);
+  // Called on the GUI thread after rendering. False means the host should
+  // keep its native fallback visible. The borrowed pixels are already gone.
+  void setFrameStatus(std::function<void(bool)> status);
+  // Zero follows the screen's refresh rate. A positive value overrides it.
+  void setAnimationInterval(int milliseconds);
   QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
+  // Queue a model change. An immediate redraw consumes this request.
+  void polish();
   void redraw();
   bool editingText() const { return hasActiveFocus() && editor() != nullptr; }
   // An editor can reserve Up and Down for navigating between cuts.
   void setVerticalSteps(bool enabled) { verticalSteps = enabled; }
-  bool animating() const { return tick.isActive(); }
+  bool animating() const { return moving; }
   void paint(QPainter *painter) override;
 
 protected:
@@ -83,6 +104,14 @@ protected:
   void itemChange(ItemChange, const ItemChangeData &) override;
 
 private:
+  struct WindowState;
+  static WindowState *stateFor(QQuickWindow *, bool create);
+  void bindWindow(QQuickWindow *);
+  bool suspended() const;
+  void discardFrame();
+  QPointer<WindowState> windowState;
+  QMetaObject::Connection windowVisibility;
+  void layoutChanged();
   bool input(Input kind, QPointF pos = {}, float amount = 0);
   friend class FormaAccessible;
   void syncControls();
@@ -97,8 +126,14 @@ private:
   QHash<unsigned, QQuickItem *> proxies;
   Render render;
   Send send;
+  std::function<void(bool)> frameStatus;
   QImage frame;
   QElapsedTimer clock;
   QTimer tick;
+  int animationInterval = 0;
+  bool moving = false;
+  bool framePending = false;
+  bool paintValid = false;
+  bool layoutPending = false;
   bool verticalSteps = true;
 };

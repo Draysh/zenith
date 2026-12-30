@@ -111,7 +111,10 @@ FocusScope {
     }
 
     // The colours are seen as they are picked.
-    onCfgChanged: Theme.use(cfg.look)
+    onCfgChanged: {
+        Theme.use(cfg[Theme.paletteKey])
+        Theme.reduceMotion = cfg.appearance.reduce_motion
+    }
     // What each quality means, and what a minute of it comes to on this
     // monitor at the size and frame rate chosen.
     readonly property var qualities: {
@@ -230,19 +233,34 @@ FocusScope {
             tip: "Back (Esc)"
             onClicked: page.leave()
         }
-        Text {
+        MoonriseHeading {
             anchors.left: back.right
             anchors.leftMargin: 10
             anchors.verticalCenter: parent.verticalCenter
             text: "Settings"
             color: Theme.liquid ? Theme.text : Theme.accentWords
-            font.family: Theme.titleFamily
-            font.pixelSize: Theme.liquid ? 23 : 26
-            font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
-            font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+            moonrise: Theme.moonrise
+            displayFamily: Theme.editorial
+            bodyFamily: Theme.family
+            classicFamily: Theme.titleFamily
+            classicSize: Theme.liquid ? 23 : 26
+            displaySize: 38
+            classicWeight: Theme.liquid ? Font.DemiBold : Font.Normal
+            classicCaps: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+        }
+        MediaSpecs {
+            visible: Theme.moonrise
+            anchors.right: parent.right
+            anchors.rightMargin: page.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            specs: visible ? [
+                { icon: "cinema", label: (page.estimate.width || "?") + " × " + (page.estimate.height || "?") },
+                { icon: "film", label: page.cfg.capture.fps + " fps" },
+                { icon: "tracks", label: ((page.estimate.kbps || 0) / 1000).toFixed(1) + " Mbit/s" }
+            ] : []
         }
         Text {
-            visible: Theme.liquid
+            visible: Theme.liquid && !Theme.moonrise
             anchors.right: parent.right
             anchors.rightMargin: page.gutter
             anchors.verticalCenter: parent.verticalCenter
@@ -256,7 +274,7 @@ FocusScope {
             Accessible.role: Accessible.StaticText
             Accessible.name: "Recording estimate " + text
         }
-        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
+        Rectangle { visible: !Theme.moonrise; anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
     }
 
     Flickable {
@@ -396,19 +414,16 @@ FocusScope {
                 width: body.width
                 height: Math.max(missing.implicitHeight + 28, checkLink.visible ? 58 : 0)
                 radius: Theme.radiusLarge
-                color: "#33FF5A52"
-                border.color: Theme.record
-                Text {
+                color: Theme.warningSurface
+                border.color: Theme.warningEdge
+                BodyText {
                     id: missing
                     anchors.left: parent.left
                     anchors.right: checkLink.visible ? checkLink.left : parent.right
                     anchors.margins: 14
                     anchors.verticalCenter: parent.verticalCenter
-                    wrapMode: Text.WordWrap
                     text: "Recorder capabilities unavailable. Check display access, drivers and installation."
-                    color: Theme.text
-                    font.family: Theme.family
-                    font.pixelSize: Theme.body
+                    color: Theme.warningInk
                 }
                 Btn {
                     id: checkLink
@@ -446,9 +461,11 @@ FocusScope {
                             width: parent.width - 150
                             from: 15
                             to: 600
-                            value: page.cfg.capture.buffer_secs
-                            keyStep: shell ? (value < 60 ? 5 : 15) : 0
-                            decrementStep: shell ? (value <= 60 ? 5 : 15) : 0
+                            modelValue: page.cfg.capture.buffer_secs
+                            unit: " s"
+                            keyStep: modelValue < 60 ? 5 : 15
+                            decrementStep: modelValue <= 60 ? 5 : 15
+                            pageStep: 60
                             // Steps of 5 s up to a minute, then of 15.
                             onMoved: v => page.set("capture", "buffer_secs", v <= 60 ? Math.round(v / 5) * 5 : Math.round(v / 15) * 15)
                         }
@@ -592,7 +609,7 @@ FocusScope {
                                     Text {
                                         id: meant
                                         x: 72
-                                        width: parent.width - 72 - (Theme.liquid ? rate.implicitWidth + 12 : 150)
+                                        width: parent.width - 72 - (Theme.liquid ? rate.width + 12 : 150) - (meter.visible ? meter.width + 16 : 0)
                                         text: meaning.modelData.words
                                         wrapMode: Text.WordWrap
                                         color: meaning.on ? Theme.text : Theme.textFaint
@@ -600,8 +617,31 @@ FocusScope {
                                         font.pixelSize: Theme.small
                                         lineHeight: 1.25
                                     }
+                                    // Relative disk use for equal recording lengths.
+                                    Rectangle {
+                                        id: meter
+                                        visible: Theme.moonrise && meaning.width >= 780
+                                        anchors.right: rate.left
+                                        anchors.rightMargin: 16
+                                        anchors.verticalCenter: rate.verticalCenter
+                                        width: Math.min(140, parent.width * 0.125)
+                                        height: 5
+                                        radius: 3
+                                        color: Theme.raised
+                                        Rectangle {
+                                            width: parent.width * Math.min(1, meaning.modelData.megabytes /
+                                                Math.max(1, page.qualities[3].megabytes))
+                                            height: parent.height
+                                            radius: 3
+                                            color: meaning.on ? Theme.accentWords : Theme.textFaint
+                                            Behavior on color { ColorAnimation { duration: Theme.quick } }
+                                        }
+                                    }
                                     Text {
                                         id: rate
+                                        // Keep every bar on a common origin, even across digit changes.
+                                        width: meter.visible ? Math.max(180, implicitWidth) : implicitWidth
+                                        horizontalAlignment: Text.AlignRight
                                         anchors.right: parent.right
                                         readonly property string sizePerMinute: Theme.size(meaning.modelData.megabytes * 1024 * 1024)
                                         text: Theme.liquid
@@ -650,6 +690,7 @@ FocusScope {
                     label: "Monitor"
                     note: displays.some(o => o.bad) ? "The selected monitor is disconnected. Choose a connected display or Largest." : ""
                     Dropdown {
+                        fieldLabel: monitor.label
                         visible: Theme.liquid
                         forma: visible
                         width: Theme.liquid ? 300 : 0
@@ -732,8 +773,9 @@ FocusScope {
                             Accessible.name: "Audio synchronization in milliseconds"
                             from: -500
                             to: 500
-                            value: page.cfg.audio.offset_ms || 0
-                            keyStep: shell ? 10 : 0
+                            modelValue: page.cfg.audio.offset_ms || 0
+                            unit: " ms"
+                            keyStep: 10
                             // Steps of ten milliseconds; a little either side of none is none.
                             onMoved: v => page.set("audio", "offset_ms", !fine && Math.abs(v) < 15 ? 0 : Math.round(v / 10) * 10)
                         }
@@ -813,11 +855,12 @@ FocusScope {
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: parent.width - 112 - 64
                                     from: 0
-                                    to: 2
-                                    value: starting.volume
-                                    keyStep: shell ? 0.01 : 0
+                                    to: 200
+                                    modelValue: starting.volume * 100
+                                    unit: "%"
+                                    keyStep: 1
                                     // Whole percents; a little either side of as recorded is as recorded.
-                                    onMoved: v => page.set("editor", starting.modelData.key, !fine && Math.abs(v - 1) < 0.04 ? 1 : Math.round(v * 100) / 100)
+                                    onMoved: v => page.set("editor", starting.modelData.key, !fine && Math.abs(v - 100) < 4 ? 1 : Math.round(v) / 100)
                                     Accessible.name: "Initial volume: " + starting.modelData.label
                                 }
                                 Text {
@@ -887,18 +930,45 @@ FocusScope {
                 highlighted: Theme.liquid ? page.activeSection === colorsGroup : titleFocused
                 title: Theme.liquid ? "Appearance" : "Colours"
                 SettingRow {
+                    label: "On next launch"
+                    note: (Theme.moonrise ? "Moonrise" : "Classic") + " is open. Each style keeps its own colours."
+                    Segmented {
+                        shell: Theme.liquid
+                        width: Theme.liquid ? 236 : implicitWidth
+                        options: [{ key: "classic", label: "Classic" }, { key: "moonrise", label: "Moonrise" }]
+                        value: page.cfg.appearance.moonrise ? "moonrise" : "classic"
+                        onChosen: key => {
+                            if (key === value) return
+                            page.set("appearance", "moonrise", key === "moonrise")
+                            if (draft.flush()) Accessible.announce((key === "moonrise" ? "Moonrise" : "Classic") + " on next launch.")
+                        }
+                    }
+                }
+                SettingRow {
+                    label: "Reduce motion"
+                    note: "Limit interface animations in both styles."
+                    Toggle {
+                        Accessible.name: "Reduce motion"
+                        on: page.cfg.appearance.reduce_motion
+                        onToggled: on => {
+                            page.set("appearance", "reduce_motion", on)
+                            draft.flush()
+                        }
+                    }
+                }
+                SettingRow {
                     visible: Theme.liquid
                     label: "Colour palette"
-                    note: "Custom colours apply to both interfaces. Forma adjusts contrast for readability."
+                    note: "Contrast adjusts automatically for readability."
                     Btn {
                         id: resetPalette
                         text: "Reset colours"
                         icon: "reset"
-                        enabled: !!(page.cfg.look.accent || page.cfg.look.action || page.cfg.look.background || page.cfg.look.line)
+                        enabled: !!(page.cfg[Theme.paletteKey].accent || page.cfg[Theme.paletteKey].action || page.cfg[Theme.paletteKey].background || page.cfg[Theme.paletteKey].line)
                         onClicked: {
                             resetPalette.forceActiveFocus()
                             for (const key of ["accent", "action", "background", "line"]) {
-                                if (page.cfg.look[key]) page.set("look", key, "")
+                                if (page.cfg[Theme.paletteKey][key]) page.set(Theme.paletteKey, key, "")
                             }
                         }
                     }
@@ -912,9 +982,9 @@ FocusScope {
                         onCustomize: if (page.flush()) picker.choose(highlightChoice)
                         what: "Highlight colour"
                         standard: Theme.accentDefault
-                        value: page.cfg.look.accent
+                        value: page.cfg[Theme.paletteKey].accent
                         onPreview: colour => Theme.ownAccent = colour
-                        onChosen: colour => page.set("look", "accent", colour)
+                        onChosen: colour => page.set(Theme.paletteKey, "accent", colour)
                     }
                 }
                 SettingRow {
@@ -926,9 +996,9 @@ FocusScope {
                         onCustomize: if (page.flush()) picker.choose(controlChoice)
                         what: "Button colour"
                         standard: Theme.actionDefault
-                        value: page.cfg.look.action
+                        value: page.cfg[Theme.paletteKey].action
                         onPreview: colour => Theme.ownAction = colour
-                        onChosen: colour => page.set("look", "action", colour)
+                        onChosen: colour => page.set(Theme.paletteKey, "action", colour)
                     }
                 }
                 SettingRow {
@@ -943,9 +1013,9 @@ FocusScope {
                         others: ["#000000", "#121214", "#16110E", "#0A1024", "#0C1710", "#170F1F"]
                             .concat(Theme.liquid ? ["#F5F5FA", "#F5F1E8"] : [])
                         names: ({ "#000000": "Black", "#121214": "Graphite", "#16110E": "Umber", "#0A1024": "Navy", "#0C1710": "Forest", "#170F1F": "Plum", "#F5F5FA": "Cloud", "#F5F1E8": "Linen" })
-                        value: page.cfg.look.background
+                        value: page.cfg[Theme.paletteKey].background
                         onPreview: colour => Theme.ownBg = colour
-                        onChosen: colour => page.set("look", "background", colour)
+                        onChosen: colour => page.set(Theme.paletteKey, "background", colour)
                     }
                 }
                 SettingRow {
@@ -960,9 +1030,9 @@ FocusScope {
                         others: ["#12181C", "#3F4F5A", "#5E6E78", "#3A3A40", "#3DE0F5", "#FF3DA5"]
                             .concat(Theme.liquid ? ["#C0BCCF", "#DEE1EA"] : [])
                         names: ({ "#12181C": "Faint", "#3F4F5A": "Strong", "#5E6E78": "Bright", "#3A3A40": "Grey", "#3DE0F5": "Cyan", "#FF3DA5": "Magenta", "#C0BCCF": "Lilac", "#DEE1EA": "Mist" })
-                        value: page.cfg.look.line
+                        value: page.cfg[Theme.paletteKey].line
                         onPreview: colour => Theme.ownLine = colour
-                        onChosen: colour => page.set("look", "line", colour)
+                        onChosen: colour => page.set(Theme.paletteKey, "line", colour)
                     }
                 }
             }
@@ -1248,7 +1318,7 @@ FocusScope {
                         activeFocusOnTab: true
                         Keys.onPressed: event => {
                             if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                                addGame.choose(modelData)
+                                if (!event.isAutoRepeat) addGame.choose(modelData)
                                 event.accepted = true
                             }
                         }

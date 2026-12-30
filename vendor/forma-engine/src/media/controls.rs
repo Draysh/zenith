@@ -18,10 +18,10 @@ pub fn timecode(frame: u32, fps: u32) -> String {
 fn arrival(ui: &mut Controls, id: Id, glyph: Glyph) -> f32 {
     let [play, frame, cut, end] = MotionTokens::TRANSPORT_DELAYS;
     let delay = match glyph {
-        Glyph::Play => play,
-        Glyph::Left | Glyph::Right => frame,
-        Glyph::Previous | Glyph::Next => cut,
-        Glyph::Repeat | Glyph::LastFrame => end,
+        Glyph::Play | Glyph::Pause => play,
+        Glyph::PreviousFrame | Glyph::NextFrame | Glyph::Left | Glyph::Right => frame,
+        Glyph::PreviousCut | Glyph::NextCut | Glyph::Previous | Glyph::Next => cut,
+        Glyph::FirstFrame | Glyph::LastFrame | Glyph::Restart | Glyph::Repeat => end,
         _ => return 0.,
     };
     let t = (ui.wave_age(id) - delay) / MotionTokens::TRANSPORT_HOP;
@@ -44,19 +44,27 @@ pub fn media_action(
     let t = ui.theme;
     ui.register(id, r, item.label, active.map_or(Role::Button, Role::Choice));
     let h = ui.hover_amount(id);
-    let press = ui.animate(
-        id,
-        9,
-        if ui.pressed(id) { 1. } else { 0. },
-        MotionTokens::MEDIA_PRESS,
+    let press = ui.stroke(id, MotionTokens::MEDIA_PRESS);
+    let color = mix(
+        mix(t.secondary, t.ink, h),
+        t.accent,
+        active.map_or(0., |on| ui.selection_amount(id, on)),
     );
-    let color = if active == Some(true) {
-        t.accent
-    } else {
-        mix(t.secondary, t.ink, h)
-    };
     let y = r.cy() + press * 2. + arrival(ui, id, item.glyph);
-    ui.animated_glyph(p, id, item.glyph, r.cx(), y, 18., color)
+    match item.glyph {
+        Glyph::Play | Glyph::Pause => {
+            let pose = playback_pose(ui, id, item.glyph == Glyph::Pause);
+            p.play_pause((r.cx(), y), 18., color, pose);
+        }
+        glyph => ui.animated_glyph(p, id, glyph, r.cx(), y, 18., color),
+    }
+}
+
+// One clock for the compact mark and the round button. Retarget the spring
+// in place on every change so a reversal never restarts at an endpoint.
+fn playback_pose(ui: &mut Controls, id: Id, playing: bool) -> f32 {
+    ui.animate(id, 10, u8::from(playing) as f32, MotionTokens::PLAY_PAUSE)
+        .clamp(0., 1.)
 }
 
 /// A fixed target with a spring-loaded face. The two halves of the play
@@ -67,17 +75,19 @@ pub fn play_button(ui: &mut Controls, p: &mut Canvas, id: Id, b: Rect, playing: 
     let t = ui.theme;
     let h = ui.hover_amount(id);
     let press = ui.stroke(id, ui.feel.release);
-    let a = ui
-        .animate(
-            id,
-            10,
-            if playing { 1. } else { 0. },
-            MotionTokens::PLAY_PAUSE,
-        )
-        .clamp(0., 1.);
-    let lift = (std::f32::consts::PI * a).sin();
+    let a = playback_pose(ui, id, playing);
+    let lift = if ui.playful() && a > 0. && a < 1. {
+        (std::f32::consts::PI * a).sin()
+    } else {
+        0.
+    };
     p.dot(b.cx(), b.cy(), radius + h - 1.5 * press + lift, t.ink);
-    p.play_pause((b.cx(), b.cy()), 18., t.paper, a);
+    p.play_pause(
+        (b.cx(), b.cy()),
+        Glyph::playback_size(2. * radius),
+        t.paper,
+        a,
+    );
 }
 
 impl Transport {
@@ -148,7 +158,7 @@ impl Transport {
             p,
             base + 1,
             slot(-1.),
-            Item::new("Previous frame", Glyph::Previous),
+            Item::new("Previous frame", Glyph::PreviousFrame),
             None,
         );
         play_button(
@@ -164,7 +174,7 @@ impl Transport {
             p,
             base + 2,
             slot(1.),
-            Item::new("Next frame", Glyph::Next),
+            Item::new("Next frame", Glyph::NextFrame),
             None,
         );
         media_action(
@@ -205,16 +215,14 @@ impl ClipGrid {
         let thumb = rect(x, y - hover * 2., width, height - 23.);
         let radius = t.design.radius(11.);
         draw(p, thumb, radius);
-        if yes || hover > 0.01 {
+        let emphasis = ui.selection_amount(base + id, yes);
+        if emphasis > 0.001 || hover > 0.01 {
+            let neutral = mix(t.paper, t.secondary, hover);
             p.ring(
                 thumb.inset(-2.),
                 radius + 2.,
-                if yes { 2. } else { 1. },
-                if yes {
-                    t.accent
-                } else {
-                    mix(t.well, t.secondary, hover)
-                },
+                1. + emphasis,
+                mix(neutral, t.accent, emphasis),
             )
         }
         if starred {
@@ -236,7 +244,7 @@ impl ClipGrid {
             card.bottom() - 7.,
             t.design.size(if width < 145. { 12. } else { 14. }),
             Label,
-            if yes { t.ink } else { t.secondary },
+            mix(t.secondary, t.ink, emphasis),
         );
     }
 }

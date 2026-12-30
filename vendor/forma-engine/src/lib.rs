@@ -37,7 +37,7 @@ pub use feedback::Feedback;
 pub use shell::{Signal, SETTINGS_ICON};
 mod data;
 mod glass;
-pub use glass::Layer;
+pub use glass::{Backdrop, HostMaterial, Layer, MaterialCacheStats, SurfaceMode};
 
 mod volume;
 pub use volume::Volume;
@@ -71,6 +71,7 @@ pub use desktop::{History, Hotkey, IntegerField, SplitPane, Toast};
 pub mod media;
 
 mod design;
+pub mod tokens;
 pub use design::{CompactMetrics, Corners, Design, MotionTokens, Optics, StatusColors, TypeSize};
 
 mod compact;

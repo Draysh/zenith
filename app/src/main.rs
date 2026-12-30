@@ -46,7 +46,8 @@ fn main() {
     let mut app = QGuiApplication::new();
     QGuiApplication::set_desktop_file_name(&QString::from("zenith-clips"));
     let mut engine = QQmlApplicationEngine::new();
-    if let Some(engine) = engine.as_mut() {
+    if let Some(mut engine) = engine.as_mut() {
+        bridge::library::register_backdrop(engine.as_mut());
         engine.load(&QUrl::from("qrc:/qt/qml/Zenith/qml/Main.qml"));
     }
     // The window is made: on Windows it gets what a framed window has.

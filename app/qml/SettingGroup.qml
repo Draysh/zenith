@@ -21,7 +21,7 @@ Column {
             id: name
             activeFocusOnTab: activeFocus
             text: group.title
-            color: group.highlighted ? Theme.accent : Theme.text
+            color: group.highlighted ? (Theme.moonrise ? Theme.accentWords : Theme.accent) : Theme.text
             Behavior on color { ColorAnimation { duration: Theme.quick } }
             font.family: Theme.titleFamily
             font.pixelSize: Theme.liquid ? 20 : 22
@@ -29,6 +29,7 @@ Column {
             font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
         }
         Rectangle {
+            visible: !Theme.moonrise
             anchors.top: name.bottom
             anchors.topMargin: 2
             width: name.implicitWidth
@@ -52,8 +53,8 @@ Column {
         width: parent.width
         height: card.implicitHeight
         radius: Theme.radiusLarge
-        color: Theme.liquid ? Theme.step(0.055) : Theme.surface
-        border.color: Theme.liquid && !Theme.ownLine ? Theme.step(0.125) : Theme.line
+        color: Theme.moonrise ? Theme.surface : Theme.liquid ? Theme.step(0.055) : Theme.surface
+        border.color: Theme.moonrise && !Theme.ownLine ? "transparent" : Theme.liquid && !Theme.ownLine ? Theme.step(0.125) : Theme.line
         clip: true
         Column {
             id: card

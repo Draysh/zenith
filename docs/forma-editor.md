@@ -1,5 +1,25 @@
 # Zenith Forma preview
 
+## Moonrise pilot
+
+Run the same build with `--moonrise` in place of `--forma-editor` for the solid Moonrise treatment. Add `--forma-still` for reduced motion. The opt-in reuses the Forma layout, editing logic, Rust paint adapter and media playback. The palette comes from the Couture v1 token export in `app/qml/MoonriseTokens.qml`. Saved custom colors take precedence. Launch without `--moonrise` to leave the pilot.
+
+The waveform uses quiet ink until a track is soloed. The meter reserves the accent for its final 6 dB. The export action shows a confirmation sweep only when the host reports a result. Running a real export still writes a file.
+
+The library, Settings, Welcome and dialog headings use the shared
+`MoonriseHeading.qml`. Side navigation, segmented controls, tag chips and
+the export mode use `MoonriseSelection.qml`. These files are exact copies
+of the Moonrise SDK controls. Update both from the SDK together and keep
+local focus handling, icons, settings and application behavior in the
+surrounding items. The build registers all QML files from `app/qml`.
+
+The settings slider keeps its Qt keyboard, pointer and accessibility
+mapping. Its Rust paint layer positions the marker at the exact value and
+animates the ribbon independently. Check the first and last positions,
+keyboard travel and reduced motion after changing its dimensions.
+
+## Existing preview
+
 Build the regular Linux app with `cargo build --locked -p zenith`. Launch
 `target/debug/zenith-clips --forma-editor --system-frame` and open a clip.
 The native frame keeps the whole requested content size available to the editor.
@@ -75,9 +95,11 @@ The test profile skips the live recorder.
 
 ## Integration and checks
 
-The vendored Forma 0.1.0 engine from handover 2b6d2d2 supplies PlayerLayout, typography, animation
-and control paint. Zenith shortens the vendored icon hover delay to 52 ms
-and tunes the hover spring in the native adapter. Qt retains input, accessibility and focus. The existing
+The vendored Forma 0.1.0 development snapshot supplies PlayerLayout, typography,
+animation and control paint. Its engine sources and Qt host match the shared
+tree. Zenith selects a 52 ms icon hover delay with Controls::set_icon_dwell
+and tunes the hover spring in the native adapter. Version 1 paint requests
+keep their QML fallback until a frame is available. Qt retains input, accessibility and focus. The existing
 MpvPlayer stays in the scene when panels change. The desktop layout uses the
 content rectangle at 992 × 640 and above. Its 44 px header and 246 px
 three-track timeline leave a 2030 × 1142 video slot at 2560 × 1440. Smaller windows use compact margins

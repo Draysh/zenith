@@ -237,7 +237,7 @@ impl Timeline {
                 - track.offset as f32;
             (f / self.frames as f32 * peaks.len() as f32).clamp(0., peaks.len() as f32) as usize
         };
-        for i in 0..bars {
+        let columns = (0..bars).filter_map(|i| {
             let a = sample(i);
             let b = sample(i + 1).max(a + 1).min(peaks.len());
             if a >= b
@@ -245,26 +245,26 @@ impl Timeline {
                     + (i + 1) as f32 / bars as f32 * self.visible.len() as f32)
                     <= track.offset as f32
             {
-                continue;
+                return None;
             }
             let peak = peaks[a..b].iter().copied().fold(0., f32::max);
             let h = 2. + (r.h - 6.) * (peak * track.gain.into() / 100.).clamp(0., 1.);
-            p.round(
+            Some((
                 rect(
                     r.x + stride * i as f32 + 0.5,
                     r.cy() - h / 2.,
                     stride - 1.,
                     h,
                 ),
-                1.,
                 if track.muted {
                     color
                 } else {
                     let dist = (r.x + stride * (i as f32 + 0.5) - probe).abs();
                     mix(color, t.ink, hot * 0.82 * (1. - dist / 42.).max(0.).powi(2))
                 },
-            );
-        }
+            ))
+        });
+        p.round_bars(1., columns);
     }
     pub fn finish(
         &self,

@@ -8,6 +8,7 @@ Rectangle {
     // [{ key, label, note, side, bad }]: `note` goes under the label in
     // the list, `side` at the right (a size, say); `bad` writes the note
     // as something wrong.
+    required property string fieldLabel
     property bool forma: false
     property int overRow: -1
     property int pressedRow: -1
@@ -51,7 +52,9 @@ Rectangle {
     // the choices, Escape closes it.
     activeFocusOnTab: true
     Keys.onPressed: event => {
-        if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { open ? open = false : show() }
+        if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (!event.isAutoRepeat) { open ? open = false : show() }
+        }
         else if (event.key === Qt.Key_Down && at < options.length - 1) { drop.chosen(options[at + 1].key) }
         else if (event.key === Qt.Key_Up && at > 0) { drop.chosen(options[at - 1].key) }
         else if (forma && (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) { event.accepted = true; return }
@@ -60,7 +63,7 @@ Rectangle {
         event.accepted = true
     }
     Accessible.role: Accessible.ComboBox
-    Accessible.name: current.label
+    Accessible.name: [fieldLabel, current.label].filter(Boolean).join(", ")
     Accessible.description: forma ? [current.side, current.note].filter(Boolean).join(", ") : ""
     onActiveFocusChanged: if (forma && !activeFocus) { open = false }
     onVisibleChanged: if (forma && !visible) { open = false }

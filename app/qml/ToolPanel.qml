@@ -57,6 +57,7 @@ Item {
     component Act: Btn { forma: panel.forma; width: (panel.width - 2 * panel.pad - 8) / 2; implicitHeight: panel.tall ? 40 : 32 }
 
     property int tab: 0
+    readonly property alias tabItems: tabLabels
     property bool unavailable: false
     property real peak: 0
     property alias grid: preview.grid
@@ -117,10 +118,26 @@ Item {
             model: ["Clips", "Files", "Preview"]
             Text {
                 required property int index
+                id: tabLabel
                 required property string modelData
                 width: tabs.width/3; height: tabs.height
                 x: index * width
-                text: modelData; color: panel.tab === index || hit.containsMouse ? Theme.text : Theme.textDim
+                text: modelData
+                color: Theme.moonrise ? selection.labelColor : panel.tab === index || hit.containsMouse ? Theme.text : Theme.textDim
+                MoonriseSelection {
+                    id: selection
+                    z: -1
+                    anchors.fill: parent
+                    anchors.leftMargin: 1; anchors.rightMargin: 1
+                    anchors.topMargin: 2; anchors.bottomMargin: 2
+                    visible: Theme.moonrise
+                    selected: panel.tab === tabLabel.index
+                    hovered: hit.containsMouse
+                    reducedMotion: Theme.quiet
+                    ink: selected || hovered ? Theme.text : Theme.textDim
+                    paper: Theme.bg
+                    accent: Theme.accent
+                }
                 horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                 font.family: Theme.family; font.pixelSize: 16; font.weight: Font.DemiBold
                 activeFocusOnTab: activeFocus || panel.tab === index
@@ -128,8 +145,11 @@ Item {
                 Accessible.selected: panel.tab === index
                 Accessible.name: text
                 Accessible.onPressAction: panel.selectTab(index)
-                Keys.onReturnPressed: panel.selectTab(index)
-                Keys.onSpacePressed: panel.selectTab(index)
+                Keys.onPressed: event => {
+                    if (event.key !== Qt.Key_Space && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+                    event.accepted = true
+                    if (!event.isAutoRepeat) panel.selectTab(index)
+                }
                 Keys.onRightPressed: panel.selectTab((index+1)%3)
                 Keys.onLeftPressed: panel.selectTab((index+2)%3)
                 MouseArea { id: hit; anchors.fill: parent; cursorShape: Qt.PointingHandCursor; hoverEnabled: true; onClicked: { panel.tab = index; panel.forceActiveFocus() } }
@@ -137,9 +157,14 @@ Item {
             }
         }
         Rectangle {
-            x: panel.tab * tabs.width/3 + 7; y: 35; width: tabs.width/3 - 14; height: 3
-            color: Theme.accent; radius: 2
-            Behavior on x { enabled: !Theme.quiet; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+            visible: !Theme.moonrise
+            x: panel.tab * tabs.width/3 + 7
+            y: 35
+            width: tabs.width/3 - 14
+            height: 3
+            color: Theme.accent
+            radius: 2
+            Behavior on x { enabled: !Theme.quiet && !Theme.moonrise; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
         }
     }
     Item {
@@ -299,8 +324,11 @@ Item {
             Accessible.name: modelData.path + ", " + modelData.count + " clips"
             function enter() { panel.forceActiveFocus(); panel.folder = modelData.path }
             Accessible.onPressAction: enter()
-            Keys.onReturnPressed: enter()
-            Keys.onSpacePressed: enter()
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Space && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+                event.accepted = true
+                if (!event.isAutoRepeat) enter()
+            }
             onActiveFocusChanged: if (activeFocus) directories.positionViewAtIndex(index,ListView.Contain)
             required property int index
             Item {
@@ -518,7 +546,7 @@ Item {
             width: feed.width - 2*x
             height: feed.cardHeight
             radius: panel.forma ? 10 : Theme.radius
-            color: on ? Theme.raised : otherArea.containsMouse ? Theme.surface : "transparent"
+            color: on ? (Theme.moonrise ? Theme.surface : Theme.raised) : otherArea.containsMouse ? (Theme.moonrise ? Theme.raised : Theme.surface) : "transparent"
             Behavior on color { ColorAnimation { duration: Theme.quick } }
             property string asked: ""
             property var askedId: null
@@ -549,12 +577,13 @@ Item {
                     return
                 }
                 if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    if (!other.on) { panel.clipWanted(other.modelData) }
+                    if (!event.isAutoRepeat && !other.on) { panel.clipWanted(other.modelData) }
                     event.accepted = true
                 }
             }
             Accessible.role: Accessible.ListItem
             Accessible.name: displayTitle + ", " + modelData.game + ", " + Theme.duration(modelData.seconds) + (on ? ", open" : "")
+            Accessible.description: panel.tab === 1 && Theme.moonrise && !other.missing ? Theme.size(other.modelData.bytes) : ""
             Accessible.onPressAction: if (!other.on) { panel.clipWanted(other.modelData) }
             Rectangle { visible: !Theme.editorOptIn && other.on; width: 3; height: 18; radius: 2; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
             MouseArea {
@@ -629,32 +658,51 @@ Item {
                         other.modelData.path.split(/[\\/]/).pop() : other.dateFirst ? other.dateLabel :
                         other.autoNamed ? other.modelData.game : other.displayTitle
                     textFormat: Text.PlainText
-                    color: Theme.editorOptIn ? (other.on ? Theme.accent : Theme.text) : other.on ? Theme.text : Theme.textDim
+                    color: Theme.editorOptIn ? (other.on ? Theme.accentWords : Theme.text) : other.on ? Theme.text : Theme.textDim
                     font.family: Theme.family
                     font.pixelSize: Theme.editorOptIn ? 14 : panel.forma ? 13 : panel.tall ? 13 : 12
                     font.weight: Font.DemiBold
                 }
-                Text {
+                Item {
                     width: parent.width
-                    elide: Text.ElideRight
-                    text: {
-                        const clip = other.modelData
-                        const date = Theme.day(clip.savedAt) + " " + Theme.clock(clip.savedAt)
-                        if (!Theme.editorOptIn) return Theme.duration(clip.seconds) + "  ·  " + date
-                        if (other.missing) return "Unavailable"
-                        if (hoverPreview.ready) return Theme.timecode(other.fraction * clip.seconds)
-                        if (other.dateFirst) return clip.game + "   ·   " + Theme.duration(clip.seconds)
-                        if (width < 155 && (panel.tab === 1 || other.autoNamed)) {
-                            return new Date(clip.savedAt * 1000).toLocaleString(Qt.locale(), "d MMM HH:mm")
-                        }
-                        if (panel.tab === 1) return date + "   ·   " + Theme.size(clip.bytes)
-                        if (other.autoNamed) return date + "   ·   " + Theme.duration(clip.seconds)
-                        return clip.seconds.toFixed(2) + " s"
+                    height: detail.implicitHeight
+                    Text {
+                        id: metric
+                        visible: Theme.moonrise && !other.missing && !hoverPreview.ready
+                        anchors.right: parent.right
+                        anchors.baseline: detail.baseline
+                        text: panel.tab === 1 ? Theme.size(other.modelData.bytes) : Theme.duration(other.modelData.seconds)
+                        font: detail.font
+                        color: Theme.textFaint
+                        Accessible.ignored: true
                     }
-                    textFormat: Text.PlainText
-                    color: Theme.textFaint
-                    font.family: Theme.family
-                    font.pixelSize: panel.forma ? Theme.small : 11
+                    Text {
+                        id: detail
+                        width: Math.max(0, parent.width - (metric.visible ? metric.width + 8 : 0))
+                        elide: Text.ElideRight
+                        text: {
+                            const clip = other.modelData
+                            const date = Theme.day(clip.savedAt) + " " + Theme.clock(clip.savedAt)
+                            if (!Theme.editorOptIn) return Theme.duration(clip.seconds) + "  ·  " + date
+                            if (other.missing) return "Unavailable"
+                            if (hoverPreview.ready) return Theme.timecode(other.fraction * clip.seconds)
+                            if (Theme.moonrise) {
+                                if (panel.tab === 0 && (other.dateFirst || !other.autoNamed)) return clip.game
+                                return new Date(clip.savedAt * 1000).toLocaleString(Qt.locale(), "d MMM HH:mm")
+                            }
+                            if (other.dateFirst) return clip.game + "   ·   " + Theme.duration(clip.seconds)
+                            if (width < 155 && (panel.tab === 1 || other.autoNamed)) {
+                                return new Date(clip.savedAt * 1000).toLocaleString(Qt.locale(), "d MMM HH:mm")
+                            }
+                            if (panel.tab === 1) return date + "   ·   " + Theme.size(clip.bytes)
+                            if (other.autoNamed) return date + "   ·   " + Theme.duration(clip.seconds)
+                            return clip.seconds.toFixed(2) + " s"
+                        }
+                        textFormat: Text.PlainText
+                        color: Theme.textFaint
+                        font.family: Theme.family
+                        font.pixelSize: panel.forma ? Theme.small : 11
+                    }
                 }
             }
             Tip {

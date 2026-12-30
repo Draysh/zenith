@@ -5,6 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Id = u32;
 
+/// The position is one-based and includes matches outside the visible page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandOption {
+    pub query: Id,
+    pub key: Id,
+    pub position: usize,
+    pub total: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SliderMode {
     Direct,
@@ -142,6 +151,8 @@ pub struct Controls {
     switch_drag: Option<SwitchDrag>,
     grab_offset: f32,
     pub(crate) continuous: BTreeMap<Id, f32>,
+    page_steps: BTreeMap<Id, u16>,
+    pub(crate) options: BTreeMap<Id, CommandOption>,
     pub(crate) wheels: crate::time::Wheels,
     release_waves: BTreeSet<Id>,
     pub reduced: bool,
@@ -153,16 +164,26 @@ pub struct Controls {
     held: Option<Id>,
     keyboard: BTreeSet<Id>,
     taps: BTreeSet<Id>,
+    icon_dwell: Option<f32>,
     icon_ages: BTreeMap<Id, f32>,
     last_hover: Option<Id>,
     last_focus: Option<Id>,
     motion: BTreeMap<(Id, u8), Motion>,
     // Live hover springs only. The flag records a visit in the previous frame.
     hovers: BTreeMap<Id, (Motion, bool)>,
+    selections: BTreeMap<Id, (Motion, bool)>,
+    strokes: BTreeMap<Id, (Motion, bool)>,
     pub(crate) dt: f32,
     pub moving: bool,
 }
 impl Controls {
+    /// Delay in seconds before a new hover starts an icon gesture on this
+    /// surface. Zero starts immediately. Negative or non-finite values restore
+    /// [`MotionTokens::ICON_DWELL`]. Press and keyboard focus skip the delay.
+    pub fn set_icon_dwell(&mut self, seconds: f32) {
+        self.icon_dwell = (seconds.is_finite() && seconds >= 0.).then_some(seconds);
+    }
+
     /// Set both surface and mechanics. Individual springs remain editable.
     pub fn finish_as(&mut self, finish: Finish) {
         self.finish = finish;
@@ -190,6 +211,7 @@ impl Controls {
         self.hover = self.at(x, y);
         self.cursor = self.hover.map(|_| (x, y));
         if phase == 1 {
+            self.keyboard.clear();
             self.focus = None;
             self.wheels.cancel();
             self.held = self.hover;
@@ -253,7 +275,14 @@ impl Controls {
             }
         }
         if let Role::Slider { min, max, value } = role {
+            // Keep the next key on the range the pointer just adjusted.
+            if phase == 1 {
+                self.focus = Some(id);
+            }
             if self.continuous.contains_key(&id) {
+                if phase == 2 && self.release_waves.contains(&id) {
+                    self.illuminate(id);
+                }
                 let fraction = ((x - r.x) / r.w.max(1.)).clamp(0., 1.);
                 return Some(Action::Set(id, min + fraction * (max - min)));
             }
@@ -301,6 +330,8 @@ impl Controls {
         self.keyboard.remove(&id);
         self.taps.remove(&id);
         self.hovers.remove(&id);
+        self.strokes.remove(&id);
+        self.selections.remove(&id);
     }
     pub fn cancel(&mut self) {
         self.cancel_pointer();
@@ -308,9 +339,13 @@ impl Controls {
         self.icon_ages.clear();
         self.taps.clear();
     }
+    /// Release a key without firing its action, for example on a focus change.
+    pub fn cancel_key(&mut self, id: Id) {
+        self.keyboard.remove(&id);
+        self.taps.remove(&id);
+    }
     pub fn key(&mut self, id: Id, down: bool) -> Option<Action> {
-        if down && self.hit(id).is_some_and(|h| h.state.enabled()) {
-            self.keyboard.insert(id);
+        if down && self.hit(id).is_some_and(|h| h.state.enabled()) && self.keyboard.insert(id) {
             self.taps.insert(id);
         }
         if !down && self.keyboard.remove(&id) && self.hit(id).is_some_and(|h| h.state.enabled()) {
@@ -325,6 +360,44 @@ impl Controls {
     pub fn slider_step(&self, id: Id) -> Option<f32> {
         self.continuous.get(&id).copied()
     }
+    /// Override the default ten increments per page after drawing a slider.
+    /// The override lasts for this frame, like the range itself.
+    pub fn set_page_steps(&mut self, id: Id, steps: u16) {
+        if steps > 0
+            && self
+                .hit(id)
+                .is_some_and(|h| matches!(h.role, Role::Slider { .. }))
+        {
+            self.page_steps.insert(id, steps);
+        }
+    }
+    pub fn page_steps(&self, id: Id) -> u16 {
+        self.page_steps.get(&id).copied().unwrap_or(10)
+    }
+    /// The same absolute edit for assistive tools and host-owned numeric inputs.
+    /// Continuous sliders keep sub-step values, even after a keyboard nudge.
+    pub fn range_value(&self, id: Id, value: f64) -> Option<Action> {
+        if !value.is_finite() {
+            return None;
+        }
+        let bounded = match self.hit(id).filter(|h| h.state.enabled())?.role {
+            Role::Wheel { count, .. } if count > 0 => value.round().clamp(0., f64::from(count - 1)),
+            Role::Slider { min, max, .. } if min.is_finite() && max.is_finite() && max >= min => {
+                let v = if self.continuous.contains_key(&id) {
+                    value
+                } else {
+                    value.round()
+                };
+                v.clamp(f64::from(min), f64::from(max))
+            }
+            _ => return None,
+        };
+        Some(Action::Set(id, bounded as f32))
+    }
+    /// Position and logical identity of a currently painted command result.
+    pub fn command_option(&self, id: Id) -> Option<CommandOption> {
+        self.options.get(&id).copied()
+    }
     pub fn step(&self, id: Id, direction: i32) -> Option<Action> {
         match self.hit(id).filter(|h| h.state.enabled())?.role {
             Role::Slider { min, max, value } => {
@@ -337,6 +410,9 @@ impl Controls {
                 Some(Action::Set(id, next.clamp(min, max)))
             }
             Role::Wheel { count, value } => {
+                if count == 0 {
+                    return None;
+                }
                 let n = i32::from(count);
                 let next = match direction {
                     -100000 => 0,
@@ -363,6 +439,7 @@ impl Controls {
             available.find(|(i, _)| current.is_none_or(|j| *i > j))
         };
         if let Some((_, hit)) = next {
+            self.keyboard.clear();
             self.focus = Some(hit.id);
             true
         } else {
@@ -425,6 +502,8 @@ impl Controls {
         // Virtual rows can disappear in the middle of a hover. Discard
         // their springs instead of resuming stale highlights on reentry.
         self.hovers.retain(|_, (_, seen)| std::mem::take(seen));
+        self.strokes.retain(|_, (_, seen)| std::mem::take(seen));
+        self.selections.retain(|_, (_, seen)| std::mem::take(seen));
         self.icon_ages.retain(|&id, age| {
             if !playful || (*age < 0. && self.hover != Some(id)) {
                 return false;
@@ -438,6 +517,8 @@ impl Controls {
         });
         self.moving = false;
         self.continuous.clear();
+        self.options.clear();
+        self.page_steps.clear();
         self.release_waves.clear();
         self.descriptions.clear();
         self.hits.clear()
@@ -486,7 +567,7 @@ impl Controls {
             } else if enter {
                 self.icon_ages
                     .entry(id)
-                    .or_insert(-MotionTokens::ICON_DWELL);
+                    .or_insert(-self.icon_dwell.unwrap_or(MotionTokens::ICON_DWELL));
             }
             if let Some(age) = self.icon_ages.get(&id) {
                 phase = (*age * 1000. / Glyph::STEP_MS as f32).max(0.);
@@ -496,6 +577,8 @@ impl Controls {
         p.glyph_at(glyph, x, y, size, ink, phase);
     }
     pub fn finish(&mut self, p: &mut Canvas) {
+        self.keyboard
+            .retain(|id| self.hits.iter().any(|h| h.id == *id && h.state.enabled()));
         self.last_hover = self.hover;
         self.last_focus = self.focus;
         self.taps.clear();
@@ -506,10 +589,14 @@ impl Controls {
                 && !matches!(h.role, Role::Text | Role::Wheel { .. })
         }) {
             p.ring(
-                hit.rect.inset(-3.),
+                hit.rect.inset(-crate::tokens::FOCUS_OFFSET),
                 self.theme.design.radius(11.),
-                1.7,
-                self.theme.accent,
+                crate::tokens::FOCUS_WIDTH,
+                crate::tokens::readable(
+                    self.theme.accent,
+                    self.theme.paper,
+                    crate::tokens::CONTROL_CONTRAST,
+                ),
             )
         }
     }
@@ -532,27 +619,46 @@ impl Controls {
         *seen = over || active;
         m.value
     }
+    /// Blend the old and new row highlights. Call once per visible row each
+    /// frame, with a stable item ID. A recycled row starts at its true state.
+    pub fn selection_amount(&mut self, id: Id, on: bool) -> f32 {
+        let goal = u8::from(on) as f32;
+        let (m, seen) = self
+            .selections
+            .entry(id)
+            .or_insert((Motion::at(goal), true));
+        *seen = true;
+        self.moving |= m.advance(goal, Spring::new(900., 60.), self.dt, self.reduced);
+        m.value.clamp(0., 1.)
+    }
+
     // Keep velocity during a reversal. Supply a minimum stroke only when
     // down and up both arrived before the next presentation.
     pub(crate) fn stroke(&mut self, id: Id, release: Spring) -> f32 {
         let held = self.pressed(id);
-        if self.taps.contains(&id) && !held && !self.reduced {
-            let m = self.motion.entry((id, 1)).or_default();
-            if m.value < 0.57 {
-                m.value = 0.57;
-                m.velocity = 0.;
-            }
+        let tapped = self.taps.contains(&id) && !held && !self.reduced;
+        let (m, seen) = if held || tapped {
+            self.strokes.entry(id).or_default()
+        } else if let Some(state) = self.strokes.get_mut(&id) {
+            state
+        } else {
+            return 0.;
+        };
+        if tapped && m.value < 0.57 {
+            *m = Motion::at(0.57);
         }
-        let travel = self.animate(
-            id,
-            1,
-            if held { 1. } else { 0. },
+        let active = m.advance(
+            u8::from(held) as f32,
             if held { self.feel.contact } else { release },
+            self.dt,
+            self.reduced,
         );
-        if travel > 1. {
-            self.motion.insert((id, 1), Motion::at(1.));
+        if m.value > 1. {
+            *m = Motion::at(1.);
         }
-        travel.clamp(-0.74, 1.)
+        *seen = held || active;
+        self.moving |= active;
+        m.value.clamp(-0.74, 1.)
     }
 
     /// A fixed hit box and a moving face. The returned rect carries the legend.
@@ -615,13 +721,17 @@ impl Controls {
             t.accent,
             pressure * if primary { 0.26 } else { 0.29 },
         );
-        p.surface(
+        p.moving_surface(
             face,
             rad,
             color,
             t,
             if primary { Layer::Solid } else { Layer::Button },
+            (travel != 0. && travel != 1.) || (over != 0. && over != 1.),
         );
+        if self.playful() && !primary {
+            p.glass_catch(face, rad, t, pressure);
+        }
         // Keep the label area clear. Two pixels slip out at the corners
         // and return to the face when a button is released.
         if primary && self.playful() && face.w > 64. {
@@ -676,7 +786,7 @@ impl Controls {
             let cap = rect(r.x + (side + gap) * i as f32, r.cy() - h / 2., side, h);
             let face = self.key_face(p, id, cap, label, false, style);
             let size = side.min(h);
-            let travel = self.motion[&(id, 1)].value;
+            let travel = self.strokes.get(&id).map_or(0., |(m, _)| m.value);
             let power = self
                 .animate(
                     id,
@@ -791,6 +901,19 @@ impl Controls {
         self.wave_age(id)
     }
 
+    // A held fader compresses its immediate neighbours. Let the ripple
+    // travel only after release, even if the pointer paused before lifting.
+    pub(crate) fn fader_age(&mut self, id: Id, value: f32) -> f32 {
+        self.release_waves.insert(id);
+        if self.dragging(id) || self.pressed(id) {
+            self.waves.remove(&id);
+            self.motion.insert((id, 12), Motion::at(value));
+            1.
+        } else {
+            self.change_age(id, value)
+        }
+    }
+
     pub fn toggle(&mut self, p: &mut Canvas, id: Id, r: Rect, label: &str, on: bool) {
         self.toggle_with_icon(p, id, r, label, on, None)
     }
@@ -841,9 +964,19 @@ impl Controls {
         };
         let bg = mix(mix(base, t.ink, hover * 0.09), t.accent, color);
         let rad = t.design.radius(self.finish.pick(h / 2., 12., 7.));
-        p.surface(track, rad, bg, t, Layer::Solid);
+        p.moving_surface(
+            track,
+            rad,
+            bg,
+            t,
+            Layer::Solid,
+            f != target || color != target || (hover != 0. && hover != 1.),
+        );
         let speed = self.motion[&(id, 1)].velocity;
         let progress = f.clamp(0., 1.);
+        if self.playful() {
+            p.glass_catch(track, rad, t, progress);
+        }
         let jump = if !self.playful() {
             0.
         } else {
@@ -884,12 +1017,17 @@ impl Controls {
                 let w = d + 6. * glide + 2. * press + settle;
                 let height = d - 2. * glide - 2. * press - settle;
                 let cy = track.cy() - 2. * glide + settle * 0.5;
-                p.surface(
+                p.moving_surface(
                     rect(x - w / 2., cy - height / 2., w, height),
                     t.design.radius(self.finish.pick(height / 2., 8., 4.)),
                     fg,
                     t,
                     Layer::Solid,
+                    f != target
+                        || color != target
+                        || settle != 0.
+                        || (down != 0. && down != 1.)
+                        || (hover != 0. && hover != 1.),
                 );
             }
             Some(Glyph::Cat) => {
@@ -1230,7 +1368,13 @@ impl Controls {
         let fraction = (display.clamp(min, max) - min) / (max - min);
         // Long, widely spaced detents ease into their selected positions.
         // Continuous tracks and the transport always report the current value.
-        let displayed = if max - min <= 12. {
+        let displayed = if self.dragging(id) {
+            // A detent can ease on a keypress, but never lag the pointer.
+            if max - min <= 12. {
+                self.motion.insert((id, 2), Motion::at(fraction));
+            }
+            fraction
+        } else if max - min <= 12. {
             self.animate(id, 2, fraction, Spring::new(3400., 105.))
                 .clamp(0., 1.)
         } else {
@@ -1266,11 +1410,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_handoff_is_continuous_bounded_and_quiet_on_reentry() {
+        let mut ui = Controls::default();
+        ui.begin(0.);
+        assert_eq!(ui.selection_amount(1, true), 1.);
+        assert_eq!(ui.selection_amount(2, false), 0.);
+        ui.begin(0.04);
+        let from = ui.selection_amount(1, false);
+        let to = ui.selection_amount(2, true);
+        assert!(to > 0. && from < 1. && (from + to - 1.).abs() < 0.0001);
+        ui.begin(0.);
+        assert_eq!(ui.selection_amount(2, false), to);
+        ui.reduced = true;
+        ui.begin(0.01);
+        assert_eq!(ui.selection_amount(2, false), 0.);
+        assert!(!ui.moving);
+        ui.reduced = false;
+        for id in 3..4096 {
+            ui.begin(0.016);
+            assert_eq!(ui.selection_amount(id, true), 1.);
+            assert!(ui.selections.len() <= 2 && !ui.moving);
+        }
+        ui.begin(0.016);
+        assert_eq!(ui.selection_amount(1, false), 0.);
+    }
+
+    #[test]
     fn virtual_rows_only_retain_active_hover_springs() {
         let mut ui = Controls::default();
         for row in 0..4096 {
             ui.begin(0.016);
             assert_eq!(ui.hover_amount(row), 0.);
+            assert_eq!(ui.stroke(row, ui.feel.release), 0.);
+            assert!(ui.strokes.is_empty());
         }
         assert!(ui.motion.is_empty() && ui.hovers.is_empty());
         for row in 0..4096 {

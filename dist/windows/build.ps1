@@ -65,7 +65,7 @@ New-Item -ItemType File -Force (Join-Path $notices "files.txt") | Out-Null
 $root = (Resolve-Path $stage).Path
 Get-ChildItem $stage -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) } |
     Sort-Object | Set-Content (Join-Path $notices "files.txt") -Encoding utf8
-foreach ($notice in @("LICENSE", "NOTICES.md", "FFmpeg-LICENSE.txt", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "Forma-MIT.txt", "Forma-third-party.txt", "OFL-Outfit.txt", "OFL-SpaceGrotesk.txt", "rust-dependencies.txt", "rust-notices.txt", "windows-runtime.md", "windows-binaries.sha256")) {
+foreach ($notice in @("LICENSE", "NOTICES.md", "FFmpeg-LICENSE.txt", "OFL-Anton.txt", "OFL-IBMPlexMono.txt", "OFL-Inter.txt", "OFL-Moonrise.txt", "Forma-MIT.txt", "Forma-third-party.txt", "OFL-Outfit.txt", "OFL-SpaceGrotesk.txt", "rust-dependencies.txt", "rust-notices.txt", "windows-runtime.md", "windows-binaries.sha256")) {
     if (-not (Test-Path (Join-Path $notices $notice))) { throw "Missing $notice" }
 }
 $iscc = if ($env:ISCC) { $env:ISCC } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }

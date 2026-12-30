@@ -20,11 +20,20 @@ FocusScope {
         NumberAnimation { target: panel; property: "scale"; from: 0.967; to: 1; duration: 225; easing.type: Easing.OutCubic }
     }
     property int panelWidth: 460
+    // A multi-step form can hold the sheet still while its contents change.
+    // The flickable continues to measure the actual content, even on short screens.
+    property int viewportHeight: 0
     default property alias content: body.data
     property alias actions: footer.data
     signal closed()
 
-    function show() { scroll.contentY = 0; open = true; forceActiveFocus() }
+    function show(initialFocus) {
+        scroll.contentY = 0
+        open = true
+        if (!visible || !enabled) return
+        if (initialFocus) initialFocus()
+        else focusEdge(true)
+    }
     function close() {
         if (!open) return
         // Hiding a FocusScope leaves its focus chain intact. Release it
@@ -38,22 +47,22 @@ FocusScope {
     visible: open
     z: 500
     Keys.onEscapePressed: event => { if (open) close(); else event.accepted = false }
-    // The export panel is reparented into this sheet. Keep keyboard navigation
-    // inside it even while progress or a result replaces the active button.
-    Shortcut { enabled: Theme.liquid && sheet.open; sequence: "Tab"; onActivated: sheet.advance(true) }
-    Shortcut { enabled: Theme.liquid && sheet.open; sequence: "Shift+Tab"; onActivated: sheet.advance(false) }
-    function advance(forward) {
-        let item = sheet.Window.activeFocusItem || sheet
-        const seen = new Set()
-        while (item && !seen.has(item)) {
-            seen.add(item)
-            item = item.nextItemInFocusChain(forward)
-            for (let p = item; p; p = p.parent) {
-                if (p !== sheet) continue
-                item.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
-                return
-            }
+    // A window Shortcut for Tab can lose to a control's shortcut override.
+    // Instead wrap the actual Qt focus chain at both ends of this panel.
+    // Query the live chain each time as progress and receipt replace actions.
+    function focusEdge(first) {
+        if (!open || !visible || !enabled) return
+        const item = (first ? before : after).nextItemInFocusChain(first)
+        if (!item || item === before || item === after) {
+            forceActiveFocus()
+            return
         }
+        item.forceActiveFocus(first ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+    }
+    Item {
+        id: before
+        activeFocusOnTab: sheet.open
+        onActiveFocusChanged: if (activeFocus) sheet.focusEdge(false)
     }
     Accessible.role: Accessible.Dialog
     Accessible.name: title
@@ -74,9 +83,9 @@ FocusScope {
         anchors.centerIn: parent
         width: Math.min(sheet.panelWidth, sheet.width - 48)
         height: Math.min(sheet.height - 32, column.implicitHeight + 48)
-        radius: sheet.styled ? 21 : Theme.radiusLarge
-        color: sheet.styled ? Theme.step(0.063) : Theme.surface
-        border.color: sheet.styled ? Theme.step(0.16) : Theme.line
+        radius: Theme.moonrise ? 15 : sheet.styled ? 21 : Theme.radiusLarge
+        color: Theme.moonrise ? Theme.surface : sheet.styled ? Theme.step(0.063) : Theme.surface
+        border.color: Theme.moonrise ? Theme.line : sheet.styled ? Theme.step(0.16) : Theme.line
         MouseArea { anchors.fill: parent }
         Column {
             id: column
@@ -84,7 +93,7 @@ FocusScope {
             y: 22
             width: parent.width - 48
             spacing: 16
-            Text {
+            MoonriseHeading {
                 id: heading
                 x: sheet.styled && sheet.cue ? 39 : 0
                 width: parent.width - x
@@ -101,15 +110,21 @@ FocusScope {
                 text: sheet.title
                 color: sheet.styled ? Theme.text : Theme.accentWords
                 wrapMode: Text.Wrap
-                font.family: sheet.styled ? Theme.family : Theme.titleFamily
-                font.pixelSize: sheet.styled ? 21 : Theme.display
-                font.weight: sheet.styled ? Font.DemiBold : Font.Normal
-                font.capitalization: sheet.styled ? Font.MixedCase : Font.AllUppercase
+                moonrise: Theme.moonrise
+                displayFamily: Theme.editorial
+                bodyFamily: Theme.family
+                classicFamily: sheet.styled ? Theme.family : Theme.titleFamily
+                classicSize: sheet.styled ? 21 : Theme.display
+                displaySize: 32
+                classicWeight: sheet.styled ? Font.DemiBold : Font.Normal
+                classicCaps: sheet.styled ? Font.MixedCase : Font.AllUppercase
+                maximumLineCount: 2147483647
+                elide: Text.ElideNone
             }
             Flickable {
                 id: scroll
                 width: parent.width
-                height: Math.min(contentHeight, Math.max(0, sheet.height - 32 - 48 - heading.height - footer.height - 2 * column.spacing))
+                height: Math.min(sheet.viewportHeight || contentHeight, Math.max(0, sheet.height - 32 - 48 - heading.height - footer.height - 2 * column.spacing))
                 contentHeight: body.implicitHeight
                 clip: true
                 onContentHeightChanged: returnToBounds()
@@ -126,7 +141,8 @@ FocusScope {
                         for (let p = item; p; p = p.parent) {
                             if (p !== body) { continue }
                             const top = item.mapToItem(body, 0, 0).y
-                            scroll.contentY = Math.max(0, Math.min(top, Math.max(scroll.contentY, top + item.height - scroll.height)))
+                            const limit = Math.max(0, scroll.contentHeight - scroll.height)
+                            scroll.contentY = Math.max(0, Math.min(limit, top, Math.max(scroll.contentY, top + item.height - scroll.height)))
                             return
                         }
                     }
@@ -139,5 +155,10 @@ FocusScope {
                 visible: height > 0
             }
         }
+    }
+    Item {
+        id: after
+        activeFocusOnTab: sheet.open
+        onActiveFocusChanged: if (activeFocus) sheet.focusEdge(true)
     }
 }

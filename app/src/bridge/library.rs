@@ -23,6 +23,13 @@ pub mod ffi {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
 
+        include!("cxx-qt-lib/qqmlapplicationengine.h");
+        type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
+        include!("zenith/cpp/backdrop.h");
+        #[namespace = "cct"]
+        #[cxx_name = "registerBackdrop"]
+        fn register_backdrop(engine: Pin<&mut QQmlApplicationEngine>);
+
         include!("zenith/cpp/helpers.h");
         #[namespace = "cct"]
         #[cxx_name = "useOpenGl"]
@@ -171,7 +178,7 @@ pub mod ffi {
     impl cxx_qt::Threading for Library {}
 }
 
-pub use ffi::{keep_log, own_frame, use_opengl, watch_sizing};
+pub use ffi::{keep_log, own_frame, register_backdrop, use_opengl, watch_sizing};
 
 #[derive(Default)]
 pub struct LibraryRust {
@@ -429,7 +436,7 @@ impl ffi::Library {
                 Ok(clip) => (clip_json(&clip).to_string(), String::new()),
                 Err(e) => {
                     eprintln!("zenith-clips: cannot open {path}: {e}");
-                    ("null".into(), "Could not open this clip. Check its location or refresh the library.".into())
+                    ("null".into(), "Could not open this clip. Check that the file is still in your clips folder.".into())
                 }
             };
             let _ = qt.queue(move |lib| lib.clip_opened(QString::from(&path), QString::from(&entry), QString::from(&problem)));

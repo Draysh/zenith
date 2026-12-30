@@ -2,7 +2,7 @@ import QtQuick
 import Zenith
 
 // A row of the library's sidebar: a place to look (all clips, a game).
-Rectangle {
+KeyButton {
     id: item
     property string label: ""
     property string icon: ""
@@ -17,14 +17,7 @@ Rectangle {
             view.contentY = Math.max(0, Math.min(y, Math.max(view.contentY, y + height - view.height)))
     }
     Accessible.selected: selected
-    // Reachable with Tab; Space or Enter presses it.
-    activeFocusOnTab: true
-    Keys.onPressed: event => {
-        if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            item.clicked()
-            event.accepted = true
-        }
-    }
+    onKeyActivated: item.clicked()
     Accessible.role: Accessible.Button
     Accessible.name: label
     Accessible.onPressAction: item.clicked()
@@ -33,20 +26,31 @@ Rectangle {
     // A long name goes onto a second line, and the row grows for it.
     height: Math.max(40, name.implicitHeight + 14)
     radius: Theme.radius
-    color: nav.painted ? "transparent" : selected ? Theme.raised : area.containsMouse ? Theme.surface : "transparent"
+    color: Theme.moonrise || nav.painted ? "transparent" : selected ? Theme.raised : area.containsMouse ? Theme.surface : "transparent"
     Behavior on color { ColorAnimation { duration: Theme.quick } }
 
+    MoonriseSelection {
+        id: selection
+        anchors.fill: parent
+        visible: Theme.moonrise
+        selected: item.selected
+        hovered: area.containsMouse
+        reducedMotion: Theme.quiet
+        ink: Theme.text
+        paper: Theme.bg
+        accent: Theme.accent
+    }
     FormaSkin {
         id: nav
-        active: Theme.editorOptIn && item.visible
+        active: Theme.editorOptIn && !Theme.moonrise && item.visible
         kind: "nav"
         model: ({ icon: item.cover ? "cover" : item.icon, selected: item.selected })
         over: item.activeFocus || area.containsMouse ? 1 : 0
-        down: area.pressed ? 1 : 0
+        down: area.pressed || item.keyDown ? 1 : 0
     }
 
     Rectangle {
-        visible: !nav.painted && item.selected
+        visible: !Theme.moonrise && !nav.painted && item.selected
         width: 3
         height: 18
         radius: 2
@@ -64,9 +68,9 @@ Rectangle {
         Icon {
             anchors.centerIn: parent
             visible: !nav.painted && item.cover === ""
-            name: item.icon
-            size: 17
-            color: item.selected ? Theme.accentWords : Theme.textDim
+            name: Theme.moonrise ? ({video: "play", sound: "volume", setup: "check", shortcut: "keyboard", update: "refresh"})[item.icon] || item.icon : item.icon
+            size: Theme.moonrise ? 20 : 17
+            color: Theme.moonrise && item.selected ? selection.labelColor : item.selected ? Theme.accentWords : Theme.textDim
         }
         Rectangle {
             visible: item.cover !== ""
@@ -98,7 +102,7 @@ Rectangle {
         maximumLineCount: 2
         lineHeight: 1.1
         elide: Text.ElideRight
-        color: item.selected ? Theme.text : Theme.textDim
+        color: Theme.moonrise && item.selected ? selection.labelColor : item.selected ? Theme.text : Theme.textDim
         font.family: Theme.family
         font.pixelSize: Theme.editorOptIn ? 15 : Theme.body
         font.weight: item.selected ? Font.DemiBold : Font.Normal
@@ -109,7 +113,7 @@ Rectangle {
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
         text: item.count
-        color: Theme.textFaint
+        color: Theme.moonrise && item.selected ? selection.labelColor : Theme.textFaint
         font.family: Theme.monoFamily
         font.pixelSize: Theme.small
         font.features: { "tnum": 1 }

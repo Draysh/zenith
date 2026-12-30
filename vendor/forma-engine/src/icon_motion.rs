@@ -332,10 +332,21 @@ impl Glyph {
                     }
                     More => dy = -lift(t - (x - 1)),
                     Minimize => dy = lift(t).min(1),
-                    LastFrame => {
-                        if x < 5 {
-                            dx = kick.signum()
-                        }
+                    PreviousFrame | NextFrame | PreviousCut | NextCut | FirstFrame | LastFrame => {
+                        let back = matches!(self, PreviousFrame | PreviousCut | FirstFrame);
+                        let dir = if back { -1 } else { 1 };
+                        let col = if back { 8 - x } else { x };
+                        dx = dir
+                            * match self {
+                                PreviousFrame | NextFrame if col == 1 => 0,
+                                FirstFrame | LastFrame if col >= 5 => kick.signum().max(0),
+                                _ => kick.signum(),
+                            };
+                    }
+                    Restart => {
+                        // The play mark follows the sweep a beat later.
+                        let center = (3..=5).contains(&x) && (3..=5).contains(&y);
+                        dx = -flick(t - i32::from(center)).signum();
                     }
                     Restore | Maximize => dy = -lift(t).min(1),
                     Sort | MenuBars => dx = flick(t - y + 2),

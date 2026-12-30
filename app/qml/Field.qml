@@ -12,6 +12,8 @@ Rectangle {
     property string fieldName: placeholder
     property string placeholder: ""
     property bool elideWhenIdle: false
+    property string clipGame: ""
+    property real clipSavedAt: 0
     readonly property bool editing: input.activeFocus
     readonly property bool truncated: input.contentWidth > input.width
     signal committed(string text)
@@ -38,16 +40,14 @@ Rectangle {
         action: true
         model: ({focus: input.activeFocus})
     }
-    Text {
+    ClipNameLabel {
+        id: idleLabel
         anchors.fill: input
-        visible: field.elideWhenIdle && !field.editing && field.truncated
-        text: input.text
+        visible: field.elideWhenIdle && !field.editing && (field.truncated || hasStamp)
+        title: input.text
+        game: field.clipGame
+        savedAt: field.clipSavedAt
         font: input.font
-        textFormat: Text.PlainText
-        color: Theme.text
-        elide: Text.ElideMiddle
-        verticalAlignment: Text.AlignVCenter
-        Accessible.ignored: true
     }
 
     TextInput {
@@ -57,7 +57,7 @@ Rectangle {
         anchors.leftMargin: 12
         anchors.rightMargin: 12
         verticalAlignment: TextInput.AlignVCenter
-        color: field.elideWhenIdle && !activeFocus && field.truncated ? "transparent" : Theme.text
+        color: idleLabel.visible ? "transparent" : Theme.text
         selectionColor: Theme.action
         selectedTextColor: Theme.actionInk
         selectByMouse: true

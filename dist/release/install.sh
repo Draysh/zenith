@@ -37,10 +37,17 @@ if [ ! -L "$unit" ] && { [ ! -e "$unit" ] || cmp -s legacy-zenithd.service "$uni
 fi
 flock -u 9
 exec 9<&-
-# The launcher's PATH often lacks ~/.local/bin, so point Exec at the file.
+# Launchers often lack ~/.local/bin on PATH. Resolve every Exec, keeping
+# the default flagless and preserving each one-time appearance override.
 mkdir -p "$HOME/.local/share/applications"
-sed "s|^Exec=zenith-clips\$|Exec=$HOME/.local/bin/zenith-clips|" zenith-clips.desktop \
-    > "$HOME/.local/share/applications/zenith-clips.desktop"
+# Quote the executable for Exec, then escape it for the desktop key file.
+app=$(printf '%s' "$bin/zenith-clips" | sed 's/[\\"$`]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+while IFS= read -r line; do
+    case "$line" in
+        Exec=zenith-clips|Exec=zenith-clips\ *) printf 'Exec="%s"%s\n' "$app" "${line#Exec=zenith-clips}" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < zenith-clips.desktop > "$HOME/.local/share/applications/zenith-clips.desktop"
 install -Dm644 zenith-clips.svg "$HOME/.local/share/icons/hicolor/scalable/apps/zenith-clips.svg"
 sh ./restart-service.sh "$bin" install
 echo "Installed. Open Zenith from the launcher; \`$HOME/.local/bin/zenithd doctor\` says whether everything is in place."

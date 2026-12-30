@@ -34,7 +34,7 @@ fn transport_arrives_in_pairs_without_moving_targets() {
     };
     let rest = render(&mut ui, 0.);
     Transport::arrive(&mut ui, 10);
-    let first = render(&mut ui, 0.045);
+    let first = render(&mut ui, 0.040);
     assert_ne!(first[0].1, rest[0].1);
     assert_eq!(first[1..], rest[1..]);
     let second = render(&mut ui, 0.070);
@@ -135,4 +135,114 @@ fn export_visit_ends_and_never_appears_for_unrelated_messages() {
     ui.theme.design.playful = false;
     toast.saved("Export saved");
     assert_eq!(render(&mut ui, &mut toast, 0.68), empty);
+}
+
+#[test]
+fn playback_folds_from_its_current_shape_even_during_an_interruption() {
+    use forma_engine::{
+        media::{media_action, play_button},
+        Glyph, Item,
+    };
+    let fonts = Fonts::default();
+    for compact in [false, true] {
+        let mut ui = Controls::default();
+        let bounds = rect(0., 0., 40., 40.);
+        let mut surface = Surface::new(240, 240).unwrap();
+        let mut render = |ui: &mut Controls, playing, dt| {
+            let mut p = Canvas {
+                pixels: &mut surface,
+                fonts: &fonts,
+                scale: 6.,
+            };
+            p.pixels.fill(rgb(ui.theme.paper));
+            ui.begin(dt);
+            let name = if playing { "Pause" } else { "Play" };
+            if compact {
+                let glyph = if playing { Glyph::Pause } else { Glyph::Play };
+                media_action(ui, &mut p, 1, bounds, Item::new(name, glyph), None);
+            } else {
+                play_button(ui, &mut p, 1, bounds, playing, 15.);
+            }
+            ui.finish(&mut p);
+            let hit = ui.hit(1).unwrap();
+            assert_eq!(hit.label, name);
+            assert_eq!(hit.rect, bounds);
+            p.pixels.data().to_vec()
+        };
+        let play = render(&mut ui, false, 0.);
+        let first = render(&mut ui, true, 0.0001);
+        let half = render(&mut ui, true, 0.073);
+        assert!(ui.moving && half != play);
+        // Joining a triangle from two halves must not punch a notch into
+        // the first frame. Allow minor raster variation along its contour.
+        let delta = |other: &[u8]| {
+            play.iter()
+                .zip(other)
+                .map(|(a, b)| a.abs_diff(*b) as u64)
+                .sum::<u64>()
+        };
+        assert!(delta(&first) * 20 < delta(&half));
+        let reversed = render(&mut ui, false, 0.);
+        assert!(reversed == half && ui.moving);
+        assert!(render(&mut ui, false, 1.) == play && !ui.moving);
+        let pause = render(&mut ui, true, 1.);
+        assert!(pause != half && !ui.moving);
+        render(&mut ui, false, 0.040);
+        ui.reduced = true;
+        assert!(render(&mut ui, true, 0.) == pause && !ui.moving);
+        ui.reduced = false;
+        assert!(render(&mut ui, true, 0.016) == pause && !ui.moving);
+    }
+}
+
+#[test]
+fn clip_grid_hands_emphasis_over_without_delaying_selection() {
+    use forma_engine::{
+        media::{ClipGrid, ClipTile},
+        Role,
+    };
+    let mut ui = Controls::default();
+    let mut grid = ClipGrid::default();
+    let mut surface = Surface::new(240, 96).unwrap();
+    let fonts = Fonts::default();
+    let ids = [42, 7];
+    let mut render = |ui: &mut Controls, index, dt| {
+        grid.select(&ids, index, false, false);
+        let mut p = Canvas {
+            pixels: &mut surface,
+            scale: 1.,
+            fonts: &fonts,
+        };
+        p.pixels.fill(rgb(ui.theme.paper));
+        ui.begin(dt);
+        for (i, id) in ids.into_iter().enumerate() {
+            let card = rect(6. + i as f32 * 120., 6., 108., 82.);
+            grid.tile(
+                ui,
+                &mut p,
+                100,
+                card,
+                ClipTile {
+                    id,
+                    name: "Clip",
+                    starred: false,
+                },
+                |p, b, r| p.round(b, r, 0x555566),
+            );
+            let hit = ui.hit(100 + id).unwrap();
+            assert_eq!(hit.rect, card);
+            assert_eq!(hit.role, Role::Choice(index == i));
+        }
+        ui.finish(&mut p);
+        p.pixels.data().to_vec()
+    };
+    let left = render(&mut ui, 0, 0.);
+    assert!(!ui.moving);
+    assert!(render(&mut ui, 1, 0.) == left && ui.moving);
+    let mid = render(&mut ui, 1, 0.060);
+    assert!(mid != left && ui.moving);
+    let right = render(&mut ui, 1, 1.);
+    assert!(right != left && right != mid && !ui.moving);
+    ui.reduced = true;
+    assert!(render(&mut ui, 0, 0.) == left && !ui.moving);
 }

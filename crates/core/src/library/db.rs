@@ -178,7 +178,11 @@ impl Scan {
 
 /// The layout of the index. An older index is moved up to it when it is
 /// opened, one step at a time, keeping every row.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
+
+#[cfg(target_os = "linux")]
+#[path = "btrfs.rs"]
+mod btrfs;
 
 /// The index as version 1 had it (Zenith 0.1 to 0.5). It stays as it was:
 /// a new index is made this way and then moved up like any other, so there
@@ -265,6 +269,10 @@ fn migrate(db: &Connection) -> Result<i64> {
         all.execute_batch("UPDATE OR IGNORE clips SET path=replace(path,'/',char(92)) WHERE instr(path,'/')>0;")?;
         all.execute_batch("CREATE TABLE library_roots(path TEXT PRIMARY KEY, identity TEXT NOT NULL);
                            CREATE INDEX clips_by_trash ON clips(trashed_at) WHERE trashed_at IS NOT NULL;")?;
+    }
+    if version < 5 {
+        // Keep the numeric device stamps for older clients and rollback.
+        all.execute_batch("ALTER TABLE library_roots ADD COLUMN stable TEXT;")?;
     }
     if version < SCHEMA_VERSION {
         all.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -486,6 +494,13 @@ impl Library {
             [path_key(dir)], |r| r.get(0)).optional()?)
     }
 
+    fn root_online(&self, dir: &Path, bound: &str) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        { btrfs::online(&self.db, dir, bound) }
+        #[cfg(not(target_os = "linux"))]
+        { Ok(root_identity(dir).is_ok_and(|id| id == bound)) }
+    }
+
     // Choosing an existing path does not mean the underlying drive is back.
     pub fn select_root(&self, dir: &Path) -> Result<()> {
         self.select_root_with(dir, || Ok(()))
@@ -506,9 +521,10 @@ impl Library {
         let mut roots = self.db.prepare("SELECT path,identity FROM library_roots")?;
         let bindings = roots.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, String>(1)?)))?;
         let (mut online, mut offline) = (Vec::new(), Vec::new());
-        for binding in bindings {
-            let (path, id) = binding?;
-            if root_identity(&path).ok() == Some(id) {
+        let bindings = bindings.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(roots);
+        for (path, id) in bindings {
+            if self.root_online(&path, &id)? {
                 online.push(path);
             } else {
                 offline.push(path);
@@ -521,7 +537,7 @@ impl Library {
     /// library root alone does not establish that its game folder is online.
     pub fn check_destination(&self, path: &Path) -> Result<()> {
         for root in path.ancestors() {
-            if let Some(id) = self.known_root(root)? && root_identity(root).ok().as_ref() != Some(&id) {
+            if let Some(id) = self.known_root(root)? && !self.root_online(root, &id)? {
                 return Err(offline(root));
             }
         }
@@ -579,6 +595,7 @@ impl Library {
             if before.is_some_and(|id| id != identity) { return Err(offline(dir)); }
             self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
                 params![path_key(dir), identity])?;
+            self.check_destination(dir)?;
         }
         if self.known_root(dir)? != Some(root_identity(dir)?) { return Err(offline(dir)); }
         Ok(())
@@ -1048,6 +1065,7 @@ impl Library {
         self.check_destination(file)?;
         if root_identity(dir)? != identity { return Err(offline(dir)); }
         all.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)", params![path_key(dir),identity])?;
+        self.check_destination(dir)?;
         if self.known_root(dir)?.as_ref() != Some(&identity) { return Err(offline(dir)); }
         if stamp(file).as_ref() != Some(&current) { return Err(LibraryError::Missing); }
         // The recorder or a scanner may have indexed this file during the probe.
@@ -1097,6 +1115,7 @@ impl Library {
             if !self.can_bind(dir)? { return Ok(Changes::default()); }
             self.db.execute("INSERT OR IGNORE INTO library_roots(path,identity) VALUES (?1,?2)",
                 params![path_key(dir), identity])?;
+            self.check_destination(dir)?;
         }
         if self.known_root(dir)?.as_ref() != Some(&identity) { return Ok(Changes::default()); }
         let mut scan = Scan { identity: identity.clone(), folders: Vec::new(), at: std::time::Instant::now() };
@@ -1655,6 +1674,50 @@ mod tests {
         lib.set_notes(id, "no hits taken").unwrap();
         lib.set_edit(id, Some(&edit)).unwrap();
         (lib, id, edit)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn btrfs_reboot_preserves_the_index_and_rejects_a_different_volume() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let (db, id, _) = one_clip(dir);
+        let saved = db.live(id).unwrap();
+        let actual = root_identity(dir).unwrap();
+        let stable = btrfs::identity(dir).unwrap().1;
+        if !stable.starts_with("btrfs-") {
+            // Other filesystems must not adopt a Btrfs binding.
+            db.db.execute("UPDATE library_roots SET stable='btrfs-other:256'", []).unwrap();
+            assert!(db.prepare_root(dir).is_err());
+            return;
+        }
+        let inode = actual.split_once(':').unwrap().1;
+        let old = format!("999999:{inode}");
+        let reboot = || {
+            db.db.execute("UPDATE library_roots SET identity=?1", [&old]).unwrap();
+            db.db.execute("UPDATE clips SET stamp='999999'||substr(stamp,instr(stamp,':'))", []).unwrap();
+        };
+        reboot();
+        // An interrupted Settings save must roll both changes back.
+        assert!(db.select_root_with(dir, || Err(std::io::Error::other("cancelled"))).is_err());
+        assert_eq!(db.known_root(dir).unwrap().as_ref(), Some(&old));
+        assert!(db.live(id).is_err());
+        db.prepare_root(dir).unwrap();
+        assert_eq!(db.live(id).unwrap(), saved);
+        reboot();
+        assert_eq!(db.rescan(dir, |_| panic!("already indexed")).unwrap(), Changes::default());
+        assert_eq!(db.live(id).unwrap(), saved);
+        reboot();
+        assert_eq!(db.open_clip(dir, &saved.path, |_| panic!("already indexed")).unwrap(), Some(saved.clone()));
+        assert_eq!(db.known_root(dir).unwrap(), Some(actual));
+        db.db.execute("UPDATE library_roots SET stable='btrfs-other:256'", []).unwrap();
+        assert!(db.prepare_root(dir).is_err());
+        assert!(db.check_destination(&saved.path).is_err());
+        assert_eq!(db.rescan(dir, |_| panic!("wrong drive")).unwrap(), Changes::default());
+        assert_eq!(db.get(id).unwrap(), Some(saved));
+        db.db.execute("UPDATE library_roots SET stable=NULL", []).unwrap();
+        reboot();
+        assert!(db.prepare_root(dir).is_err(), "never enrol an already disconnected legacy root");
     }
 
     #[cfg(windows)]

@@ -8,7 +8,6 @@ license.workspace = true
 [[bin]]
 name = "zenith-clips"
 path = "src/main.rs"
-test = false
 
 [dependencies]
 forma-engine = { path = "../vendor/forma-engine" }

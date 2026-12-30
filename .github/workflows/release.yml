@@ -102,6 +102,7 @@ jobs:
       - run: rustup show
       - run: sh tests/release-state.sh
       - run: sh tests/release-inventory.sh
+      - run: python3 tests/moonrise-design.py
       # What was compiled last time: only what changed is compiled again.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -115,9 +116,13 @@ jobs:
         run: |
           cargo build --locked -p zenith
           sh tests/virtual-rows.sh
+          sh tests/interaction.sh
+          sh tests/clip-fields.sh
+          sh tests/appearance.sh target/debug/zenith-clips
           sh tests/ui.sh target/debug/zenith-clips
           sh tests/ui.sh target/debug/zenith-clips --forma-editor
           sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still
+          sh tests/ui.sh target/debug/zenith-clips --moonrise
       - name: Lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests

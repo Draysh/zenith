@@ -3,8 +3,9 @@
 # Only generated media goes into these profiles. The Qt software backend tests
 # the native controls and export pipeline without requiring a GPU on CI.
 #Requires -Version 7.0
-param([Parameter(Mandatory)][string]$AppDir, [Parameter(Mandatory)][string]$WorkDir)
+param([Parameter(Mandatory)][string]$AppDir, [Parameter(Mandatory)][string]$WorkDir, [switch]$Moonrise)
 $ErrorActionPreference = 'Stop'
+$profileFlag = if ($Moonrise) { '--moonrise' } else { '--forma-editor' }
 $app = (Resolve-Path -LiteralPath $AppDir).Path
 $root = (New-Item -ItemType Directory -Path (Join-Path $WorkDir ([guid]::NewGuid().ToString()))).FullName
 $video = Join-Path $root 'three tracks.mp4'
@@ -19,6 +20,11 @@ if ($IsWindows) {
         'Forma-third-party.txt' = 'THIRD_PARTY.txt'
         'OFL-Outfit.txt' = 'assets/Outfit-LICENSE'
         'OFL-SpaceGrotesk.txt' = 'assets/OFL-spacegrotesk.txt'
+    }
+    $fontNotice = Join-Path $PSScriptRoot '../app/fonts/OFL-Moonrise.txt'
+    $installedFontNotice = Join-Path $app 'notices/OFL-Moonrise.txt'
+    if ((Get-FileHash $fontNotice).Hash -ne (Get-FileHash $installedFontNotice).Hash) {
+        throw 'Incorrect installed Moonrise font notice'
     }
     foreach ($entry in $notices.GetEnumerator()) {
         $source = Join-Path $sources $entry.Value
@@ -50,7 +56,7 @@ function Invoke-FormaTest([string]$Name, [string[]]$Options, [string[]]$Expected
     } else {
         $start.Environment['QT_QPA_PLATFORM'] = 'offscreen'
     }
-    foreach ($arg in (@('--forma-editor','--size','900x600') + $Options)) {
+    foreach ($arg in (@($profileFlag,'--size','900x600') + $Options)) {
         $start.ArgumentList.Add($arg)
     }
     $process = [Diagnostics.Process]::Start($start)
@@ -62,10 +68,15 @@ function Invoke-FormaTest([string]$Name, [string[]]$Options, [string[]]$Expected
     if ($process.ExitCode -ne 0 -or $log -match 'binding loop|database is locked|TypeError|ReferenceError|is not a type|Cannot assign|Unable to assign|failed to load component|Cannot load font') {
         throw "Forma $Name failed with exit code $($process.ExitCode). $log"
     }
+    if ($Moonrise -and $Name -eq 'settings') {
+        # Only the Moonrise branch exercises the warning palette.
+        $Expected += 'selftest: warning contrast passed'
+        $Expected += 'selftest: motion preference and timecode carry passed'
+    }
     foreach ($marker in $Expected) {
         if (-not $log.Contains($marker)) { throw "Forma $Name missed '$marker'. $log" }
     }
-    Write-Host "Forma $Name passed"
+    Write-Host "$profileFlag $Name passed"
     return $log
 }
 

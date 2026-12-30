@@ -81,8 +81,9 @@ IconButton {
                 else if (event.key === Qt.Key_Down || event.key === Qt.Key_Tab) focusChoice(index + 1)
                 else if (event.key === Qt.Key_Home) focusChoice(0)
                 else if (event.key === Qt.Key_End) focusChoice(choices.length - 1)
-                else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space)
-                    chosen(button.options[index].name)
+                else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+                    if (!event.isAutoRepeat) chosen(button.options[index].name)
+                }
                 else return
                 event.accepted = true
             }

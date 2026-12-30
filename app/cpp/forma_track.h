@@ -9,7 +9,7 @@ void *forma_track_new();
 void forma_track_drop(void *);
 const unsigned char *forma_track_render(void *, unsigned, unsigned, float,
                                         float, const char *, const char *,
-                                        double, bool, bool, unsigned, unsigned,
+                                        double, bool, bool, bool, bool, unsigned, unsigned,
                                         const unsigned *, bool *);
 }
 
@@ -17,6 +17,7 @@ const unsigned char *forma_track_render(void *, unsigned, unsigned, float,
 class FormaTrack : public QQuickItem {
   Q_OBJECT
   QML_NAMED_ELEMENT(FormaTrack)
+  Q_PROPERTY(bool painted READ painted NOTIFY paintedChanged)
   Q_PROPERTY(QVariantMap state READ state WRITE setState NOTIFY stateChanged)
 public:
   Q_INVOKABLE QVariantList layoutFor(float width, float height, unsigned tracks) const {
@@ -32,15 +33,24 @@ public:
     paint = new FormaItem(
         this,
         [this](int w, int h, float scale, float dt) {
-          if (data.isEmpty())
+          if (!supported)
             return FormaItem::Frame{};
           bool moving = false;
           auto pixels = forma_track_render(
-              track, w, h, scale, dt, name.constData(), surface.constData(),
-              volume, muted, reduced, hover, down, colors, &moving);
+              track, w, h, scale, dt, name.constData(),
+              surface.isEmpty() ? nullptr : surface.constData(),
+              volume, muted, reduced, moonrise, opaque, hover, down, colors, &moving);
           return FormaItem::Frame{pixels, moving};
         },
         [](FormaItem::Input, float, float, float) { return false; });
+    // Notify only after the borrowed pixels were copied. The native control
+    // stays in charge of all input even when its face is replaced.
+    paint->setFrameStatus([this](bool ready) {
+      if (ready != hasFrame) {
+        hasFrame = ready;
+        emit paintedChanged();
+      }
+    });
     paint->setAcceptedMouseButtons(Qt::NoButton);
     paint->setAcceptHoverEvents(false);
     paint->setActiveFocusOnTab(false);
@@ -49,6 +59,7 @@ public:
     delete paint;
     forma_track_drop(track);
   }
+  bool painted() const { return hasFrame; }
   QVariantMap state() const { return data; }
   void setState(const QVariantMap &next) {
     if (data == next)
@@ -58,6 +69,13 @@ public:
     if (next.value("surface") != data.value("surface"))
       surface = next.value("surface").toString().toUtf8();
     data = next;
+    // Only a gain row may omit its description. An empty skin must never
+    // be interpreted as a mute button and a volume slider.
+    supported = data.value("version").toDouble() == 1 &&
+                (data.contains("surface")
+                     ? !surface.isEmpty()
+                     : data.contains("name") && data.contains("volume") &&
+                           data.contains("muted"));
     name = data.value("name").toString().toUtf8();
     int i = 0;
     for (auto k : {"bg", "text", "dim", "line", "face", "action", "record"})
@@ -65,6 +83,8 @@ public:
     volume = data.value("volume").toDouble();
     muted = data.value("muted").toBool();
     reduced = data.value("reduced").toBool();
+    moonrise = data.value("moonrise").toBool();
+    opaque = data.value("reduceTransparency").toBool();
     hover = data.value("hover").toUInt();
     const unsigned previousDown = down;
     down = data.value("down").toUInt();
@@ -77,6 +97,7 @@ public:
   }
 signals:
   void stateChanged();
+  void paintedChanged();
 
 protected:
   void geometryChange(const QRectF &r, const QRectF &old) override {
@@ -85,11 +106,12 @@ protected:
   }
 
 private:
+  bool hasFrame = false, supported = false;
   QVariantMap data;
   QByteArray name, surface;
   unsigned colors[7]{};
   double volume = 0;
-  bool muted = false, reduced = false;
+  bool muted = false, reduced = false, moonrise = false, opaque = false;
   unsigned hover = 0, down = 0;
   void *track = forma_track_new();
   FormaItem *paint;

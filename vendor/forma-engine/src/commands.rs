@@ -42,6 +42,7 @@ pub struct CommandMenu {
     first: usize,
     rows: usize,
     marker: crate::Motion,
+    slots: [Option<Id>; 5],
 }
 impl CommandMenu {
     pub fn new(mut entries: Vec<Command>) -> Self {
@@ -58,6 +59,7 @@ impl CommandMenu {
             first: 0,
             rows: 5,
             marker: crate::Motion::default(),
+            slots: [None; 5],
         }
     }
     fn refresh(&mut self) {
@@ -224,6 +226,19 @@ impl Controls {
             menu.rows = max_rows;
             menu.reveal()
         }
+        // The visible IDs are recycled. A held key or captured pointer must
+        // never activate a different command after filtering or scrolling.
+        for (row, slot) in menu.slots.iter_mut().enumerate() {
+            let key = menu
+                .filtered
+                .get(menu.first + row)
+                .filter(|_| row < max_rows)
+                .map(|&i| menu.entries[i].key);
+            if slot.is_some() && *slot != key {
+                self.retire_action(base + 4 + row as Id);
+            }
+            *slot = key;
+        }
         if count == 0 {
             p.center(
                 "No matches",
@@ -255,6 +270,15 @@ impl Controls {
                 let b = rect(inner.x, top + row as f32 * pitch, width, pitch);
                 let selected = menu.first + row == menu.current;
                 self.register(id, b, &item.label, Role::Choice(selected));
+                self.options.insert(
+                    id,
+                    crate::CommandOption {
+                        query: base,
+                        key: item.key,
+                        position: menu.first + row + 1,
+                        total: count,
+                    },
+                );
                 let emphasis = (1. - (position - row as f32).abs()).max(0.);
                 let c = mix(t.secondary, t.ink, emphasis);
                 let touch = self.stroke(id, self.feel.release);

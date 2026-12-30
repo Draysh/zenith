@@ -4,12 +4,19 @@ import Zenith
 Item {
     id: header
     required property string title
+    required property string game
+    required property real savedAt
     required property real fps
     required property bool favorite
     required property real listening
     required property bool edited
     required property real kept
     readonly property alias clipName: name
+    readonly property alias cinemaAction: cinemaButton
+    readonly property bool showCinemaLabel: Theme.moonrise && width >= (edited || solo ? 860 : 720)
+    function automaticTitle(title, game) { return idleLabel.automaticTitle(title, game) }
+    readonly property real dragStart: identity.width
+    readonly property real dragWidth: Math.max(0, actions.x - dragStart)
     required property bool mixing
     required property bool solo
     signal commands()
@@ -23,6 +30,7 @@ Item {
     signal done()
 
     Row {
+        id: identity
         anchors.verticalCenter: parent.verticalCenter
         spacing: 12
         Item {
@@ -31,15 +39,19 @@ Item {
             Accessible.role: Accessible.Button
             Accessible.name: "Back to library"
             Accessible.onPressAction: header.back()
-            Keys.onReturnPressed: header.back()
-            Keys.onSpacePressed: header.back()
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Space && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+                event.accepted = true
+                if (!event.isAutoRepeat) header.back()
+            }
             Item {
                 width: 24; height: 36
                 FormaSkin { kind: "brand"; active: header.visible }
             }
             Text {
                 x: 32; anchors.verticalCenter: parent.verticalCenter
-                text: "Zenith"; font.family: Theme.titleFamily; font.pixelSize: 22
+                text: "Zenith"; font.family: Theme.titleFamily; font.pixelSize: Theme.moonrise ? 20 : 22
+                font.letterSpacing: Theme.moonrise ? 0.4 : 0
                 font.weight: Font.DemiBold; color: home.containsMouse ? Theme.accent : Theme.text
             }
             FocusRing {}
@@ -51,20 +63,21 @@ Item {
             id: name
             anchors.verticalCenter: parent.verticalCenter
             visible: !header.mixing
-            width: Math.max(40, Math.min(header.width - actions.width - 320, Math.max(50, implicitWidth + 4)))
+            readonly property real reserved: Theme.moonrise ? 258 + (rate.visible ? rate.implicitWidth + 12 : 0) : 320
+            width: Math.max(40, Math.min(header.width - actions.width - reserved, Math.max(50, implicitWidth + 4)))
             clip: true
             text: header.title
-            readonly property bool shortened: !activeFocus && contentWidth > width
+            readonly property bool shortened: !activeFocus && (contentWidth > width || idleLabel.hasStamp)
             color: shortened ? "transparent" : Theme.text
-            Text {
+            ClipNameLabel {
+                id: idleLabel
                 anchors.fill: parent
                 visible: name.shortened
-                text: name.text
-                textFormat: Text.PlainText
+                title: name.text
+                game: header.game
+                savedAt: header.savedAt
                 font: name.font
-                elide: Text.ElideMiddle
-                color: Theme.text
-                Accessible.ignored: true
+                elide: Theme.moonrise ? Text.ElideRight : Text.ElideMiddle
             }
             font.family: Theme.titleFamily
             font.weight: Font.DemiBold
@@ -79,9 +92,14 @@ Item {
                 text = Qt.binding(() => header.title)
                 cursorPosition = 0
             }
-            Keys.onReturnPressed: header.done()
-            Keys.onEnterPressed: header.done()
-            Keys.onEscapePressed: { text = header.title; header.done() }
+            Keys.onPressed: event => {
+                if (inputMethodComposing) return
+                if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Escape) return
+                event.accepted = true
+                if (event.isAutoRepeat) return
+                if (event.key === Qt.Key_Escape) text = header.title
+                header.done()
+            }
             FocusRing {}
         }
         Text {
@@ -90,7 +108,8 @@ Item {
             text: "Mixer"; color: Theme.text; font.family: Theme.titleFamily; font.pixelSize: 19
         }
         Text {
-            visible: !header.mixing
+            id: rate
+            visible: !header.mixing && header.width >= 800
             text: Math.round(header.fps * 100) / 100 + " fps"
             anchors.verticalCenter: parent.verticalCenter
             color: Theme.textDim; font.family: Theme.family; font.pixelSize: 14
@@ -105,7 +124,7 @@ Item {
         id: actions
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 14
+        spacing: header.width < 900 ? 8 : 14
         IconButton { visible: header.solo; active: true; icon: "solo"; shell: header.visible; tip: "Stop solo monitoring"; onClicked: header.clearSolo() }
         IconButton { shell: header.visible; icon: "keyboard"; tip: "Editor commands (Ctrl+K)"; onClicked: header.commands() }
         Btn {
@@ -115,13 +134,25 @@ Item {
             tip: "Play the " + Theme.timecode(header.kept) + " edit from the beginning (Enter)"
             onClicked: header.review()
         }
-        IconButton { shell: header.visible; icon: "cinema"; tip: "Cinema (C)"; onClicked: header.cinema() }
+        Btn {
+            id: cinemaButton
+            visible: header.showCinemaLabel
+            width: 126
+            icon: "cinema"
+            command: true
+            text: "Cinema"
+            shortcutLabel: "C"
+            tip: "Expand the player (C)"
+            onClicked: header.cinema()
+        }
+        IconButton { visible: !header.showCinemaLabel; shell: header.visible; icon: "cinema"; tip: "Cinema (C)"; onClicked: header.cinema() }
         Icon { name: "volume"; pixel: header.visible; size: 16; anchors.verticalCenter: parent.verticalCenter }
         Slider {
             anchors.verticalCenter: parent.verticalCenter
-            width: 86; shell: header.visible; value: header.listening; wheelStep: 0.01
+            width: 86; shell: header.visible; modelValue: header.listening * 100
+            to: 100; unit: "%"; wheelStep: 1
             Accessible.name: "Playback volume"
-            onMoved: v => header.listen(v)
+            onMoved: v => header.listen(v / 100)
             onReleased: Editor.setListening(header.listening)
         }
         Text {

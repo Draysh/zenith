@@ -26,8 +26,129 @@ Item {
     Loader { id: preview; visible: false; width: 900; height: 600 }
     // The test runs on Qt's isolated offscreen clipboard.
     TextEdit { id: pasteTarget; visible: false; textFormat: TextEdit.PlainText }
+    function checkBatch(count) {
+        if (!Theme.moonrise) return
+        const bar = page.selectionBar
+        const saved = Theme.ownBg
+        for (const bg of ["", "#000000", "#FBF9F6"]) {
+            Theme.ownBg = bg
+            check("Moonrise readable batch selection " + count + " on " + (bg || "default"),
+                  bar.countText.text === count + " selected" && bar.opacity === 1 && bar.color.a === 1 &&
+                  Theme.contrast(bar.countText.color, bar.color) >= 4.5)
+        }
+        Theme.ownBg = saved
+    }
+    function checkFavorite(on) {
+        const bar = page.selectionBar
+        if (!Theme.moonrise || bar.wide) return
+        const star = bar.compactFavorite
+        check("compact batch favourite state " + on, star.visible && star.shell &&
+              star.active === on && star.filled === on &&
+              star.Accessible.name === (on ? "Unfavourite" : "Favourite"))
+    }
     function clipboard() { pasteTarget.clear(); pasteTarget.paste(); return pasteTarget.text }
     property string lastCopy: ""
+    property var exportFooter: null
+    // Compare the actual Close target in editor coordinates after layout.
+    // The full-window sheet itself never changes size, even if its card jumps.
+    function checkExportFooter(state) {
+        const editor = preview.item
+        const dialog = editor.exportDialog
+        const close = dialog.actions[0]
+        const pos = close.mapToItem(editor, 0, 0)
+        if (!exportFooter) exportFooter = pos
+        check("Moonrise export footer stable during " + state,
+              dialog.open && close.visible && pos.x >= 0 && pos.y > 0 &&
+              pos.x + close.width <= editor.width && pos.y + close.height <= editor.height &&
+              Math.abs(exportFooter.x - pos.x) < 1 && Math.abs(exportFooter.y - pos.y) < 1)
+    }
+
+    // Exercise Delete with a real split and a paused playhead at the start.
+    // The offscreen backend cannot advance mpv, so assert the in-flight
+    // guard before returning Home to a known position.
+    function checkRemoval(editor, input) {
+        const timeline = editor.formaTimeline
+        editor.apply(Editor.split(4))
+        timeline.selected = 1
+        check("explicit selection names the second part", editor.removeLabel === "Remove part 2")
+        input.keyClick(Qt.Key_Right)
+        check("frame stepping releases the previous selection", timeline.selected === -1)
+        timeline.selected = 0
+        input.keyClick(Qt.Key_End)
+        input.keyClick(Qt.Key_Delete)
+        check("Delete cannot remove the old part while seeking across a cut",
+              timeline.selected === -1 && editor.removalIndex === -1 && editor.edit.segments.length === 2)
+        timeline.selected = 1
+        input.keyClick(Qt.Key_Home)
+        check("Home retargets Delete to the playhead", editor.removeLabel === "Remove part 1")
+        input.keyClick(Qt.Key_Delete)
+        check("Delete keeps the previously selected second part",
+              editor.edit.segments.length === 1 && editor.edit.segments[0].start === 4)
+        editor.undoEdit()
+        editor.apply(Editor.setStart(0, 0.1))
+        input.keyClick(Qt.Key_Delete)
+        check("Delete in a gap leaves both parts intact", editor.removalIndex === -1 && editor.edit.segments.length === 2)
+        editor.undoEdit()
+        editor.undoEdit()
+    }
+
+    // Only the completion signal is synthetic. Observe the message that
+    // leaves the editor, including which shortcut can actually open details.
+    function checkExportFailures(editor) {
+        const panel = editor.exportPanel
+        const messages = []
+        const collect = message => messages.push(message)
+        editor.say.connect(collect)
+        function finish(error) {
+            panel.problem = ""
+            panel.running = true
+            Editor.exportFinished(panel.clipId, "", 0, error)
+        }
+        finish("cancelled")
+        check("cancelling is quiet", !messages.length && !panel.problem)
+        finish("Disk full")
+        check("hidden failure reaches the editor and export dock",
+              messages.length === 1 && messages[0] === "Export failed. Press Ctrl+E for details." &&
+              editor.exportDock.action === "Export failed" && panel.problem === "Disk full")
+        editor.toggleCinema()
+        finish("Disk full")
+        check("cinema failure explains how to reach export details",
+              editor.cinema && messages.length === 2 && messages[1] === "Export failed. Press Esc, then Ctrl+E for details.")
+        const cinemaLift = editor.toastLift
+        editor.toggleCinema()
+        check("export notice clears cinema controls only during cinema", cinemaLift > 0 && editor.toastLift === 0)
+        preview.visible = true
+        editor.showExport()
+        finish("Disk full")
+        check("visible failure stays in the sheet without a duplicate toast",
+              panel.visible && panel.problem === "Disk full" && messages.length === 2)
+        editor.say.disconnect(collect)
+        editor.exportDialog.close()
+        preview.visible = false
+        panel.problem = ""
+    }
+
+    // Change the job state between a close request and its confirmation.
+    function checkCloseVeto() {
+        const prompt = window.exportClosePrompt
+        let busy = true, saved = false, stops = 0, accepted = false
+        const job = { exportBusy: () => busy, exportCancel: () => { stops++ } }
+        const ask = () => window.canClose({ flush: () => saved }, job)
+        const stop = () => prompt.stopAndClose(() => { accepted = ask() })
+        check("closing asks before stopping a job", !ask() && prompt.open)
+        stop()
+        check("a save veto keeps the export alive", !accepted && !prompt.open && stops === 0)
+        saved = true
+        check("a veto does not bypass the next prompt", !ask() && prompt.open)
+        busy = false
+        stop()
+        check("a finished job cannot be cancelled by a late click", !accepted && !prompt.open && stops === 0)
+        busy = true
+        check("new job has a new confirmation", !ask() && prompt.open)
+        stop()
+        check("confirmed stop is consumed once", accepted && !prompt.open && stops === 1 && !ask() && prompt.open)
+        prompt.close()
+    }
 
     function check(what, ok) {
         if (!ok) { failed += 1 }
@@ -85,6 +206,7 @@ Item {
             page.press(1, Qt.ControlModifier)
             page.scroller.handleKey({key: Qt.Key_Delete, modifiers: 0})
             check("Delete ignores a hidden cursor after Ctrl deselects the last card", page.clips.length === before && page.pickedCount === 0)
+            if (Theme.moonrise) check("clearing selection hides the empty batch bar immediately", !page.selectionBar.visible)
             if (Theme.editorOptIn) {
                 const hiddenEnter = {key: Qt.Key_Return, modifiers: 0}
                 page.scroller.handleKey(hiddenEnter)
@@ -94,7 +216,9 @@ Item {
             page.go(0, false)
             check("a visible keyboard cursor has a target", page.keyboardTargets()[0]?.id === page.clips[0].id)
             page.press(1, Qt.ControlModifier)
+            checkBatch(1)
             page.press(4, Qt.ShiftModifier)
+            checkBatch(4)
             check("Ctrl and Shift clicks pick a range of 4", page.pickedCount === 4)
             page.press(2, 0)
             check("a plain click while picking leaves one out", page.pickedCount === 3)
@@ -128,9 +252,19 @@ Item {
                 check("removing the last tag disables batch save", !page.detailsDialog.canSave)
                 page.closeSheets()
             }
-            page.favorite(page.pickedClips)
+            if (Theme.moonrise && !page.selectionBar.wide) {
+                page.favorite(page.pickedClips)
+                if (page.selectionBar.allFavorite) page.favorite(page.pickedClips)
+                checkFavorite(false)
+                page.favorite([page.pickedClips[0]])
+                checkFavorite(false)
+                page.selectionBar.compactFavorite.clicked()
+            } else page.favorite(page.pickedClips)
             check("one press favourites all 4", page.pickedCount === 4 && page.pickedClips.every(c => c.favorite))
-            page.favorite(page.pickedClips)
+            checkFavorite(true)
+            if (Theme.moonrise && !page.selectionBar.wide) page.selectionBar.compactFavorite.clicked()
+            else page.favorite(page.pickedClips)
+            checkFavorite(false)
             check("and again takes it away", page.pickedClips.every(c => !c.favorite))
             // As they were, for the ones that were favourites before.
             page.pickedClips.forEach((c, i) => Library.setFavorite(c.id, were[i]))
@@ -265,10 +399,64 @@ Item {
             check("each imported track has a distinct mute action", names.length === 8 && new Set(names).size === 8)
             const a = rows.itemAt(0).volumeSlider
             const b = rows.itemAt(1).volumeSlider
+            // The edit stays normalized at full precision. Only the range
+            // exposed to the user and assistive technology is a percentage.
+            const gainIs = normalized => editor.edit.gains[0].volume === normalized &&
+                    Math.abs(a.value - normalized * 100) < 0.00001
+            if (editor.forma && args.includes("--input-test")) {
+                // QtTest belongs to the test machine only. Exercise the real
+                // editor so a page shortcut cannot silently steal the next key.
+                const input = Qt.createQmlObject("import QtTest; TestCase { when: false }", test)
+                preview.z = 100
+                preview.visible = true
+                editor.focusEditor()
+                editor.videoItem.paused = true
+                if (Theme.moonrise) {
+                    const panel = editor.inspector
+                    const labels = panel.tabItems
+                    const saved = Theme.reduceMotion
+                    Theme.reduceMotion = true
+                    check("saved reduced motion reaches every timeline channel",
+                          names.every((_, i) => rows.itemAt(i).gainFace?.state.reduced === true))
+                    const traceId = editor.formaTimeline.traceId
+                    editor.formaTimeline.traceEdit([], [{start: 0, end: 1}])
+                    check("reduced motion suppresses edit traces", editor.formaTimeline.traceId === traceId)
+                    panel.selectTab(0)
+                    for (const i of [1, 2, 0]) {
+                        input.keyClick(Qt.Key_Right)
+                        const label = labels.itemAt(i)
+                        check("inspector keyboard selects " + label.text,
+                              panel.tab === i && label.activeFocus && label.Accessible.selected &&
+                              Qt.colorEqual(label.color, Theme.bg))
+                    }
+                    Theme.reduceMotion = saved
+                    check("timeline follows motion preference changes", rows.itemAt(0).gainFace?.state.reduced === Theme.quiet)
+                    for (const i of [1, 2, 0]) {
+                        const label = labels.itemAt(i)
+                        input.mouseClick(label, label.width / 2, label.height / 2)
+                        check("inspector pointer selects " + label.text, panel.tab === i && label.Accessible.selected)
+                    }
+                    editor.focusEditor()
+                }
+                const position = editor.videoItem.position
+                input.mouseClick(a, Math.round(a.width * 0.3), a.height / 2)
+                const clicked = a.value
+                input.keyClick(Qt.Key_Right)
+                check("click then Right moves only the intended gain by one point",
+                      a.activeFocus && clicked > 50 && clicked < 70 &&
+                      gainIs((Math.round(clicked) + 1) / 100) &&
+                      b.value === 100 && editor.edit.gains[1].volume === 1 && editor.videoItem.paused && editor.videoItem.position === position)
+                editor.undoEdit()
+                editor.undoEdit()
+                editor.focusEditor()
+                checkRemoval(editor, input)
+                preview.visible = false
+                input.destroy()
+            }
             editor.volumeGrab(a)
             editor.volumeMove(0, 0.73456, a)
             editor.volumeRelease(a)
-            check("gain keeps its precision", a.value === 0.73456)
+            check("gain keeps its precision", gainIs(0.73456))
             if (editor.forma) {
                 const video = editor.videoItem
                 const edit = editor.edit
@@ -284,6 +472,12 @@ Item {
                 check("preview identifies the source and exact duration",
                       details.includes(own.game) && details.includes(Theme.clock(own.savedAt))
                       && details.includes(Theme.timecode(own.seconds)) && details.includes(Theme.size(own.bytes)))
+                if (Theme.moonrise) {
+                    const source = tools.previewTools.sourceLabelItem
+                    check("Preview separates source and capture time without losing the accessible name",
+                          source.hasStamp && source.game === own.game
+                          && source.Accessible.name.includes(own.game) && source.Accessible.name.includes(Theme.clock(own.savedAt)))
+                }
                 const previousList = tools.clips
                 tools.clips = [editor.recording]
                 tools.selectTab(1)
@@ -320,7 +514,7 @@ Item {
                 check("cinema uses the mounted player", editor.cinema && editor.solo === -1 && video === editor.videoItem)
                 editor.toggleCinema()
                 check("return preserves selection and draft", !editor.cinema && editor.formaTimeline.selected === 0 &&
-                      editor.edit === edit && a.value === 0.73456 && video === editor.videoItem)
+                      editor.edit === edit && gainIs(0.73456) && video === editor.videoItem)
                 editor.formaTimeline.selected = -1
                 for (const [w,h,vw,vh] of [[1280,720,750,422],[1280,840,964,542],[1920,1080,1390,782],[2560,1440,2030,1142],[992,700,715,402],[992,640,608,342]]) {
                     preview.width = w
@@ -328,6 +522,14 @@ Item {
                     const third = rows.itemAt(2)
                     const bounds = third.mapToItem(editor, 0, third.height)
                     check("three lanes fit at " + w + "x" + h, bounds.y <= h && bounds.y > h - 20 && editor.inset <= 24)
+                    if (Theme.moonrise && w >= 1280) {
+                        const header = editor.editorHeader
+                        check("Cinema shortcut is visible at " + w, header.cinemaAction.command &&
+                              header.cinemaAction.shortcutLabel === "C" && header.showCinemaLabel)
+                        check("only automatic titles separate the timestamp",
+                              header.automaticTitle("Long game 2026-01-08 12-00-00", "Long game") &&
+                              !header.automaticTitle("Long game highlight 2026-01-08 12-00-00", "Long game"))
+                    }
                     check("Forma video at " + w + "x" + h, Math.round(editor.videoSize.width) === vw && Math.round(editor.videoSize.height) === vh)
                 }
                 preview.width = 900
@@ -339,7 +541,11 @@ Item {
                 exportPanel.choose("basic")
                 exportPanel.choose("full")
                 check("full quality remembers sharing target", exportPanel.full && exportPanel.lastShare === "basic")
+                check("full quality saves to the library", exportPanel.actionIcon === "save")
                 exportPanel.choose(exportPanel.lastShare)
+                check("sharing exports a file", exportPanel.actionIcon === "export")
+                if (Theme.moonrise) check("quick export identifies clipboard action",
+                                         editor.exportDock.action === "Export & copy")
                 check("Nitro Basic size", exportPanel.megabytes(exportPanel.chosen) === 50)
                 exportPanel.choose("nitro")
                 check("Nitro size", exportPanel.megabytes(exportPanel.chosen) === 500)
@@ -352,13 +558,14 @@ Item {
                 exportPanel.choose("discord")
                 editor.exportDialog.close()
                 check("settings preserve the edit", !editor.exportDialog.open && exportPanel.megabytes(exportPanel.chosen) === 20 && editor.edit === edit)
+                checkExportFailures(editor)
             }
             editor.undoEdit()
             for (let notch = 0; notch < 5; ++notch) { a.wheelBy(-1) }
             editor.finishHold()
             a.nudge(1)
             check("95 percent followed by a key saves without a false conflict",
-                  !editor.edit.error && a.value === 1 && editor.flush())
+                  !editor.edit.error && gainIs(0.96) && editor.flush())
             editor.undoEdit()
             editor.undoEdit()
             a.wheelBy(1)
@@ -369,15 +576,21 @@ Item {
             editor.redoEdit()
             check("redo restores the whole burst", editor.edit.gains[0].volume === 1.02)
             a.nudge(-1)
-            check("keyboard nudge is ten points", Math.abs(editor.edit.gains[0].volume - 0.92) < 0.00001)
+            check("keyboard nudge is one percentage point", Math.abs(editor.edit.gains[0].volume - 1.01) < 0.00001)
+            a.pressKey({key: Qt.Key_Left})
+            a.pressKey({key: Qt.Key_Left, isAutoRepeat: true})
+            a.finishKey()
+            check("held arrows move through unity without snapping", gainIs(0.99))
+            editor.undoEdit()
+            check("one undo restores the entire key press", !Editor.held() && gainIs(1.01))
             rows.itemAt(0).muteButton.clicked()
             rows.itemAt(0).muteButton.clicked()
-            check("unmute restores gain", !editor.edit.gains[0].muted && Math.abs(editor.edit.gains[0].volume - 0.92) < 0.00001)
+            check("unmute restores gain", !editor.edit.gains[0].muted && Math.abs(editor.edit.gains[0].volume - 1.01) < 0.00001)
             for (let i = 0; i < 4; ++i) { editor.undoEdit() }
             a.pressed()
-            a.moved(0.42)
+            a.moved(42)
             editor.undoEdit()
-            a.moved(1.7)
+            a.moved(170)
             a.released()
             check("undo during capture ignores the stale move and release", !Editor.held() && editor.edit.gains[0].volume === 1)
             a.wheelBy(-1)
@@ -405,10 +618,15 @@ Item {
             editor.edgeGrab()
             editor.edgeMove(0, true, 0.5)
             a.released()
+            if (Theme.moonrise) {
+                preview.visible = true
+                editor.exportDialog.show()
+            }
         },
         () => {
             if (!sharing) { return }
             const editor = preview.item
+            if (Theme.moonrise) checkExportFooter("settings")
             check("trim stays held past the wheel timeout", Editor.held() && editor.scrubbing && editor.exportPanel.blocked)
             editor.edgeMove(0, true, 0.9)
             editor.edgeRelease()
@@ -431,7 +649,9 @@ Item {
             page.copyDialog.confirm()
             lastCopy = clipboard()
             check("accepting the current version copies both files", !page.copyDialog.open && lastCopy.includes(own.path) && lastCopy.split("\n").length === 2)
+            checkCloseVeto()
             editor.exportPanel.start()
+            check("live export requests close confirmation", !window.canClose(null, Editor) && window.exportClosePrompt.open)
             editor.volumeGrab()
             editor.volumeMove(1, 0.25)
         },
@@ -439,9 +659,11 @@ Item {
             if (!sharing) { return }
             const editor = preview.item
             const panel = editor.exportPanel
+            check("completion dismisses stop confirmation", !window.exportClosePrompt.open)
             check("an export that finished mid-drag stays on disk without auto-copy", !panel.result && panel.problem.includes("earlier edit") && clipboard() === lastCopy)
             check("flushing an open wheel gesture saves it before leaving", editor.flush() && !Editor.held() && !editor.holding && editor.edit.gains[1].volume === 0.25)
             editor.volumeRelease() // Late wheel timer after flush.
+            if (Theme.moonrise) checkExportFooter("stale edit warning")
             editor.syncMove(80)
             panel.start()
         },
@@ -451,6 +673,12 @@ Item {
             const panel = editor.exportPanel
             lastCopy = clipboard()
             check("an export started before sync debounce stays current after settlement", !!panel.result && lastCopy === panel.result.path)
+            if (Theme.moonrise) {
+                checkExportFooter("completion")
+                check("the export receipt opens on success", panel.receipt)
+                editor.exportDialog.close()
+                preview.visible = false
+            }
             if (panel.result) { console.log("librarytest: live export", panel.result.path) }
             page.copy([own])
             page.copyDialog.confirm()
@@ -476,7 +704,9 @@ Item {
             const panel = preview.item.exportPanel
             check("a replaced export cannot be shared again", !panel.copyResult() && !panel.result
                   && panel.problem.includes("Export again") && lastCopy === own.path && clipboard() === lastCopy)
+            if (Theme.editorOptIn) check("replaced output leaves a persistent warning", panel.problemSummary === "Check export")
             panel.start()
+            check("retry clears the previous warning", !panel.problem && !panel.problemSummary)
             console.log("librarytest: external edit now")
         },
         () => {
@@ -484,6 +714,7 @@ Item {
                 const panel = preview.item.exportPanel
                 check("a second window changing the stored edit blocks auto-copy", !panel.result && panel.problem.includes("earlier edit") && clipboard() === lastCopy)
                 const editor = preview.item
+                if (Theme.editorOptIn) check("stale export warns in the dock", editor.exportDock.action === "Check export")
                 editor.volumeGrab()
                 editor.volumeMove(1, 0.55)
                 check("leaving during a stale wheel edit shows the unsaved dialog", !editor.flush() && editor.saveBlocked && !Editor.held() && !editor.holding)

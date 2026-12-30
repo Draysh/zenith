@@ -91,6 +91,42 @@ const REPEAT: [u16; 10] = mask([
     b"...#......",
 ]);
 
+// A single step leaves its starting bar. A cut travels two chevrons.
+// The two boundary bars distinguish the ends of the clip from track skips.
+const NEXT_FRAME: [u16; 9] = mask([
+    b".........",
+    b".#..##...",
+    b".#...##..",
+    b".#....##.",
+    b".#.....##",
+    b".#....##.",
+    b".#...##..",
+    b".#..##...",
+    b".........",
+]);
+const NEXT_CUT: [u16; 9] = mask([
+    b".........",
+    b"##..##...",
+    b".##..##..",
+    b"..##..##.",
+    b"...##..##",
+    b"..##..##.",
+    b".##..##..",
+    b"##..##...",
+    b".........",
+]);
+const LAST_FRAME: [u16; 9] = mask([
+    b".........",
+    b"##...#.#.",
+    b"###..#.#.",
+    b"####.#.#.",
+    b"####.#.#.",
+    b"####.#.#.",
+    b"###..#.#.",
+    b"##...#.#.",
+    b".........",
+]);
+
 const fn mirror(mut rows: [u16; 9]) -> [u16; 9] {
     let mut i = 0;
     while i < 9 {
@@ -116,7 +152,7 @@ const fn rotate(rows: [u16; 9]) -> [u16; 9] {
 
 // The native gallery, website export and renderer share the same inventory.
 macro_rules! collection {
-    ($($family:literal { $($name:ident => $grid:expr,)+ })+) => {
+    ($($family:literal { $($name:ident : $id:literal => $grid:expr,)+ })+) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Glyph {
             $($($name,)+)+
@@ -127,6 +163,30 @@ macro_rules! collection {
             pub const FAMILIES: &'static [(&'static str, &'static [Self])] = &[
                 $(($family, &[$(Self::$name,)+]),)+
             ];
+
+            /// Stable, language-neutral asset ID. Custom masks belong to the host.
+            pub const fn id(self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$name => Some($id),)+)+
+                    Self::Custom(_) => None,
+                }
+            }
+
+            /// Rust spelling for documentation and generated code.
+            pub const fn rust_name(self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$name => Some(stringify!($name)),)+)+
+                    Self::Custom(_) => None,
+                }
+            }
+
+            /// Resolve a literal asset ID. No case folding, translation or mirroring.
+            pub fn from_id(id: &str) -> Option<Self> {
+                match id {
+                    $($($id => Some(Self::$name),)+)+
+                    _ => None,
+                }
+            }
 
             // Build each outline once, avoiding map lookups and per-frame parsing.
             pub(crate) fn symbol(self) -> Option<&'static crate::symbols::Symbol> {
@@ -214,15 +274,15 @@ const SIDEBAR: [u16; 9] = mask([
 
 collection! {
     "Playback" {
-        Previous => PREVIOUS,
-        Play => PLAY,
-        Pause => PAUSE,
-        Stop => STOP,
-        Next => NEXT,
-        Repeat => REPEAT,
+        Previous: "previous" => PREVIOUS,
+        Play: "play" => PLAY,
+        Pause: "pause" => PAUSE,
+        Stop: "stop" => STOP,
+        Next: "next" => NEXT,
+        Repeat: "repeat" => REPEAT,
     }
     "Sound" {
-        Sine => mask([
+        Sine: "sine" => mask([
             b".........",
             b".###.....",
             b"##.##....",
@@ -233,7 +293,7 @@ collection! {
             b".....###.",
             b".........",
         ]),
-        Triangle => mask([
+        Triangle: "triangle" => mask([
             b".........",
             b"....#....",
             b"...###...",
@@ -244,7 +304,7 @@ collection! {
             b"#.......#",
             b".........",
         ]),
-        Square => mask([
+        Square: "square" => mask([
             b".........",
             b".........",
             b"#####...#",
@@ -255,7 +315,7 @@ collection! {
             b".........",
             b".........",
         ]),
-        Speaker => mask([
+        Speaker: "speaker" => mask([
             b".........",
             b"....#..#.",
             b"...##...#",
@@ -266,7 +326,7 @@ collection! {
             b"....#..#.",
             b".........",
         ]),
-        Muted => mask([
+        Muted: "muted" => mask([
             b".........",
             b"....#....",
             b"...##....",
@@ -277,7 +337,7 @@ collection! {
             b"....#....",
             b".........",
         ]),
-        Solo => mask([
+        Solo: "solo" => mask([
             b".........",
             b"..#####..",
             b".##...##.",
@@ -290,7 +350,7 @@ collection! {
         ]),
     }
     "Motion" {
-        Feather => mask([
+        Feather: "feather" => mask([
             b".....####",
             b"...######",
             b"..#####.#",
@@ -301,7 +361,7 @@ collection! {
             b".##......",
             b".#.......",
         ]),
-        Bolt => mask([
+        Bolt: "bolt" => mask([
             b".....##..",
             b"....##...",
             b"...###...",
@@ -312,7 +372,7 @@ collection! {
             b"...##....",
             b"..##.....",
         ]),
-        Bounce => mask([
+        Bounce: "bounce" => mask([
             b"...###...",
             b"..#####..",
             b"..#####..",
@@ -323,7 +383,7 @@ collection! {
             b"..#####..",
             b".........",
         ]),
-        Fluid => mask([
+        Fluid: "fluid" => mask([
             b".........",
             b".....###.",
             b"....#####",
@@ -334,7 +394,7 @@ collection! {
             b"##.......",
             b".........",
         ]),
-        Balanced => mask([
+        Balanced: "balanced" => mask([
             b".........",
             b"..#......",
             b".###.....",
@@ -345,7 +405,7 @@ collection! {
             b"......#..",
             b".........",
         ]),
-        Precise => mask([
+        Precise: "precise" => mask([
             b".........",
             b".......##",
             b"......##.",
@@ -358,7 +418,7 @@ collection! {
         ]),
     }
     "Favorites" {
-        Cat => mask([
+        Cat: "cat" => mask([
             b"#.......#",
             b"##.....##",
             b"#########",
@@ -369,7 +429,7 @@ collection! {
             b".#######.",
             b"..#####..",
         ]),
-        Heart => mask([
+        Heart: "heart" => mask([
             b".........",
             b".###.###.",
             b"#########",
@@ -380,7 +440,7 @@ collection! {
             b"...###...",
             b"....#....",
         ]),
-        HeartOutline => mask([
+        HeartOutline: "heart-outline" => mask([
             b".........",
             b".###.###.",
             b"##..#..##",
@@ -391,7 +451,7 @@ collection! {
             b"...###...",
             b"....#....",
         ]),
-        Star => mask([
+        Star: "star" => mask([
             b"....#....",
             b"....#....",
             b"...###...",
@@ -402,7 +462,7 @@ collection! {
             b"....#....",
             b"....#....",
         ]),
-        Done => mask([
+        Done: "done" => mask([
             b".........",
             b"........#",
             b".......##",
@@ -413,7 +473,7 @@ collection! {
             b"..##.....",
             b".........",
         ]),
-        Diamond => mask([
+        Diamond: "diamond" => mask([
             b"....#....",
             b"...###...",
             b"..##.##..",
@@ -426,7 +486,7 @@ collection! {
         ]),
     }
     "Tools" {
-        Pencil => mask([
+        Pencil: "pencil" => mask([
             b"......##.",
             b"......###",
             b"....#..##",
@@ -437,7 +497,7 @@ collection! {
             b"##.#.....",
             b"###......",
         ]),
-        Scissors => mask([
+        Scissors: "scissors" => mask([
             b".........",
             b"###....##",
             b"#.#...##.",
@@ -448,7 +508,7 @@ collection! {
             b"###....##",
             b".........",
         ]),
-        Search => mask([
+        Search: "search" => mask([
             b"..###....",
             b".#...#...",
             b"#.....#..",
@@ -459,7 +519,7 @@ collection! {
             b"......###",
             b".......##",
         ]),
-        Copy => mask([
+        Copy: "copy" => mask([
             b"...######",
             b"...#....#",
             b"........#",
@@ -470,7 +530,7 @@ collection! {
             b"#....#...",
             b"######...",
         ]),
-        Remove => mask([
+        Remove: "remove" => mask([
             b"...###...",
             b"#########",
             b".#.....#.",
@@ -481,7 +541,7 @@ collection! {
             b".#.....#.",
             b"..#####..",
         ]),
-        Filter => mask([
+        Filter: "filter" => mask([
             b".........",
             b"#########",
             b".#.....#.",
@@ -494,9 +554,9 @@ collection! {
         ]),
     }
     "Files" {
-        Undo => UNDO,
-        Redo => mirror(UNDO),
-        Reset => mask([
+        Undo: "undo" => UNDO,
+        Redo: "redo" => mirror(UNDO),
+        Reset: "reset" => mask([
             b"...####..",
             b"#.##..##.",
             b"###....##",
@@ -507,7 +567,7 @@ collection! {
             b".##...##.",
             b"..#####..",
         ]),
-        Save => mask([
+        Save: "save" => mask([
             b"#######..",
             b"#.#...##.",
             b"#.#...#.#",
@@ -518,7 +578,7 @@ collection! {
             b"#.#...#.#",
             b"#########",
         ]),
-        Folder => mask([
+        Folder: "folder" => mask([
             b".........",
             b".###.....",
             b"#..#.....",
@@ -529,7 +589,7 @@ collection! {
             b"#########",
             b".........",
         ]),
-        Download => mask([
+        Download: "download" => mask([
             b"....#....",
             b"....#....",
             b"....#....",
@@ -542,7 +602,7 @@ collection! {
         ]),
     }
     "Layout" {
-        Grid => mask([
+        Grid: "grid" => mask([
             b"####.####",
             b"#..#.#..#",
             b"#..#.#..#",
@@ -553,7 +613,7 @@ collection! {
             b"#..#.#..#",
             b"####.####",
         ]),
-        GridFilled => mask([
+        GridFilled: "grid-filled" => mask([
             b"####.####",
             b"####.####",
             b"####.####",
@@ -564,8 +624,8 @@ collection! {
             b"####.####",
             b"####.####",
         ]),
-        Sidebar => SIDEBAR,
-        Keyboard => mask([
+        Sidebar: "sidebar" => SIDEBAR,
+        Keyboard: "keyboard" => mask([
             b".........",
             b"#########",
             b"#.......#",
@@ -576,7 +636,7 @@ collection! {
             b"#########",
             b".........",
         ]),
-        More => mask([
+        More: "more" => mask([
             b".........",
             b".........",
             b".........",
@@ -587,7 +647,7 @@ collection! {
             b".........",
             b".........",
         ]),
-        MenuBars => mask([
+        MenuBars: "menu-bars" => mask([
             b".........",
             b".........",
             b"#########",
@@ -600,11 +660,11 @@ collection! {
         ]),
     }
     "Navigation" {
-        Left => LEFT,
-        Right => RIGHT,
-        Up => rotate(LEFT),
-        Down => rotate(RIGHT),
-        Open => mask([
+        Left: "left" => LEFT,
+        Right: "right" => RIGHT,
+        Up: "up" => rotate(LEFT),
+        Down: "down" => rotate(RIGHT),
+        Open: "open" => mask([
             b".........",
             b"...#####.",
             b"......##.",
@@ -615,7 +675,7 @@ collection! {
             b".##......",
             b".........",
         ]),
-        Close => mask([
+        Close: "close" => mask([
             b".........",
             b".##...##.",
             b"..##.##..",
@@ -628,7 +688,7 @@ collection! {
         ]),
     }
     "Actions" {
-        Plus => mask([
+        Plus: "plus" => mask([
             b".........",
             b"....#....",
             b"....#....",
@@ -639,7 +699,7 @@ collection! {
             b"....#....",
             b".........",
         ]),
-        Minus => mask([
+        Minus: "minus" => mask([
             b".........",
             b".........",
             b".........",
@@ -650,7 +710,7 @@ collection! {
             b".........",
             b".........",
         ]),
-        Hash => mask([
+        Hash: "hash" => mask([
             b"..#...#..",
             b"..#...#..",
             b"#########",
@@ -661,12 +721,12 @@ collection! {
             b"..#...#..",
             b"..#...#..",
         ]),
-        ArrowLeft => ARROWLEFT,
-        ArrowRight => ARROWRIGHT,
-        ArrowUp => rotate(ARROWLEFT),
+        ArrowLeft: "arrow-left" => ARROWLEFT,
+        ArrowRight: "arrow-right" => ARROWRIGHT,
+        ArrowUp: "arrow-up" => rotate(ARROWLEFT),
     }
     "Studio" {
-        Vial => mask([
+        Vial: "vial" => mask([
             b"...###...",
             b"...#.#...",
             b"...#.#...",
@@ -677,7 +737,7 @@ collection! {
             b".#######.",
             b"..#####..",
         ]),
-        Swatches => mask([
+        Swatches: "swatches" => mask([
             b"..#####..",
             b".#.....#.",
             b"#..#..#.#",
@@ -688,7 +748,7 @@ collection! {
             b".#....#..",
             b"..####...",
         ]),
-        Clock => mask([
+        Clock: "clock" => mask([
             b"..#####..",
             b".#.....#.",
             b"#...#...#",
@@ -699,7 +759,7 @@ collection! {
             b".#.....#.",
             b"..#####..",
         ]),
-        Book => mask([
+        Book: "book" => mask([
             b".........",
             b"###...###",
             b"#..###..#",
@@ -710,7 +770,7 @@ collection! {
             b"###.#.###",
             b"...###...",
         ]),
-        Brackets => mask([
+        Brackets: "brackets" => mask([
             b".........",
             b".........",
             b"..##.##..",
@@ -721,7 +781,7 @@ collection! {
             b".........",
             b".........",
         ]),
-        Sun => mask([
+        Sun: "sun" => mask([
             b"....#....",
             b".#.....#.",
             b"...###...",
@@ -734,7 +794,7 @@ collection! {
         ]),
     }
     "Scenes" {
-        Moon => mask([
+        Moon: "moon" => mask([
             b"...##....",
             b"..##.....",
             b".##....#.",
@@ -745,7 +805,7 @@ collection! {
             b"..######.",
             b"...####..",
         ]),
-        Sunrise => mask([
+        Sunrise: "sunrise" => mask([
             b"....#....",
             b"...###...",
             b"..#.#.#..",
@@ -756,7 +816,7 @@ collection! {
             b".........",
             b"#########",
         ]),
-        Sunset => mask([
+        Sunset: "sunset" => mask([
             b"....#....",
             b".#..#..#.",
             b"..#...#..",
@@ -767,7 +827,7 @@ collection! {
             b"#########",
             b"...###...",
         ]),
-        Hills => mask([
+        Hills: "hills" => mask([
             b"......##.",
             b"......##.",
             b"..#......",
@@ -778,7 +838,7 @@ collection! {
             b"#########",
             b".........",
         ]),
-        Cabin => mask([
+        Cabin: "cabin" => mask([
             b"....#....",
             b"...#.#...",
             b"..#.#.#..",
@@ -789,7 +849,7 @@ collection! {
             b"..#.#.#..",
             b".#######.",
         ]),
-        Fireflies => mask([
+        Fireflies: "fireflies" => mask([
             b"......#..",
             b".....###.",
             b"..#...#..",
@@ -802,7 +862,7 @@ collection! {
         ]),
     }
     "World" {
-        City => mask([
+        City: "city" => mask([
             b".........",
             b"....###..",
             b"....#.#..",
@@ -813,7 +873,7 @@ collection! {
             b"#.#.###.#",
             b"#########",
         ]),
-        CityLights => mask([
+        CityLights: "city-lights" => mask([
             b"....#....",
             b"...###...",
             b"...#.#...",
@@ -824,7 +884,7 @@ collection! {
             b"##.###.##",
             b"#########",
         ]),
-        Cloud => mask([
+        Cloud: "cloud" => mask([
             b".........",
             b"....###..",
             b"...##.##.",
@@ -835,7 +895,7 @@ collection! {
             b".#######.",
             b".........",
         ]),
-        Rain => mask([
+        Rain: "rain" => mask([
             b"....###..",
             b"...##.##.",
             b".###...#.",
@@ -846,7 +906,7 @@ collection! {
             b"..#.#.#..",
             b".#.#.#...",
         ]),
-        Ghost => mask([
+        Ghost: "ghost" => mask([
             b"...###...",
             b"..#####..",
             b".#######.",
@@ -857,7 +917,7 @@ collection! {
             b"#########",
             b"#.#.#.#.#",
         ]),
-        GhostSleep => mask([
+        GhostSleep: "ghost-sleep" => mask([
             b".........",
             b".........",
             b"...###...",
@@ -870,7 +930,7 @@ collection! {
         ]),
     }
     "Library" {
-        Favorite => mask([
+        Favorite: "favorite" => mask([
             b"....#....",
             b"....#....",
             b"...###...",
@@ -881,7 +941,7 @@ collection! {
             b".###.###.",
             b".##...##.",
         ]),
-        Settings => mask([
+        Settings: "settings" => mask([
             b"....#....",
             b".#.###.#.",
             b".#######.",
@@ -892,7 +952,7 @@ collection! {
             b".#.###.#.",
             b"....#....",
         ]),
-        Gamepad => mask([
+        Gamepad: "gamepad" => mask([
             b".........",
             b".##...##.",
             b"#########",
@@ -903,7 +963,7 @@ collection! {
             b"##.....##",
             b".........",
         ]),
-        Camera => mask([
+        Camera: "camera" => mask([
             b".........",
             b"...###...",
             b"#########",
@@ -914,7 +974,7 @@ collection! {
             b"#.......#",
             b"#########",
         ]),
-        Pine => mask([
+        Pine: "pine" => mask([
             b"....#....",
             b"...###...",
             b"..#####..",
@@ -925,7 +985,7 @@ collection! {
             b"#########",
             b"....#....",
         ]),
-        Balloon => mask([
+        Balloon: "balloon" => mask([
             b"..#####..",
             b".#..#..#.",
             b"#..#.#..#",
@@ -938,7 +998,7 @@ collection! {
         ]),
     }
     "Editing" {
-        Cinema => mask([
+        Cinema: "cinema" => mask([
             b".........",
             b"###...###",
             b"#.......#",
@@ -949,9 +1009,9 @@ collection! {
             b"###...###",
             b".........",
         ]),
-        TrimStart => TRIM_START,
-        TrimEnd => mirror(TRIM_START),
-        Question => mask([
+        TrimStart: "trim-start" => TRIM_START,
+        TrimEnd: "trim-end" => mirror(TRIM_START),
+        Question: "question" => mask([
             b"..#####..",
             b".##...##.",
             b".##...##.",
@@ -962,7 +1022,7 @@ collection! {
             b"...###...",
             b"...###...",
         ]),
-        Warning => mask([
+        Warning: "warning" => mask([
             b"....#....",
             b"...#.#...",
             b"...#.#...",
@@ -973,7 +1033,7 @@ collection! {
             b"#.......#",
             b"#########",
         ]),
-        Notice => mask([
+        Notice: "notice" => mask([
             b".#######.",
             b"#.......#",
             b"#.#####.#",
@@ -986,16 +1046,58 @@ collection! {
         ]),
     }
     "Workspace" {
-        SidebarRight => mirror(SIDEBAR),
-        Sort => [0,0x1ff,0,0,0x1fc,0,0,0x1e0,0],
-        Minimize => [0,0,0,0,0,0,0,0xfe,0],
-        Maximize => [0,254,130,130,130,130,130,254,0],
-        Restore => [0,62,34,250,138,142,136,248,0],
-        LastFrame => [0,0b110001010,0b111001010,0b111101010,0b111101010,0b111101010,0b111001010,0b110001010,0],
+        SidebarRight: "sidebar-right" => mirror(SIDEBAR),
+        Sort: "sort" => [0,0x1ff,0,0,0x1fc,0,0,0x1e0,0],
+        Minimize: "minimize" => [0,0,0,0,0,0,0,0xfe,0],
+        Maximize: "maximize" => [0,254,130,130,130,130,130,254,0],
+        Restore: "restore" => [0,62,34,250,138,142,136,248,0],
+        LastFrame: "last-frame" => LAST_FRAME,
+    }
+    "Transport" {
+        FirstFrame: "first-frame" => mirror(LAST_FRAME),
+        PreviousCut: "previous-cut" => mirror(NEXT_CUT),
+        PreviousFrame: "previous-frame" => mirror(NEXT_FRAME),
+        NextFrame: "next-frame" => NEXT_FRAME,
+        NextCut: "next-cut" => NEXT_CUT,
+        Restart: "restart" => mask([
+            b"...#.....",
+            b"..######.",
+            b"...#....#",
+            b"#..##...#",
+            b"#..###..#",
+            b"#..##...#",
+            b"#.......#",
+            b".#.....#.",
+            b"..#####..",
+        ]),
     }
 }
 
 impl Glyph {
+    /// Visible fallback for an unresolved icon-only action. Keep its accessible
+    /// name, or show the original label when the host can display one.
+    pub const MISSING: Self = Self::Question;
+
+    /// (Action, left-to-right glyph, right-to-left glyph). Only actions that
+    /// follow reading order switch sides. A literal arrow always points in
+    /// its named direction, even when it shares a drawing with a back button.
+    pub const READING_ORDER: &'static [(&'static str, Self, Self)] = &[
+        ("back", Self::Left, Self::Right),
+        ("forward", Self::Right, Self::Left),
+        ("return", Self::ArrowLeft, Self::ArrowRight),
+    ];
+
+    /// Resolve a reading-order action or a literal ID. Use `unwrap_or(Glyph::MISSING)`
+    /// for an icon-only button or retain the host's label when this returns None.
+    pub fn for_action(action: &str, rtl: bool) -> Option<Self> {
+        for &(name, ltr, mirrored) in Self::READING_ORDER {
+            if action == name {
+                return Some(if rtl { mirrored } else { ltr });
+            }
+        }
+        Self::from_id(action)
+    }
+
     /// Fixed 9×9 masks for existing integrations. Use [Self::grid] for new artwork.
     pub fn rows(self) -> [u16; 9] {
         match self {
@@ -1111,13 +1213,16 @@ mod tests {
                 }
             }
         }
-        assert_eq!(grids.len(), 90);
+        assert_eq!(grids.len(), 96);
     }
 
     #[test]
     fn paired_actions_preserve_their_geometry() {
         for (left, right) in [
             (TrimStart, TrimEnd),
+            (FirstFrame, LastFrame),
+            (PreviousFrame, NextFrame),
+            (PreviousCut, NextCut),
             (Left, Right),
             (Undo, Redo),
             (ArrowLeft, ArrowRight),

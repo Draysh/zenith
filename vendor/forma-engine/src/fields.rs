@@ -381,14 +381,18 @@ impl Controls {
             t.accent,
             progress,
         );
-        p.surface(
+        p.moving_surface(
             box_r,
             t.design.radius(6.),
             mix(mix(t.well, t.ink, over * 0.05), t.accent, progress),
             t,
             Layer::Solid,
+            pop > 0. || (down != 0. && down != 1.) || (over != 0. && over != 1.),
         );
         p.ring(box_r.inset(0.8), t.design.radius(6.) - 0.8, 1.6, edge);
+        if self.playful() {
+            p.glass_catch(box_r, t.design.radius(6.), t, progress);
+        }
         let amount = self.animate(id, 3, progress, self.feel.latch);
         // Follow the rising stroke with a small lift, then land flush.
         let lift = if self.playful() && on {

@@ -29,7 +29,10 @@ pub struct Config {
     pub feedback: Feedback,
     pub updates: Updates,
     pub games: Games,
+    /// Legacy colours stay with Classic, even on first opening Moonrise.
     pub look: Look,
+    pub moonrise: Look,
+    pub appearance: Appearance,
     pub editor: Editor,
 }
 
@@ -319,6 +322,15 @@ pub struct AddedGame {
     pub program: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Appearance {
+    /// Default for a new window. Explicit launch flags never set this.
+    pub moonrise: bool,
+    /// One interface motion preference across both styles.
+    pub reduce_motion: bool,
+}
+
 /// The app's colours, where the user wants their own: `#RRGGBB`, or
 /// nothing for Zenith's.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -443,10 +455,12 @@ impl Config {
             known.push(program);
             keep
         });
-        self.look.accent = colour(&self.look.accent);
-        self.look.action = colour(&self.look.action);
-        self.look.background = colour(&self.look.background);
-        self.look.line = colour(&self.look.line);
+        for palette in [&mut self.look, &mut self.moonrise] {
+            palette.accent = colour(&palette.accent);
+            palette.action = colour(&palette.action);
+            palette.background = colour(&palette.background);
+            palette.line = colour(&palette.line);
+        }
         for volume in [&mut self.editor.game_volume, &mut self.editor.chat_volume, &mut self.editor.microphone_volume] {
             *volume = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
         }
@@ -654,6 +668,26 @@ mod tests {
         let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(again, cfg);
         assert!(!cfg.clone().clamp());
+    }
+
+    #[test]
+    fn classic_and_moonrise_have_separate_palettes() {
+        let mut cfg: Config = toml::from_str("[look]\naccent = '#12AB34'").unwrap();
+        assert!(!cfg.appearance.moonrise);
+        assert!(!cfg.appearance.reduce_motion);
+        cfg.appearance.reduce_motion = true;
+        assert_eq!(cfg.moonrise, Look::default());
+        let original = cfg.look.clone();
+        cfg.appearance.moonrise = true;
+        cfg.moonrise.accent = "#aabbcc".into();
+        cfg.moonrise.action = "invalid".into();
+        cfg.clamp();
+        let saved: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert!(saved.appearance.moonrise);
+        assert!(saved.appearance.reduce_motion);
+        assert_eq!(saved.look, original);
+        assert_eq!(saved.moonrise.accent, "#AABBCC");
+        assert!(saved.moonrise.action.is_empty());
     }
 
     #[test]

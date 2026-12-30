@@ -221,8 +221,9 @@ impl Design {
 /// velocity and reduced motion snaps directly to the target.
 pub struct MotionTokens;
 impl MotionTokens {
-    /// Hovering briefly while crossing a toolbar should not wake every icon.
-    pub const ICON_DWELL: f32 = 0.052;
+    /// Default delay when crossing a toolbar. Use [`Controls::set_icon_dwell`]
+    /// to adjust the timing for a particular surface.
+    pub const ICON_DWELL: f32 = 0.085;
     pub const ICON_RETRIGGER: f32 = 0.320;
     /// Lifetime of one committed-change wave, including the last slider tick.
     pub const WAVE: f32 = 0.440;

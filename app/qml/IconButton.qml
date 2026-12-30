@@ -1,24 +1,18 @@
 import QtQuick
 
 // A square button that is only an icon. `tip` says what it does.
-Rectangle {
+KeyButton {
     id: button
     property string icon: ""
     property string tip: ""
     property bool active: false
     property bool filled: false
     property color tint: active ? Theme.accent : Theme.textDim
+    property color hoverInk: Theme.text
     property real iconSize: 18
     signal clicked()
 
-    // Reachable with Tab; Space or Enter presses it.
-    activeFocusOnTab: true
-    Keys.onPressed: event => {
-        if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            button.clicked()
-            event.accepted = true
-        }
-    }
+    onKeyActivated: button.clicked()
     Accessible.role: Accessible.Button
     Accessible.name: tip !== "" ? tip : icon
     Accessible.onPressAction: if (button.enabled) button.clicked()
@@ -26,17 +20,18 @@ Rectangle {
     implicitWidth: 34
     implicitHeight: 34
     radius: Theme.radius
-    color: externalPaint ? "transparent" : area.pressed ? Theme.hover : area.containsMouse ? Theme.raised : "transparent"
+    color: externalPaint ? "transparent" : formaPressed ? Theme.hover : area.containsMouse ? Theme.raised : "transparent"
     opacity: enabled ? 1 : 0.35
     Behavior on color { ColorAnimation { duration: Theme.quick } }
 
     Icon {
+        id: faceIcon
         visible: !button.externalPaint
         anchors.centerIn: parent
         name: button.icon
         size: button.iconSize
         filled: button.filled
-        color: area.containsMouse && !button.active ? Theme.text : button.tint
+        color: area.containsMouse && !button.active ? button.hoverInk : button.tint
     }
 
     property bool shell: false
@@ -45,12 +40,12 @@ Rectangle {
         id: shellFace
         active: button.shell
         kind: "shellAction"
-        model: ({ icon: button.icon, selected: button.active })
+        model: ({ icon: faceIcon.resolvedName, selected: button.active })
         over: button.formaHover ? 1 : 0
         down: button.formaPressed ? 1 : 0
     }
     readonly property bool formaHover: button.enabled && (area.containsMouse || button.activeFocus)
-    readonly property bool formaPressed: area.pressed
+    readonly property bool formaPressed: area.pressed || keyDown
     MouseArea {
         id: area
         anchors.fill: parent

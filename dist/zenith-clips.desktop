@@ -7,3 +7,12 @@ Icon=zenith-clips
 Terminal=false
 Categories=AudioVideo;Video;Game;
 StartupWMClass=zenith-clips
+Actions=Moonrise;Classic;
+
+[Desktop Action Moonrise]
+Name=Open once in Moonrise
+Exec=zenith-clips --moonrise
+
+[Desktop Action Classic]
+Name=Open once in Classic
+Exec=zenith-clips --classic

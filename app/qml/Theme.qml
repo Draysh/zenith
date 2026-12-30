@@ -4,15 +4,38 @@ import Zenith
 
 // The look in one place: colours, sizes, type, and how numbers are worded.
 QtObject {
-    readonly property bool editorOptIn: Qt.application.arguments.includes("--forma-editor")
+    id: theme
+    // Resolve once, before creating any pages. Selecting a different launch
+    // style must never swap the layout underneath an open editor.
+    readonly property var startup: {
+        const cfg = JSON.parse(Settings.load())
+        const args = Qt.application.arguments
+        const moon = !args.includes("--classic") && (args.includes("--moonrise") ||
+                     (!args.includes("--forma-editor") && cfg.appearance.moonrise))
+        return { moonrise: moon, reduceMotion: cfg.appearance.reduce_motion, palette: moon ? cfg.moonrise : cfg.look }
+    }
+    readonly property bool moonrise: startup.moonrise
+    readonly property string paletteKey: moonrise ? "moonrise" : "look"
+    readonly property MoonriseTokens couture: MoonriseTokens {
+        light: theme.light
+        reducedMotion: theme.quiet
+    }
+    readonly property FontLoader displayFont: FontLoader {
+        source: theme.moonrise ? "qrc:/qt/qml/Zenith/fonts/MoonriseDisplay-Italic.ttf" : ""
+    }
+    readonly property string editorial: displayFont.status === FontLoader.Ready ? displayFont.name : titleFamily
+    readonly property bool editorOptIn: moonrise || (!Qt.application.arguments.includes("--classic") && Qt.application.arguments.includes("--forma-editor"))
+    // Historical name for the Forma layout. The finish is selected independently.
     readonly property bool liquid: editorOptIn
     readonly property FontLoader outfit: FontLoader { source: "qrc:/qt/qml/Zenith/fonts/Outfit-Regular.ttf" }
     readonly property FontLoader outfitBold: FontLoader { source: "qrc:/qt/qml/Zenith/fonts/Outfit-SemiBold.ttf" }
     readonly property FontLoader space: FontLoader { source: "qrc:/qt/qml/Zenith/fonts/SpaceGrotesk-VF.ttf" }
     readonly property bool feedback: editorOptIn || Qt.application.arguments.includes("--forma-feedback")
-    readonly property bool quiet: Qt.application.arguments.includes("--forma-still")
+    property bool reduceMotion: startup.reduceMotion
+    readonly property bool quiet: reduceMotion || Qt.application.arguments.includes("--forma-still")
+    readonly property bool reduceTransparency: moonrise || Qt.application.arguments.includes("--forma-opaque")
     readonly property bool shell: Qt.application.arguments.includes("--forma-shell")
-    readonly property bool still: (shell || liquid) && quiet
+    readonly property bool still: quiet
     // Surfaces, from the window back to what sits on top: a blue-black,
     // the dark of a screen that is switched off.
     // The background and the lines can be the user's own too (`look` in
@@ -21,28 +44,36 @@ QtObject {
     // one the words are dark.
     property string ownBg: ""
     property string ownLine: ""
-    readonly property string bgDefault: liquid ? "#09090E" : "#06090B"
-    readonly property string lineDefault: customBackground ? String(step(0.22)).toUpperCase() : liquid ? "#41414E" : "#25333D"
+    readonly property string bgDefault: moonrise ? "#050506" : liquid ? "#09090E" : "#06090B"
+    readonly property string lineDefault: moonrise && !customBackground ? couture.edge.toString() : customBackground ? String(step(0.22)).toUpperCase() : liquid ? "#41414E" : "#25333D"
     readonly property bool customBackground: liquid && ownBg !== ""
     readonly property color bg: ownBg !== "" ? ownBg : bgDefault
     function luma(c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
 
-    // Use linear sRGB luminance, as in Forma's contrast() helper. Preserve
-    // the saved swatch and move only the rendered ink toward black or white.
-    function luminance(c) {
-        function linear(x) { return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4) }
-        return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    // Keep saved swatches intact. The shared palette checks the rendered
+    // ink against the window, while the tint below also covers raised cards.
+    readonly property FormaTokens tokens: FormaTokens {
+        light: theme.light
+        background: theme.bg
+        surface: theme.surface
+        well: theme.raised
+        foreground: theme.customBackground ? (light ? "#000000" : "#ffffff") : theme.moonrise ? theme.couture.foreground : "#f8f8fb"
+        accent: theme.accent
+        accentInk: theme.customBackground || theme.ownAccent ? theme.ink(accent) : "#090910"
     }
-    function contrast(a, b) {
-        const x = luminance(a), y = luminance(b)
-        return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+    function luminance(c) { return tokens.luminance(c) }
+    function contrast(a, b) { return tokens.contrast(a, b) }
+    function reaches(c, minimum) {
+        return contrast(c, contrastBase) >= minimum && contrast(c, reverseSteps ? hover : bg) >= minimum
     }
     function readable(c, minimum) {
-        if (contrast(c, contrastBase) >= minimum) return c
+        if (reaches(c, minimum)) return c
+        // Leave room for rounding to eight bits per channel.
+        minimum += 0.04
         let lo = 0, hi = 1
         for (let i = 0; i < 10; ++i) {
             const mid = (lo + hi) / 2
-            if (contrast(Qt.tint(c, Qt.rgba(pole, pole, pole, mid)), contrastBase) >= minimum) hi = mid
+            if (reaches(Qt.tint(c, Qt.rgba(pole, pole, pole, mid)), minimum)) hi = mid
             else lo = mid
         }
         return Qt.tint(c, Qt.rgba(pole, pole, pole, hi))
@@ -59,37 +90,37 @@ QtObject {
     readonly property color contrastBase: reverseSteps ? bg : hover
     // Match the window gradient at the edges of video surfaces without
     // flattening a live player or a scrolling library into extra textures.
-    readonly property color backdropGlow: "#15152d"
-    readonly property color backdropShade: "#0a0a11"
+    readonly property color backdropGlow: moonrise ? bg : "#15152d"
+    readonly property color backdropShade: moonrise ? bg : "#0a0a11"
     function backdropAt(fraction) {
-        if (customBackground) return bg
+        if (moonrise || customBackground) return bg
         const y = Math.max(0, Math.min(1, fraction))
         if (y < 0.21) return Qt.tint(bg, Qt.rgba(backdropGlow.r, backdropGlow.g, backdropGlow.b, y / 0.21))
         if (y < 0.56) return Qt.tint(backdropGlow, Qt.rgba(backdropShade.r, backdropShade.g, backdropShade.b, (y - 0.21) / 0.35))
         return Qt.tint(backdropShade, Qt.rgba(bg.r, bg.g, bg.b, (y - 0.56) / 0.44))
     }
-    readonly property color surface: customBackground ? step(0.12) : liquid ? "#272733" : ownBg !== "" ? step(0.04) : "#0D1317"
-    readonly property color raised: customBackground ? step(0.09) : liquid ? "#1e1e2b" : ownBg !== "" ? step(0.08) : "#151D23"
-    readonly property color hover: customBackground ? step(0.16) : liquid ? "#30303f" : ownBg !== "" ? step(0.13) : "#1E2A32"
+    readonly property color surface: moonrise && !customBackground ? couture.well : customBackground ? step(0.12) : liquid ? "#272733" : ownBg !== "" ? step(0.04) : "#0D1317"
+    readonly property color raised: moonrise && !customBackground ? couture.surface : customBackground ? step(0.09) : liquid ? "#1e1e2b" : ownBg !== "" ? step(0.08) : "#151D23"
+    readonly property color hover: moonrise && !customBackground ? couture.surface : customBackground ? step(0.16) : liquid ? "#30303f" : ownBg !== "" ? step(0.13) : "#1E2A32"
     readonly property color line: ownLine !== "" ? ownLine : !liquid && ownBg !== "" ? step(0.17) : lineDefault
 
-    readonly property color text: customBackground ? (light ? "#000000" : "#ffffff") : liquid ? "#f8f8fb" : light ? "#0C1114" : "#EEF4F6"
-    readonly property color textDim: customBackground ? readable(step(reverseSteps ? 0 : 0.74), 5.5) : liquid ? "#bcbcc9" : light ? "#39464D" : "#A9B8BF"
-    readonly property color textFaint: customBackground ? readable(step(reverseSteps ? 0 : 0.63), 4.5) : liquid ? "#a5a5b6" : light ? "#56636A" : "#8496A0"
+    readonly property color text: liquid ? tokens.backgroundInk : light ? "#0C1114" : "#EEF4F6"
+    readonly property color textDim: moonrise && !customBackground ? "#c9c5c0" : customBackground ? readable(step(reverseSteps ? 0 : 0.74), 5.5) : liquid ? "#bcbcc9" : light ? "#39464D" : "#A9B8BF"
+    readonly property color textFaint: moonrise && !customBackground ? couture.secondary : customBackground ? readable(step(reverseSteps ? 0 : 0.63), 4.5) : liquid ? "#a5a5b6" : light ? "#56636A" : "#8496A0"
 
     // The two colours that speak can be the user's own (`look` in the
     // settings): "#RRGGBB", or "" for Zenith's. What goes with each (its
     // lighter shade under the pointer, the ink written on it) follows.
     property string ownAccent: ""
     property string ownAction: ""
-    readonly property string accentDefault: liquid ? "#AFA7FF" : "#3DE0F5"
-    readonly property string actionDefault: liquid ? "#AFA7FF" : "#FF3DA5"
+    readonly property string accentDefault: moonrise ? couture.accent.toString().toUpperCase() : liquid ? "#AFA7FF" : "#3DE0F5"
+    readonly property string actionDefault: moonrise ? accentDefault : liquid ? "#AFA7FF" : "#FF3DA5"
     function use(look) {
         ownAccent = look && look.accent ? look.accent : ""
         ownAction = look && look.action ? look.action : ""
         ownBg = look && look.background ? look.background : ""
         ownLine = look && look.line ? look.line : ""
-        iconSoon.restart()
+        if (!moonrise) iconSoon.restart()
     }
     // The app's icon is the mark in the same colours (see `useIcon` in the
     // settings). A moment after the last change: a colour being picked
@@ -103,8 +134,13 @@ QtObject {
             Settings.useIcon(brand, ownAccent ? "" + ink(brandAccent) : "#02161A", ownAction !== "" ? ownAction : "#FF3DA5")
         }
     }
-    Component.onCompleted: use(JSON.parse(Settings.load()).look)
-    function lighter(c) { return Qt.tint(c, "#4DFFFFFF") }
+    Component.onCompleted: use(startup.palette)
+    function hoverFill(fill, words) {
+        const lighter = Qt.tint(fill, "#4DFFFFFF")
+        if (!liquid || (reaches(lighter, 3.04) && contrast(words, lighter) >= 4.54)) return lighter
+        const darker = Qt.tint(fill, "#4D000000")
+        return reaches(darker, 3.04) && contrast(words, darker) >= 4.54 ? darker : fill
+    }
     // Dark ink on a light colour, light ink on a dark one.
     function ink(c) {
         if (liquid) return luminance(c) > 0.179 ? "#000000" : "#FFFFFF"
@@ -113,12 +149,12 @@ QtObject {
 
     readonly property color chosenAccent: ownAccent !== "" ? ownAccent : accentDefault
     readonly property color chosenAction: ownAction !== "" ? ownAction : actionDefault
-    readonly property color accent: liquid ? readable(chosenAccent, 3) : chosenAccent
-    readonly property color action: liquid ? readable(chosenAction, 3) : chosenAction
-    readonly property color accentHover: liquid && !customBackground && !ownAccent ? "#c3bcff" : ownAccent !== "" || liquid ? lighter(accent) : "#7BEBFA"
-    readonly property color actionHover: liquid && !customBackground && !ownAction ? "#c3bcff" : ownAction !== "" || liquid ? lighter(action) : "#FF6CBB"
-    readonly property color accentInk: liquid && !customBackground && !ownAccent ? "#090910" : ownAccent !== "" || liquid ? ink(accent) : "#02161A"
-    readonly property color actionInk: liquid && !customBackground && !ownAction ? "#090910" : ownAction !== "" || liquid ? ink(action) : "#22000F"
+    readonly property color accent: moonrise && !customBackground && !ownAccent ? couture.accent : liquid ? readable(chosenAccent, 4.5) : chosenAccent
+    readonly property color action: moonrise && !customBackground && !ownAction ? couture.accent : liquid ? readable(chosenAction, 4.5) : chosenAction
+    readonly property color accentHover: !moonrise && liquid && !customBackground && !ownAccent ? "#c3bcff" : ownAccent !== "" || liquid ? hoverFill(accent, accentInk) : "#7BEBFA"
+    readonly property color actionHover: !moonrise && liquid && !customBackground && !ownAction ? "#c3bcff" : ownAction !== "" || liquid ? hoverFill(action, actionInk) : "#FF6CBB"
+    readonly property color accentInk: liquid ? tokens.primaryInk : ownAccent !== "" ? ink(accent) : "#02161A"
+    readonly property color actionInk: liquid ? tokens.readable(customBackground || ownAction ? ink(action) : "#090910", action, 4.5) : ownAction !== "" ? ink(action) : "#22000F"
     function onWindow(c) {
         if (liquid) return readable(c, 4.5)
         return light && luma(c) > 0.3 ? Qt.darker(c, 1.9) : c
@@ -132,6 +168,12 @@ QtObject {
     readonly property color good: liquid ? "#79e0b0" : "#6FE08A"
     readonly property color goodWords: onWindow(good)
     readonly property color warnWords: onWindow(warn)
+    // Resolve the banner color before testing contrast, including custom backgrounds.
+    readonly property color warningSurface: moonrise
+        ? Qt.tint(raised, Qt.rgba(couture.warning.r, couture.warning.g, couture.warning.b, 0.075))
+        : "#33FF5A52"
+    readonly property color warningInk: moonrise ? tokens.readable(text, warningSurface, 4.5) : text
+    readonly property color warningEdge: moonrise ? tokens.readable(couture.warning, warningSurface, 3) : record
 
     // Paper: the label on a tape. Clips and lists to read sit on it.
     readonly property color paper: "#F1EFE4"
@@ -152,15 +194,15 @@ QtObject {
     readonly property FontLoader monoFont: FontLoader { source: "qrc:/qt/qml/Zenith/fonts/IBMPlexMono-Regular.ttf" }
     readonly property FontLoader monoMediumFont: FontLoader { source: "qrc:/qt/qml/Zenith/fonts/IBMPlexMono-Medium.ttf" }
     readonly property string family: liquid ? outfit.name : interFont.status === FontLoader.Ready ? interFont.name : Qt.application.font.family
-    readonly property string titleFamily: liquid ? space.name : antonFont.status === FontLoader.Ready ? antonFont.name : family
+    readonly property string titleFamily: moonrise ? family : liquid ? space.name : antonFont.status === FontLoader.Ready ? antonFont.name : family
     readonly property string monoFamily: liquid ? outfit.name : monoFont.status === FontLoader.Ready ? monoFont.name : "monospace"
     readonly property int small: 12
     readonly property int body: 14
     readonly property int title: 18
     readonly property int display: 26
 
-    readonly property int quick: liquid ? quiet ? 0 : 70 : 120
-    readonly property int smooth: liquid ? quiet ? 0 : 230 : 220
+    readonly property int quick: quiet ? 0 : liquid ? 70 : 120
+    readonly property int smooth: quiet ? 0 : liquid ? 230 : 220
 
     // 75.4 -> "1:15"
     function duration(seconds) {
@@ -173,10 +215,10 @@ QtObject {
 
     // 75.432 -> "1:15.43", for the editor
     function timecode(seconds) {
-        const s = Math.max(0, seconds)
-        const m = Math.floor(s / 60)
-        const rest = s - m * 60
-        return m + ":" + (rest < 10 ? "0" : "") + rest.toFixed(2)
+        // Carry into the next minute before deciding how many zeros to add.
+        const ticks = Math.round(Math.max(0, seconds) * 100)
+        const rest = (ticks % 6000) / 100
+        return Math.floor(ticks / 6000) + ":" + (rest < 10 ? "0" : "") + rest.toFixed(2)
     }
 
     function size(bytes) {

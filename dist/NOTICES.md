@@ -2,7 +2,7 @@
 
 Zenith uses the GNU General Public License, version 3 or later. See LICENSE.
 The installed notices directory lists the Rust dependency licenses and the
-files in the platform runtime. Anton, IBM Plex Mono, Inter, Outfit and Space Grotesk each have a
+files in the platform runtime. Anton, IBM Plex Mono, Inter, Outfit, Moonrise Display and Space Grotesk each have a
 separate SIL Open Font License file in this directory.
 
 The Zenith-specific integration code is part of Zenith under the GNU

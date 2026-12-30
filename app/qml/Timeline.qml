@@ -19,7 +19,7 @@ Item {
     property int traceId: 0
     property var trace: null
     function traceEdit(before, after) {
-        if (!forma || Qt.application.arguments.includes("--forma-still")) { return }
+        if (!forma || Theme.quiet) { return }
         // The longer list either introduces a split, or contains a whole
         // section absent from the shorter one. Compare in source seconds.
         if (Math.abs(before.length - after.length) !== 1) { return }
@@ -47,6 +47,8 @@ Item {
     property var edit: ({ duration: 1, segments: [], gains: [] })
     property real position: 0
     property int selected: -1
+    onSelectedChanged: if (selected >= 0 && edit.segments.length > 1)
+        Accessible.announce("Part " + (selected + 1) + " selected. Delete removes this part.")
     // A handle is held: the view stays where it is under the pointer.
     property bool grabbing: false
 
@@ -182,8 +184,11 @@ Item {
             Accessible.role: Accessible.Button
             Accessible.name: "Open all audio tracks"
             Accessible.onPressAction: timeline.mixerRequested()
-            Keys.onReturnPressed: timeline.mixerRequested()
-            Keys.onSpacePressed: timeline.mixerRequested()
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Space && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+                event.accepted = true
+                if (!event.isAutoRepeat) timeline.mixerRequested()
+            }
             MouseArea { id: more; anchors.fill: parent; cursorShape: Qt.PointingHandCursor; hoverEnabled: true; onClicked: timeline.mixerRequested() }
             FocusRing {}
         }
@@ -287,6 +292,7 @@ Item {
             Item {
                 id: row
                 readonly property alias volumeSlider: level
+                readonly property alias gainFace: formaPaint.item
                 readonly property alias muteButton: mute
                 readonly property alias soloButton: soloButton
                 readonly property int soloSpace: Theme.editorOptIn ? 38 : 0
@@ -295,7 +301,7 @@ Item {
                 readonly property var gain: timeline.edit.gains[index] || { volume: 1, muted: false }
                 width: labels.width
                 height: timeline.trackHeight
-                readonly property bool useForma: formaPaint.status === Loader.Ready
+                readonly property bool useForma: formaPaint.status === Loader.Ready && !!formaPaint.item && formaPaint.item.painted === true
                 Loader {
                     id: formaPaint
                     anchors.fill: parent
@@ -305,7 +311,9 @@ Item {
                     sourceComponent: Component {
                         FormaTrack {
                             state: ({
-                                reduced: Qt.application.arguments.includes("--forma-still"),
+                                version: 1,
+                                reduced: Theme.quiet,
+                                moonrise: Theme.moonrise, reduceTransparency: Theme.reduceTransparency,
                                 name: row.modelData, volume: row.gain.volume, muted: row.gain.muted,
                                 hover: level.formaHover ? 2 : mute.formaHover ? 1 : 0,
                                 down: level.formaPressed ? 2 : mute.formaPressed ? 1 : 0,
@@ -380,15 +388,17 @@ Item {
                         width: parent.width
                         implicitHeight: 14
                         from: 0
-                        to: 2
-                        // A notch of the wheel is 1%.
-                        wheelStep: 0.01
-                        value: row.gain.volume
+                        to: 200
+                        unit: "%"
+                        // A notch of the wheel or one arrow step is 1%.
+                        wheelStep: 1
+                        keyStep: wheelStep
+                        modelValue: row.gain.volume * 100
                         opacity: row.gain.muted ? 0.4 : 1
                         fill: Theme.textDim
                         onPressed: timeline.volumeGrabbed(level)
-                        // Dragged, it rests at 100%; the wheel's small steps pass it by.
-                        onMoved: v => timeline.volumeMoved(level, row.index, !level.fine && Math.abs(v - 1) < 0.06 ? 1 : v)
+                        // Dragging rests at 100%. Fine adjustments pass it by.
+                        onMoved: v => timeline.volumeMoved(level, row.index, !level.fine && Math.abs(v - 100) < 6 ? 1 : v / 100)
                         onReleased: timeline.volumeReleased(level)
                         Accessible.name: row.modelData + " volume"
                     }
@@ -412,7 +422,10 @@ Item {
             id: scrubArea
             hoverEnabled: timeline.forma
             anchors.fill: parent
-            onPressed: mouse => timeline.scrubbed(timeline.timeAt(mouse.x), false)
+            onPressed: mouse => {
+                timeline.selected = -1
+                timeline.scrubbed(timeline.timeAt(mouse.x), false)
+            }
             // The filmstrip is sampled. After a seek let the actual player
             // frame stand alone until the pointer moves again.
             property bool justSought: false
@@ -561,7 +574,7 @@ Item {
                             peaks: timeline.waves[lane.index] || []
                             gain: lane.gain.muted ? 0.15 : lane.gain.volume
                             opacity: timeline.solo < 0 || timeline.solo === lane.index ? 1 : 0.36
-                            tint: lane.gain.muted ? Theme.line : Theme.editorOptIn ? Theme.accent : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
+                            tint: lane.gain.muted ? Theme.line : Theme.moonrise ? (timeline.solo === lane.index ? Theme.accent : Theme.textDim) : Theme.editorOptIn ? Theme.accent : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
                         }
                     }
                 }
@@ -607,7 +620,7 @@ Item {
                         radius: Theme.radius
                         color: "transparent"
                         border.width: Theme.editorOptIn && !piece.chosen ? 0 : 2
-                        border.color: piece.chosen ? Theme.text : Theme.accent
+                        border.color: piece.chosen ? (Theme.moonrise ? Theme.accent : Theme.text) : Theme.accent
                     }
                     Repeater {
                         model: [true, false]
@@ -684,8 +697,8 @@ Item {
                 y: 14
                 width: 2
                 height: strip.height - 14
-                Rectangle { anchors.fill: parent; color: Theme.text }
-                Rectangle { width: 12; height: 12; radius: 3; x: -5; y: -4; rotation: timeline.forma ? 0 : 45; color: Theme.text }
+                Rectangle { anchors.fill: parent; color: Theme.moonrise ? Theme.accent : Theme.text }
+                Rectangle { width: 12; height: 12; radius: Theme.moonrise ? 6 : 3; x: -5; y: -4; rotation: timeline.forma ? 0 : 45; color: Theme.moonrise ? Theme.accent : Theme.text }
             }
         }
     }

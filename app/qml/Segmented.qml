@@ -12,11 +12,11 @@ Rectangle {
     implicitWidth: shell ? options.length * 72 + 6 : row.implicitWidth + 6
     implicitHeight: 36
     radius: Theme.radius
-    color: backing.painted ? "transparent" : Theme.surface
-    border.color: backing.painted ? "transparent" : Theme.line
+    color: Theme.moonrise ? Theme.raised : backing.painted ? "transparent" : Theme.surface
+    border.color: Theme.moonrise || backing.painted ? "transparent" : Theme.line
     FormaSkin {
         id: backing
-        active: control.shell
+        active: control.shell && !Theme.moonrise
         kind: "shellSegment"
         readonly property int index: control.options.findIndex(o => o.key === control.value)
         readonly property var choice: index >= 0 && index < picks.count ? picks.itemAt(index) : null
@@ -45,7 +45,7 @@ Rectangle {
                         control.chosen(control.options[next].key)
                         event.accepted = true
                     } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        control.chosen(option.key)
+                        if (!event.isAutoRepeat) control.chosen(option.key)
                         event.accepted = true
                     }
                 }
@@ -57,8 +57,19 @@ Rectangle {
                 width: control.shell ? (control.width - 6 - (picks.count - 1) * row.spacing) / Math.max(1, picks.count) : content.implicitWidth + 24
                 height: 30
                 radius: control.shell ? 8 : control.radius > Theme.radius ? control.radius - 3 : 2
-                color: backing.painted ? ((!on && pick.containsMouse) ? "#12ffffff" : "transparent") : on ? Theme.accent : pick.containsMouse ? Theme.hover : "transparent"
+                color: Theme.moonrise ? "transparent" : backing.painted ? ((!on && pick.containsMouse) ? "#12ffffff" : "transparent") : on ? Theme.accent : pick.containsMouse ? Theme.hover : "transparent"
                 Behavior on color { enabled: !Theme.still; ColorAnimation { duration: Theme.quick } }
+                MoonriseSelection {
+                    id: selection
+                    anchors.fill: parent
+                    visible: Theme.moonrise
+                    selected: choice.on
+                    hovered: pick.containsMouse
+                    reducedMotion: Theme.quiet
+                    ink: Theme.text
+                    paper: Theme.bg
+                    accent: Theme.accent
+                }
                 Row {
                     id: content
                     anchors.centerIn: parent
@@ -68,12 +79,12 @@ Rectangle {
                         name: option.icon || ""
                         pixel: control.shell
                         size: control.shell ? 16 : 15
-                        color: on ? (backing.painted ? Theme.text : Theme.accentInk) : Theme.textDim
+                        color: Theme.moonrise && on ? selection.labelColor : on ? (backing.painted ? Theme.text : Theme.accentInk) : Theme.textDim
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
                         text: option.label
-                        color: on ? (backing.painted ? Theme.text : Theme.accentInk) : pick.containsMouse ? Theme.text : Theme.textDim
+                        color: Theme.moonrise && on ? selection.labelColor : on ? (backing.painted ? Theme.text : Theme.accentInk) : pick.containsMouse ? Theme.text : Theme.textDim
                         font.family: Theme.family
                         font.pixelSize: Theme.body
                         font.weight: on ? Font.DemiBold : Font.Normal

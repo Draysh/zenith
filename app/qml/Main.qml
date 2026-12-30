@@ -116,7 +116,8 @@ Window {
         toast.undo = true
         toast.shown = true
         toastTimer.interval = 7000
-        toastTimer.restart()
+        toast.scheduleUndo()
+        toast.Accessible.announce(message + " Undo available.")
     }
     function undo() {
         if (!toast.undo) { return }
@@ -143,14 +144,33 @@ Window {
             else { library.refresh() }
         })
     }
-    property bool closeAnyway: false
-    onClosing: close => {
-        if (Editor.exportBusy() && !closeAnyway) {
-            close.accepted = false
-            closeSheet.show()
-            return
+    readonly property alias exportClosePrompt: closeSheet
+    Connections {
+        target: Editor
+        function onExportFinished() {
+            if (closeSheet.open && !Editor.exportBusy()) closeSheet.close()
         }
-        if (editor.item && editor.item.flush && editor.item.flush() === false) {
+    }
+    function canClose(page, job) {
+        const stopping = closeSheet.open && closeSheet.stopping
+        if (!stopping && job.exportBusy()) {
+            closeSheet.show()
+            return false
+        }
+        // Release the modal focus before flush can present an unsaved edit.
+        // A veto must keep both the window and its export alive.
+        if (closeSheet.open) closeSheet.close()
+        if (page && page.flush && page.flush() === false) return false
+        if (stopping) {
+            // The worker clears its busy flag before Qt delivers completion.
+            // A late Stop click should leave the receipt or error in view.
+            if (!job.exportBusy()) return false
+            job.exportCancel()
+        }
+        return true
+    }
+    onClosing: close => {
+        if (!window.canClose(editor.item, Editor)) {
             close.accepted = false
             return
         }
@@ -165,13 +185,15 @@ Window {
     Rectangle {
         anchors.fill: parent
         color: Theme.bg
-        gradient: Theme.liquid && !Theme.customBackground ? backdrop : null
-        Gradient {
-            id: backdrop
-            GradientStop { position: 0; color: Theme.bg }
-            GradientStop { position: 0.21; color: Theme.backdropGlow }
-            GradientStop { position: 0.56; color: Theme.backdropShade }
-            GradientStop { position: 1; color: Theme.bg }
+        Image {
+            anchors.fill: parent
+            // Preserve the one-level dither when stretching the cached strip.
+            fillMode: Image.TileHorizontally
+            smooth: false
+            source: Theme.liquid && !Theme.moonrise && !Theme.customBackground
+                    ? "image://backdrop/" + Theme.bg.toString().slice(1) + "/"
+                      + Theme.backdropGlow.toString().slice(1) + "/" + Theme.backdropShade.toString().slice(1)
+                    : ""
         }
     }
 
@@ -184,19 +206,31 @@ Window {
         anchors.left: parent.left
         anchors.right: parent.right
 
-        // The bar is what the window is moved by.
-        DragHandler {
+        // A custom frame and the editor can share one caption. Keep the
+        // native buttons in window coordinates, including the Snap target.
+        readonly property Item toolbar: window.ownFrame && editor.item && "editorHeader" in editor.item
+            && editor.item.forma && !editor.item.cinema ? editor.item.editorHeader : null
+        z: toolbar ? 1 : 0
+
+        // Never start a window gesture on the rename field, slider or buttons.
+        Item {
+            id: moveArea
             enabled: window.ownFrame
-            target: null
-            onActiveChanged: if (active) { window.startSystemMove() }
-        }
-        TapHandler {
-            enabled: window.ownFrame
-            gesturePolicy: TapHandler.DragThreshold
-            onDoubleTapped: window.toggleFilled()
+            x: top.toolbar ? top.toolbar.x + top.toolbar.dragStart : 0
+            width: top.toolbar ? top.toolbar.dragWidth : frameButtons.x
+            height: parent.height
+            DragHandler {
+                target: null
+                onActiveChanged: if (active) { window.startSystemMove() }
+            }
+            MouseArea {
+                anchors.fill: parent
+                onDoubleClicked: window.toggleFilled()
+            }
         }
 
         Row {
+            visible: !top.toolbar
             anchors.left: parent.left
             anchors.leftMargin: 24
             anchors.verticalCenter: parent.verticalCenter
@@ -293,7 +327,7 @@ Window {
                 }
             }
         }
-        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
+        Rectangle { visible: !top.toolbar; anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
     }
 
     LibraryPage {
@@ -313,13 +347,13 @@ Window {
     }
 
     // The editor and the settings take the whole window, over the library.
-    // (Under the window's own bar, where it has one.)
     Rectangle { anchors.fill: editor; color: Theme.bg; visible: !Theme.liquid && editor.item !== null }
     Loader {
         id: editor
         enabled: !closeSheet.open
         anchors.fill: parent
-        anchors.topMargin: window.ownFrame ? top.height : 0
+        anchors.topMargin: window.ownFrame && !top.toolbar ? top.height : 0
+        readonly property real captionWidth: top.toolbar ? frameButtons.width : 0
         focus: true
         onLoaded: item.forceActiveFocus()
         onSourceChanged: window.pendingClip = ""
@@ -401,13 +435,23 @@ Window {
         property alias text: toastText.text
         // "Undo" is offered beside the words.
         property bool undo: false
+        // Give a fresh Undo window after leaving the toast. Hovering the
+        // message should protect the action just like tabbing to the button.
+        HoverHandler { id: toastHover; enabled: toast.undo }
+        readonly property bool holdUndo: undoButton.activeFocus || toastHover.hovered
+        function scheduleUndo() {
+            if (!undo) return
+            if (holdUndo) toastTimer.stop()
+            else toastTimer.restart()
+        }
+        onHoldUndoChanged: scheduleUndo()
         readonly property int extra: undo ? undoButton.width + 12 : 0
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         // Over the library's selection bar, when that is there.
         anchors.bottomMargin: (shown ? 28 : 8) + (library.visible ? library.lift : editor.item?.toastLift ?? 0)
         opacity: shown ? 1 : 0
-        visible: opacity > 0
+        visible: shown || opacity > 0
         // As wide as its words, up to the window: longer ones wrap.
         width: Math.min(parent.width - 48, toastText.implicitWidth + 32 + extra)
         height: Math.max(40, toastText.implicitHeight + 20)
@@ -445,10 +489,11 @@ Window {
             color: undoArea.containsMouse ? Theme.actionHover : Theme.action
             activeFocusOnTab: true
             Keys.onPressed: event => {
-                if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { window.undo(); event.accepted = true }
+                if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { if (!event.isAutoRepeat) window.undo(); event.accepted = true }
             }
             Accessible.role: Accessible.Button
             Accessible.name: "Undo"
+            Accessible.description: toast.deletion
             Accessible.onPressAction: window.undo()
             Text {
                 id: undoWords
@@ -475,6 +520,14 @@ Window {
     // export is to be stopped.
     Sheet {
         id: closeSheet
+        // QWindow.close() sends its close event synchronously. Consent lives
+        // only for that call, including when a failed save prevents closing.
+        property bool stopping: false
+        function stopAndClose(requestClose) {
+            if (!open || stopping) return
+            stopping = true
+            try { requestClose() } finally { stopping = false }
+        }
         title: "Stop the export and close?"
         onClosed: (editor.item || library).forceActiveFocus()
         Text {
@@ -493,7 +546,7 @@ Window {
             Btn {
                 primary: true
                 text: "Stop and close"
-                onClicked: { closeSheet.open = false; window.closeAnyway = true; Editor.exportCancel(); window.close() }
+                onClicked: closeSheet.stopAndClose(() => window.close())
             }
         }
     }
@@ -548,6 +601,14 @@ Window {
                 if (library.clips.length !== 8) { Qt.exit(1); return }
                 library.trashNow([library.clips[0]])
                 if (!toast.undo) { Qt.exit(1); return }
+                undoButton.forceActiveFocus(Qt.TabFocusReason)
+                if (!toast.holdUndo || toastTimer.running) {
+                    console.error("selftest: Undo expired while focused"); Qt.exit(1); return
+                }
+                library.forceActiveFocus()
+                if (!toastHover.hovered && !toastTimer.running) {
+                    console.error("selftest: Undo did not resume"); Qt.exit(1); return
+                }
                 window.close()
                 return
             }
@@ -653,22 +714,45 @@ Window {
                     page.discardSettings()
                     console.log("selftest: stale settings cannot re-enable the microphone")
                 }
+                if (page.folderField) {
+                    if (Theme.timecode(9.999) !== "0:10.00" || Theme.timecode(59.999) !== "1:00.00"
+                        || Theme.timecode(75.432) !== "1:15.43") { Qt.exit(1); return }
+                    const preference = page.cfg.appearance.reduce_motion
+                    page.set("appearance", "reduce_motion", true)
+                    if (!Theme.quiet || Theme.quick || Theme.smooth || !page.flush()
+                        || !JSON.parse(Settings.load()).appearance.reduce_motion) {
+                        console.error("selftest: reduced motion failed"); Qt.exit(1); return
+                    }
+                    page.set("appearance", "reduce_motion", preference)
+                    if (!page.flush() || Theme.reduceMotion !== preference) { Qt.exit(1); return }
+                    console.log("selftest: motion preference and timecode carry passed")
+                }
                 if (Theme.editorOptIn && page.folderField) {
-                    const original = page.cfg.look
+                    const original = page.cfg[Theme.paletteKey]
+                    if (Theme.moonrise) {
+                        for (const bg of ["", "#0A1024", "#787878", "#F5F5FA"]) {
+                            page.set(Theme.paletteKey, "background", bg)
+                            if (Theme.warningSurface.a !== 1 || Theme.contrast(Theme.warningInk, Theme.warningSurface) < 4.5
+                                || Theme.contrast(Theme.warningEdge, Theme.warningSurface) < 3) {
+                                console.error("selftest: warning contrast", bg); Qt.exit(1); return
+                            }
+                        }
+                        console.log("selftest: warning contrast passed")
+                    }
                     const swatches = {accent: "#6FE08A", action: "#FFB454", background: "#0A1024", line: "#5E6E78"}
-                    for (const key of Object.keys(swatches)) page.set("look", key, swatches[key])
+                    for (const key of Object.keys(swatches)) page.set(Theme.paletteKey, key, swatches[key])
                     const matches = () => Qt.colorEqual(Theme.bg, swatches.background)
                         && Qt.colorEqual(Theme.accent, swatches.accent)
                         && Qt.colorEqual(Theme.action, swatches.action)
                         && Qt.colorEqual(Theme.line, swatches.line)
                     if (!matches() || !page.flush()) { console.error("selftest: live palette"); Qt.exit(1); return }
-                    const saved = JSON.parse(Settings.load()).look
+                    const saved = JSON.parse(Settings.load())[Theme.paletteKey]
                     if (!Object.keys(swatches).every(key => Qt.colorEqual(saved[key], swatches[key]))) {
                         console.error("selftest: saved palette"); Qt.exit(1); return
                     }
-                    page.set("look", "background", "#F5F5FA")
+                    page.set(Theme.paletteKey, "background", "#F5F5FA")
                     if (!Theme.light || Theme.contrast(Theme.text, Theme.bg) < 4.5) { Qt.exit(1); return }
-                    for (const key of Object.keys(swatches)) page.set("look", key, original[key])
+                    for (const key of Object.keys(swatches)) page.set(Theme.paletteKey, key, original[key])
                     if (!page.flush() || !Qt.colorEqual(Theme.bg, original.background || Theme.bgDefault)
                         || !Qt.colorEqual(Theme.chosenAccent, original.accent || Theme.accentDefault)) {
                         console.error("selftest: reset palette"); Qt.exit(1); return
@@ -683,6 +767,23 @@ Window {
                 console.log("selftest: settings", JSON.stringify(page.cfg.capture), JSON.stringify(page.estimate))
                 Qt.quit()
                 return
+            }
+            if (page.forma && window.ownFrame && !page.cinema) {
+                const bar = page.editorHeader
+                const picture = page.videoItem
+                if (editor.y !== 0 || top.toolbar !== bar || moveArea.width < 64 ||
+                    bar.x + bar.width > frameButtons.x || window.maxButton.x !== window.width - 92) {
+                    console.error("selftest: shared caption geometry"); Qt.exit(1); return
+                }
+                page.toggleCinema()
+                if (!page.cinema || top.toolbar || editor.y !== top.height) {
+                    console.error("selftest: cinema caption"); Qt.exit(1); return
+                }
+                page.toggleCinema()
+                if (page.videoItem !== picture || top.toolbar !== bar || editor.y !== 0) {
+                    console.error("selftest: editor remounted"); Qt.exit(1); return
+                }
+                console.log("selftest: shared caption and continuous video passed")
             }
             const d = page.edit.duration
             page.apply(Editor.split(d * 0.3))

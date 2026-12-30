@@ -47,5 +47,5 @@ Item {
         x: row.stacked ? 18 : parent.width - width - 18
         y: row.stacked ? words.y + words.implicitHeight + 10 : (row.height - height) / 2
     }
-    Rectangle { anchors.bottom: parent.bottom; x: 18; width: parent.width - 36; height: 1; color: Theme.line; opacity: 0.5 }
+    Rectangle { visible: !Theme.moonrise || Theme.ownLine !== ""; anchors.bottom: parent.bottom; x: 18; width: parent.width - 36; height: 1; color: Theme.line; opacity: 0.5 }
 }

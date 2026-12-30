@@ -122,6 +122,10 @@ Item {
         return lines.join("\n\n")
     }
 
+    // Keep an empty search result stable until the next query actually
+    // returns. Clearing the field must not flash the onboarding screen.
+    property bool requestedSearch: false
+    property bool emptySearch: false
     property int listSerial: 0
     property real listStarted: 0
     property string readProblem: ""
@@ -152,6 +156,7 @@ Item {
         }
         awaitingPaint = false
         listStarted = Date.now()
+        requestedSearch = search.text !== ""
         listSerial++
         loading = total > 250
         if (loading) {
@@ -216,10 +221,16 @@ Item {
             } else {
                 clips = listed
             }
+            emptySearch = requestedSearch && clips.length === 0
             layout()
             current = cursorId === undefined ? -1 : clips.findIndex(c => c.id === cursorId)
             anchor = anchorId === undefined ? -1 : clips.findIndex(c => c.id === anchorId)
             keepPicked()
+            // Escape can return focus before the cleared search finishes.
+            // Restore the keyboard cursor only if focus stayed on the grid.
+            if (grid.activeFocus && byKeys && cursorId === undefined && clips.length > 0) {
+                current = rows[grid.rowAt(grid.contentY + 60)].first
+            }
             loading = false
             drawMs = Date.now() - before - listMs
             awaitingPaint = true
@@ -453,6 +464,13 @@ Item {
         anchors.fill: parent
         enabled: !originalCopy.open && !detailsSheet.open && !moveSheet.open && !sure.open
 
+        Shortcut {
+            sequences: [StandardKey.Find]
+            enabled: workspace.visible && workspace.enabled && !sortOrder.open
+            autoRepeat: false
+            onActivated: search.focusSearch()
+        }
+
         // The grid need not already own focus for Select All. Keep the
         // text editor and any sheet's shortcuts local to those controls.
         Shortcut {
@@ -555,7 +573,7 @@ Item {
                 z: 1
                 Rectangle { anchors.fill: parent; anchors.leftMargin: -28; anchors.rightMargin: -28; color: page.forma ? "transparent" : Theme.bg }
 
-                Text {
+                MoonriseHeading {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.right: barTools.left
@@ -564,15 +582,19 @@ Item {
                     textFormat: Text.PlainText
                     text: page.tag !== "" ? "#" + page.tag : page.place === "" ? (page.forma ? "Clips" : "All clips") : page.place === "★" ? "Favourites" : page.place
                     color: page.forma ? Theme.text : Theme.accentWords
-                    font.family: Theme.titleFamily
-                    font.pixelSize: page.forma ? (page.width < 1080 ? 26 : 33) : page.width < 1080 ? 30 : 46
+                    moonrise: Theme.moonrise
+                    displayFamily: Theme.editorial
+                    bodyFamily: Theme.family
+                    classicFamily: Theme.titleFamily
+                    classicSize: page.forma ? (page.width < 1080 ? 26 : 33) : page.width < 1080 ? 30 : 46
+                    displaySize: page.width < 1080 ? 34 : 43
                     Rectangle {
-                        visible: page.forma && !parent.truncated
+                        visible: page.forma && !Theme.moonrise && !parent.truncated
                         x: parent.implicitWidth + 3; y: parent.baselineOffset - 5
                         width: 5; height: 5; color: Theme.accent
                     }
-                    font.weight: page.forma ? Font.DemiBold : Font.Normal
-                    font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
+                    classicWeight: page.forma ? Font.DemiBold : Font.Normal
+                    classicCaps: page.forma ? Font.MixedCase : Font.AllUppercase
                 }
                 Row {
                     id: barTools
@@ -581,6 +603,7 @@ Item {
                     spacing: 10
                     SearchField {
                         id: search
+                        escapeTarget: grid
                         // Narrower in a small window, so the title keeps some room.
                         implicitWidth: page.forma ? Math.max(140, Math.min(276, bar.width - 510)) : Math.max(150, Math.min(260, bar.width - 444))
                         placeholder: width < (page.forma ? 232 : 205) ? "Search" : "Search clips, tags, notes"
@@ -697,9 +720,9 @@ Item {
 
                 // The cards are one stop for Tab; the arrows move among them.
                 activeFocusOnTab: true
-                onActiveFocusChanged: if (activeFocus && page.clips.length > 0 && (page.current < 0 || page.forma)) {
+                onActiveFocusChanged: if (activeFocus && (page.current < 0 || page.forma)) {
                     // Tab came in: start at the first card in view.
-                    if (!page.cursorVisible()) page.current = page.rows[rowAt(contentY + 60)].first
+                    if (page.clips.length > 0 && !page.cursorVisible()) page.current = page.rows[rowAt(contentY + 60)].first
                     if (!page.forma || !page.pickedCount) page.byKeys = true
                 }
                 Accessible.role: Accessible.List
@@ -712,6 +735,8 @@ Item {
                     const here = page.forma ? (page.byKeys && grid.activeFocus && page.cursorVisible() ? page.clips[page.current] : null)
                                             : page.clips[page.current]
                     event.accepted = true
+                    if (event.isAutoRepeat && [Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Delete,
+                                              Qt.Key_F, Qt.Key_E, Qt.Key_F2, Qt.Key_M].includes(event.key)) return
                     if (event.key === Qt.Key_Left) { page.go(page.current - 1, shift) }
                     else if (event.key === Qt.Key_Right) { page.go(page.current + 1, shift) }
                     else if (event.key === Qt.Key_Up) { page.go(page.vertical(Math.max(0, page.current), -1), shift) }
@@ -879,27 +904,58 @@ Item {
                 Item {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 144; height: 88
-                    visible: page.forma && grid.height >= 575
+                    visible: page.forma && !Theme.moonrise && grid.height >= 575
                     FormaSkin { kind: "empty"; active: parent.visible }
                 }
+                // One entrance on reaching an empty result. Further typing
+                // leaves the heading in place and never moves the controls.
+                readonly property bool noMatch: Theme.moonrise && visible && !page.readProblem && page.emptySearch
+                onNoMatchChanged: {
+                    arrive.stop()
+                    mark.scale = 1
+                    lift.y = 0
+                    if (!noMatch) return
+                    if (!Theme.quiet) arrive.start()
+                    if (search.editing) message.Accessible.announce("No matches")
+                }
+                ParallelAnimation {
+                    id: arrive
+                    NumberAnimation { target: mark; property: "scale"; from: 0.72; to: 1; duration: 135; easing.type: Easing.OutCubic }
+                    NumberAnimation { target: lift; property: "y"; from: 6; to: 0; duration: 205; easing.type: Easing.OutCubic }
+                }
+                Icon {
+                    id: mark
+                    visible: Theme.moonrise && grid.height >= 300 && (empty.noMatch || page.place === "★" && !page.loading && !page.readProblem)
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 32
+                    name: empty.noMatch ? "search" : "star"
+                    color: Theme.action
+                    Accessible.ignored: true
+                }
                 visible: !!page.readProblem || page.clips.length === 0
-                readonly property bool onboarding: !page.readProblem && !page.loading && page.total === 0 &&
+                readonly property bool onboarding: !noMatch && !page.readProblem && !page.loading && page.total === 0 &&
                                                    search.text === "" && page.place === "" && page.tag === ""
                 anchors.centerIn: grid
                 spacing: 10
-                Text {
+                MoonriseHeading {
+                    id: message
                     anchors.horizontalCenter: parent.horizontalCenter
-                    width: Math.min(implicitWidth, Math.max(80, grid.width - 90))
-                    textFormat: Text.PlainText
-                    elide: Text.ElideRight
-                    text: page.readProblem ? "Library unavailable" : page.loading ? "Loading clips" : search.text !== "" ? "No clip matches “" + search.text + "”"
+                    width: Theme.moonrise ? Math.max(80, grid.width - 90) : Math.min(implicitWidth, Math.max(80, grid.width - 90))
+                    horizontalAlignment: Text.AlignHCenter
+                    transform: Translate { id: lift }
+                    text: page.readProblem ? "Library unavailable" : empty.noMatch ? "No matches"
+                        : page.loading ? "Loading clips" : search.text !== "" ? "No clip matches “" + search.text + "”"
                         : page.place === "★" ? "No favourites yet"
                         : "No clips yet"
                     color: Theme.text
-                    font.family: Theme.titleFamily
-                    font.pixelSize: 30
-                    font.weight: page.forma ? Font.DemiBold : Font.Normal
-                    font.capitalization: page.forma ? Font.MixedCase : Font.AllUppercase
+                    moonrise: Theme.moonrise
+                    displayFamily: Theme.editorial
+                    bodyFamily: Theme.family
+                    displaySize: page.width < 1080 ? 34 : 43
+                    classicFamily: Theme.titleFamily
+                    classicSize: 30
+                    classicWeight: page.forma ? Font.DemiBold : Font.Normal
+                    classicCaps: page.forma ? Font.MixedCase : Font.AllUppercase
                 }
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -909,6 +965,7 @@ Item {
                     wrapMode: Text.Wrap
                     text: page.readProblem ? (page.version < 0 ? "Zenith could not open the clip index. Check that your library is accessible." : page.readProblem) +
                                              "\nZenith will try again automatically."
+                        : empty.noMatch && search.editing ? "Try a game or tag, or press Esc to clear your search."
                         : page.loading ? "" : search.text !== "" ? "Try another word, a tag, or a game's name."
                         : page.place === "★" ? "Star a clip to keep it here."
                         : page.firstWords(page.recorder)

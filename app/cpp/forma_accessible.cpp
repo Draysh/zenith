@@ -3,6 +3,7 @@
 #include <QtQml/QQmlComponent>
 #include <QtQuick/QQuickWindow>
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 namespace {
@@ -27,6 +28,18 @@ class FormaAccessible final : public QAccessibleObject,
   FormaItem *host;
   using Control = FormaItem::Control;
   Control c;
+  QVariant displayUnits(int ticks) const {
+    if (c.ticksPerUnit <= 1)
+      return ticks;
+    return double(ticks) / c.ticksPerUnit;
+  }
+  void setTicks(double ticks) {
+    if (state().disabled || state().invisible || c.minimum > c.maximum)
+      return;
+    const auto bounded =
+        std::clamp(ticks, double(c.minimum), double(c.maximum));
+    host->edit(c.id, FormaItem::SetValue, int(std::round(bounded)));
+  }
   QRect global(QRectF r) const {
     return QRectF(host->mapToGlobal(r.topLeft()),
                   host->mapToGlobal(r.bottomRight()))
@@ -56,10 +69,15 @@ public:
       event(QAccessible::Focus);
     QAccessible::State changes;
     changes.disabled = old.enabled != c.enabled;
-    changes.checked = role() == QAccessible::CheckBox && old.value != c.value;
     changes.focused = old.focused != c.focused;
-    changes.selected = old.selected != c.selected;
-    changes.expanded = changes.collapsed = old.expanded != c.expanded;
+    changes.selected = (role() == QAccessible::ListItem ||
+                        role() == QAccessible::RadioButton) &&
+                       old.selected != c.selected;
+    changes.checked =
+        (role() == QAccessible::CheckBox && bool(old.value) != bool(c.value)) ||
+        (role() == QAccessible::RadioButton && changes.selected);
+    changes.expanded = changes.collapsed =
+        role() == QAccessible::ComboBox && old.expanded != c.expanded;
     if (changes.disabled || changes.checked || changes.focused ||
         changes.selected || changes.expanded) {
       QAccessibleStateChangeEvent e(this, changes);
@@ -69,8 +87,10 @@ public:
       QAccessibleValueChangeEvent e(this, c.contents);
       QAccessible::updateAccessibility(&e);
     }
-    if (role() == QAccessible::Slider && old.value != c.value) {
-      QAccessibleValueChangeEvent e(this, c.value);
+    if (role() == QAccessible::Slider &&
+        (old.value != c.value || old.ticksPerUnit != c.ticksPerUnit ||
+         old.valueText != c.valueText)) {
+      QAccessibleValueChangeEvent e(this, currentValue());
       QAccessible::updateAccessibility(&e);
     }
     if (role() == QAccessible::EditableText) {
@@ -108,9 +128,11 @@ public:
       return c.name;
     if (t == QAccessible::Description)
       return c.validation.isEmpty() ? c.description : c.validation;
-    if (t == QAccessible::Value)
-      return role() == QAccessible::Slider ? QString::number(c.value)
-                                           : c.contents;
+    if (t == QAccessible::Value) {
+      if (role() == QAccessible::Slider)
+        return c.valueText.isEmpty() ? currentValue().toString() : c.valueText;
+      return c.contents;
+    }
     return {};
   }
   void setText(QAccessible::Text t, const QString &s) override {
@@ -120,9 +142,10 @@ public:
   QAccessible::State state() const override {
     QAccessible::State s;
     s.focusable = true;
-    s.focused = c.focused && host->hasActiveFocus();
     s.disabled = !c.enabled || !host->isEnabled();
     s.invisible = !host->isVisible();
+    s.focused =
+        c.focused && !s.disabled && !s.invisible && host->hasActiveFocus();
     s.checkable = role() == QAccessible::CheckBox;
     s.checked = s.checkable && c.value;
     s.selectable =
@@ -165,30 +188,31 @@ public:
     return actions;
   }
   void doAction(const QString &a) override {
-    if (state().disabled || !actionNames().contains(a))
+    if (state().disabled || state().invisible || !actionNames().contains(a))
       return;
     if (a == setFocusAction()) {
       host->forceActiveFocus();
       host->edit(c.id, FormaItem::Focus);
     } else if (a == increaseAction() || a == decreaseAction())
-      setCurrentValue(double(c.value) + (a == increaseAction() ? 1. : -1.) *
-                                            std::max(1, c.increment));
+      setTicks(double(c.value) +
+               (a == increaseAction() ? 1. : -1.) * std::max(1, c.increment));
     else
       host->edit(c.id, FormaItem::Trigger);
   }
   QStringList keyBindingsForAction(const QString &) const override {
     return {};
   }
-  QVariant minimumValue() const override { return c.minimum; }
-  QVariant maximumValue() const override { return c.maximum; }
-  QVariant currentValue() const override { return c.value; }
-  QVariant minimumStepSize() const override { return std::max(1, c.increment); }
+  QVariant minimumValue() const override { return displayUnits(c.minimum); }
+  QVariant maximumValue() const override { return displayUnits(c.maximum); }
+  QVariant currentValue() const override { return displayUnits(c.value); }
+  QVariant minimumStepSize() const override {
+    return displayUnits(std::max(1, c.increment));
+  }
   void setCurrentValue(const QVariant &v) override {
     bool ok = false;
-    int n = v.toInt(&ok);
-    if (ok && !state().disabled)
-      host->edit(c.id, FormaItem::SetValue,
-                 std::clamp(n, c.minimum, c.maximum));
+    const double n = v.toDouble(&ok);
+    if (ok && std::isfinite(n))
+      setTicks(n * std::max(1, c.ticksPerUnit));
   }
   int cursorPosition() const override { return c.caret; }
   void setCursorPosition(int i) override { setSelection(0, i, i); }
@@ -203,7 +227,7 @@ public:
   void addSelection(int a, int b) override { setSelection(0, a, b); }
   void removeSelection(int i) override { setSelection(i, c.caret, c.caret); }
   void setSelection(int i, int a, int b) override {
-    if (i == 0 && !state().disabled)
+    if (i == 0 && !state().disabled && !state().invisible)
       host->edit(c.id, FormaItem::Select, a, b);
   }
   QString text(int a, int b) const override {
@@ -238,7 +262,7 @@ public:
   void deleteText(int a, int b) override { replaceText(a, b, {}); }
   void insertText(int i, const QString &s) override { replaceText(i, i, s); }
   void replaceText(int a, int b, const QString &s) override {
-    if (!state().disabled)
+    if (!state().disabled && !state().invisible)
       host->edit(c.id, FormaItem::Replace, a, b, s);
   }
 };

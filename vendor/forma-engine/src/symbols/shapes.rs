@@ -6,14 +6,41 @@ pub(super) fn draw(g: Glyph, f: &mut Pen, p: &mut Pen) -> Option<f32> {
     match g {
         Play => f.play(0.),
         Pause => f.play(1.),
-        Previous | Next | LastFrame => {
-            let d = if g == Previous { -1. } else { 1. };
-            let tx = |a: f32| 9. + d * (a - if g == LastFrame { 1.8 } else { 0. });
-            f.polygon(&[(tx(-6.85), 1.8), (tx(4.1), 9.), (tx(-6.85), 16.2)], 1.9);
-            f.rect(tx(if d < 0. { 7.05 } else { 4.3 }), 2.55, 2.75, 12.9, 1.24);
-            if g == LastFrame {
-                f.rect(15.65, 2.55, 1.7, 12.9, 0.8)
+        Previous | Next => {
+            let x = |v: f32| if g == Previous { 18. - v } else { v };
+            f.polygon(&[(x(2.15), 1.8), (x(13.1), 9.), (x(2.15), 16.2)], 1.9);
+            f.rect(x(14.675) - 1.375, 2.55, 2.75, 12.9, 1.24);
+        }
+        FirstFrame | LastFrame => {
+            let x = |v: f32| if g == FirstFrame { 18. - v } else { v };
+            f.polygon(&[(x(1.35), 2.), (x(10.3), 9.), (x(1.35), 16.)], 1.7);
+            for bar in [11.95, 15.8] {
+                f.rect(x(bar) - 1., 2.55, 2., 12.9, 0.95);
             }
+        }
+        PreviousFrame | NextFrame | PreviousCut | NextCut => {
+            width = 2.1;
+            let back = matches!(g, PreviousFrame | PreviousCut);
+            let x = |v: f32| if back { 18. - v } else { v };
+            let chevron = |a: f32| [(x(a), 3.8), (x(a + 5.2), 9.), (x(a), 14.2)];
+            if matches!(g, PreviousFrame | NextFrame) {
+                p.line(&[(x(3.9), 3.6), (x(3.9), 14.4)]);
+                p.line(&chevron(8.65));
+            } else {
+                p.line(&chevron(2.8));
+                p.line(&chevron(10.));
+            }
+        }
+        Restart => {
+            width = 1.8;
+            p.line(&[(8.55, 1.1), (6.25, 3.4), (8.55, 5.7)]);
+            p.0.move_to(6.5, 3.4);
+            p.0.line_to(9., 3.4);
+            p.0.cubic_to(12.6, 3.4, 15.5, 6.3, 15.5, 9.9);
+            p.0.cubic_to(15.5, 13.5, 12.6, 16.4, 9., 16.4);
+            p.0.cubic_to(5.4, 16.4, 2.5, 13.5, 2.5, 9.9);
+            p.0.quad_to(2.5, 8.15, 3.3, 6.8);
+            f.polygon(&[(7.35, 6.95), (12.25, 9.9), (7.35, 12.85)], 0.95);
         }
         Stop => f.rect(3., 3., 12., 12., 2.05),
         Repeat => {

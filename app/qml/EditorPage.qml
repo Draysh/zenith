@@ -36,9 +36,10 @@ FocusScope {
     function showExport() {
         if (volumeOwner?.wheelPending) finishHold()
         if (!forma || holding || scrubbing || cinema || confirmOriginal.open || saveProblem.open) return
+        const current = page.Window.window?.activeFocusItem
+        exportSheet.restore = current?.activeFocusOnTab ? current : null
         page.focusEditor()
-        exportSheet.show()
-        exporting.focusOptions()
+        exportSheet.show(exporting.focusOptions)
     }
     readonly property alias inspector: toolPanel
     readonly property alias videoItem: player
@@ -75,6 +76,7 @@ FocusScope {
     readonly property bool canExpand: Theme.feedback && originalTracks > compactTracks
     readonly property size videoSize: Qt.size(stage.width,stage.height)
     property bool cinema: Theme.feedback && Qt.application.arguments.includes("--forma-demo") && Qt.application.arguments.includes("--forma-cinema")
+    readonly property real toastLift: cinema ? transport.height : 0
     // Only the chrome enters. The player, focus and timeline coordinates
     // are final on the first frame, even when changing modes in quick succession.
     property real arrival: 360
@@ -190,9 +192,10 @@ FocusScope {
     }
     Sheet {
         id: saveProblem
+        onClosed: page.focusEditor()
         cue: "warning"
         title: "Unsaved edit"
-        Text { width: parent.width; wrapMode: Text.Wrap; color: Theme.text; text: "The last edit could not be saved. Stay to try again, or leave without it." }
+        BodyText { width: parent.width; text: "The last edit could not be saved. Stay to try again, or leave without it." }
         actions: Row {
             spacing: 12
             Btn { forma: Theme.feedback; text: "Stay"; primary: true; onClicked: saveProblem.close() }
@@ -233,7 +236,10 @@ FocusScope {
         }
         revision += 1
         // The parts were renumbered: what was chosen may be another part now.
-        if (edit.segments.length !== parts || timeline.selected >= edit.segments.length) { timeline.selected = -1 }
+        if (edit.segments.length !== parts || timeline.selected >= edit.segments.length) {
+            timeline.selected = -1
+            leavingPart = -1
+        }
         player.setTrackGains(gains())
         player.setAudioDelay((edit.audioOffsetMs || 0) / 1000)
         // The part being played may end somewhere else now.
@@ -245,7 +251,8 @@ FocusScope {
     }
     // Go to a time, as playback or the playhead: it stops at the end of
     // the part that time is in.
-    function go(t, exact) {
+    function go(t, exact, fromScrub) {
+        navigateTo(t, fromScrub)
         stopAt = stopFor(t)
         player.seek(t, exact)
     }
@@ -272,12 +279,10 @@ FocusScope {
         property string review: ""
         property bool changed: false
         title: "Copy original recording?"
-        Text {
+        BodyText {
             width: parent.width
-            wrapMode: Text.Wrap
             text: (confirmOriginal.changed ? "The clip changed since you last reviewed it. " : "") +
                   "The original includes scenes you cut and audio you muted. Choose Export to share only the edited result."
-            color: Theme.text
         }
         actions: Row {
             spacing: 10
@@ -315,7 +320,7 @@ FocusScope {
     function playResult() {
         if (solo >= 0) audition(-1)
         previewing = true
-        player.seek(edit.segments[0].start, true)
+        go(edit.segments[0].start, true)
         player.paused = false
     }
     function splitHere() {
@@ -443,19 +448,35 @@ FocusScope {
         page.say("Frame saved beside the clip and copied.")
         return file
     }
-    // Remove a part: the one given, else the one chosen, else the one
-    // the playhead is in.
+    // Manual navigation supersedes an explicit double-click or handle selection.
+    // mpv seeks asynchronously. Never delete the old part while crossing a cut.
+    function partAt(t) { return edit.segments.findIndex(s => t >= s.start && t < s.end) }
+    readonly property int playheadPart: partAt(player.position)
+    property int leavingPart: -1
+    onPlayheadPartChanged: if (playheadPart !== leavingPart) leavingPart = -1
+    function navigateTo(t, fromScrub) {
+        if (!fromScrub) timeline.selected = -1
+        leavingPart = partAt(t) === playheadPart ? -1 : playheadPart
+    }
+    function stepFrame(direction) {
+        player.paused = true
+        navigateTo(Math.max(0, Math.min(edit.duration - frame, player.position + direction * frame)))
+        player.step(direction)
+    }
+    readonly property int removalIndex: timeline.selected >= 0 ? timeline.selected
+        : leavingPart >= 0 ? -1 : playheadPart
+    readonly property string removeLabel: removalIndex >= 0 && edit.segments.length > 1
+        ? "Remove part " + (removalIndex + 1) : "Remove part"
     function removeSelected(given) {
         finishHold()
-        let index = given !== undefined && given >= 0 ? given : timeline.selected
-        if (index < 0) {
-            index = edit.segments.findIndex(s => player.position >= s.start && player.position < s.end)
-        }
+        const index = given !== undefined && given >= 0 ? given : removalIndex
         if (edit.segments.length <= 1) {
             page.say("Split the clip first (S), then remove a part.")
         } else if (index >= 0) {
             apply(Editor.remove(index))
             timeline.selected = -1
+        } else if (leavingPart >= 0) {
+            page.say("Wait for the playhead to reach the next part.")
         } else {
             page.say("Move the playhead into the part to remove, or take hold of one of its handles.")
         }
@@ -511,12 +532,19 @@ FocusScope {
         if (commands.open || exportSheet.open || confirmOriginal.open || saveProblem.open) { return }
         // Typing in a field: its keys are not shortcuts. Enter and Escape
         // leave the field, so the shortcuts work again.
-        const focused = page.Window.activeFocusItem
+        const focused = page.Window.window?.activeFocusItem
         if (focused && focused !== page && focused.cursorPosition !== undefined) {
+            if (focused.inputMethodComposing) return
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Escape) {
                 page.focusEditor()
                 event.accepted = true
             }
+            return
+        }
+        // An action may have moved focus here while the key was still held.
+        // Consume its repeats without starting another action or ending a drag.
+        if (event.isAutoRepeat && ![Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down].includes(event.key)) {
+            event.accepted = true
             return
         }
         if (volumeOwner?.wheelPending) { finishHold() }
@@ -529,16 +557,14 @@ FocusScope {
         const ctrl = event.modifiers & Qt.ControlModifier
         const shift = event.modifiers & Qt.ShiftModifier
         if (forma && !cinema && event.modifiers === Qt.ControlModifier && event.key === Qt.Key_E) {
-            if (!event.isAutoRepeat) showExport()
+            showExport()
         } else if (forma && !cinema && event.modifiers === Qt.ControlModifier && event.key === Qt.Key_K) {
-            if (!event.isAutoRepeat) commands.show()
+            commands.show()
         } else if (forma && !cinema && event.modifiers === Qt.NoModifier && [Qt.Key_M, Qt.Key_V].includes(event.key)) {
-            if (!event.isAutoRepeat) {
-                if (event.key === Qt.Key_M) mix()
-                else { if (mixing) mix(); toolPanel.tab = 2 }
-            }
+            if (event.key === Qt.Key_M) mix()
+            else { if (mixing) mix(); toolPanel.tab = 2 }
         } else if (Theme.feedback && event.key === Qt.Key_C && event.modifiers === Qt.NoModifier) {
-            if (!event.isAutoRepeat) page.toggleCinema()
+            page.toggleCinema()
         } else if (page.cinema && event.key === Qt.Key_Escape) { page.toggleCinema() }
         else if (page.cinema && [Qt.Key_S,Qt.Key_Q,Qt.Key_W,Qt.Key_Delete,Qt.Key_Backspace,Qt.Key_Z,Qt.Key_Y].includes(event.key)) { event.accepted = true; return }
         else if (event.key === Qt.Key_Space) { togglePlay() }
@@ -552,8 +578,13 @@ FocusScope {
         else if (event.key === Qt.Key_Z && ctrl && shift) { redoEdit() }
         else if (event.key === Qt.Key_Z && ctrl) { undoEdit() }
         else if (event.key === Qt.Key_Y && ctrl) { redoEdit() }
-        else if (event.key === Qt.Key_Left) { player.paused = true; shift ? player.seek(player.position - 1, true) : player.step(-1) }
-        else if (event.key === Qt.Key_Right) { player.paused = true; shift ? player.seek(player.position + 1, true) : player.step(1) }
+        else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+            const direction = event.key === Qt.Key_Left ? -1 : 1
+            if (shift) {
+                player.paused = true
+                go(player.position + direction, true)
+            } else stepFrame(direction)
+        }
         else if (event.key === Qt.Key_Home) { go(edit.segments[0].start, true) }
         else if (event.key === Qt.Key_End) { player.paused = true; go(edit.segments[edit.segments.length - 1].end - page.frame, true) }
         else if (event.key === Qt.Key_Escape) { page.closed() }
@@ -566,7 +597,7 @@ FocusScope {
         visible: page.forma
         z: -1
         color: page.cinema ? "black" : Theme.bg
-        gradient: page.cinema || Theme.customBackground ? null : editorBackdrop
+        gradient: page.cinema || Theme.moonrise || Theme.customBackground ? null : editorBackdrop
         Gradient {
             id: editorBackdrop
             GradientStop { position: 0; color: Theme.bg }
@@ -580,9 +611,13 @@ FocusScope {
         visible: page.forma && !page.cinema
         enabled: !exportSheet.open
         x: page.inset
-        width: parent.width - 2*x
+        // The standalone editor and system-decorated windows use the full row.
+        readonly property real caption: page.parent && "captionWidth" in page.parent ? page.parent.captionWidth : 0
+        width: parent.width - x - Math.max(x, caption ? caption + 12 : 0)
         height: page.topEdge
         title: page.title
+        game: page.recording.game || ""
+        savedAt: page.recording.savedAt || 0
         fps: page.recording.fps
         favorite: toolPanel.favorite
         listening: player.volume
@@ -699,14 +734,18 @@ FocusScope {
                     font: titleText.font
                     function finish(keep) {
                         if (!visible) { return }
+                        const returnFocus = activeFocus
                         visible = false
                         if (keep) { page.rename(text) }
-                        page.focusEditor()
+                        if (returnFocus) page.focusEditor()
                     }
-                    Keys.onReturnPressed: finish(true)
-                    Keys.onEnterPressed: finish(true)
+                    Keys.onPressed: event => {
+                        if (inputMethodComposing) return
+                        if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Escape) return
+                        event.accepted = true
+                        if (!event.isAutoRepeat) finish(event.key !== Qt.Key_Escape)
+                    }
                     onActiveFocusChanged: if (!activeFocus) { finish(true) }
-                    Keys.onEscapePressed: finish(false)
                 }
             }
             Text {
@@ -934,6 +973,7 @@ FocusScope {
         component TransportButton: IconButton {
             id: button
             property bool boxed: page.forma && parent !== playing
+            implicitWidth: parent === playing && playing.compressed ? 30 : 34
             FormaSkin { active: boxed; kind: "capsule"; z: -1 }
             externalPaint: face.painted
             FormaSkin {
@@ -949,10 +989,12 @@ FocusScope {
             id: playing
             y: (page.forma ? bar.barY + 19 : parent.height/2) - height/2
             x: page.forma ? bar.barX + (bar.barWidth - width)/2 : Math.round(Math.max(times.width + 12, Math.min((parent.width - width) / 2, editing.x - 12 - width)))
-            spacing: 4
+            // Lose the frame pair first. Keep restart and end on their own sides.
+            readonly property bool compressed: page.forma && bar.barWidth < 360
+            spacing: compressed ? 0 : 4
             TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: page.forma ? transport.extended : transport.flanks >= 3
+                visible: page.forma || transport.flanks >= 3
                 icon: "restart"
                 active: page.previewing
                 tip: page.edit.changed ? "Play the result from its start (Enter)" : "Play from the start (Enter)"
@@ -968,20 +1010,20 @@ FocusScope {
             TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: page.forma ? transport.extended : transport.flanks >= 1
-                icon: "left"
+                icon: "prevFrame"
                 tip: "A frame back (Left)"
-                onClicked: { page.focusEditor(); player.paused = true; player.step(-1) }
+                onClicked: { page.focusEditor(); page.stepFrame(-1) }
             }
             Item { width: 2; height: 1; visible: page.forma ? transport.extended : transport.flanks >= 1 }
-            Rectangle {
+            KeyButton {
+                id: playButton
                 width: page.forma ? 34 : 44
                 height: width
                 activeFocusOnTab: page.forma
-                Keys.onReturnPressed: page.togglePlay()
-                Keys.onSpacePressed: page.togglePlay()
+                onKeyActivated: page.togglePlay()
                 FocusRing {}
                 radius: Theme.radius
-                color: playPaint.painted ? "transparent" : playArea.containsMouse ? Theme.actionHover : Theme.action
+                color: playPaint.painted ? "transparent" : playArea.containsMouse || playButton.keyDown ? Theme.actionHover : Theme.action
                 Accessible.role: Accessible.Button
                 Accessible.name: player.paused ? "Play" : "Pause"
                 Accessible.onPressAction: page.togglePlay()
@@ -991,8 +1033,8 @@ FocusScope {
                     kind: "play"
                     action: true
                     model: ({playing: !player.paused, entrance: page.entrance})
-                    over: playArea.containsMouse ? 1 : 0
-                    down: playArea.pressed ? 1 : 0
+                    over: playArea.containsMouse || playButton.activeFocus ? 1 : 0
+                    down: playArea.pressed || playButton.keyDown ? 1 : 0
                 }
                 Icon {
                     visible: !playPaint.painted
@@ -1010,9 +1052,9 @@ FocusScope {
             TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: page.forma ? transport.extended : transport.flanks >= 1
-                icon: "right"
+                icon: "nextFrame"
                 tip: "A frame on (Right)"
-                onClicked: { page.focusEditor(); player.paused = true; player.step(1) }
+                onClicked: { page.focusEditor(); page.stepFrame(1) }
             }
             TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
@@ -1024,11 +1066,9 @@ FocusScope {
             TransportButton {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: page.forma || transport.flanks >= 3
-                readonly property bool compactRestart: page.forma && !transport.extended
-                icon: compactRestart ? "restart" : "last"
-                active: compactRestart && page.previewing
-                tip: compactRestart ? "Play the edit from the start (Enter)" : "To the end (End)"
-                onClicked: { page.focusEditor(); if (compactRestart) { page.playResult(); return } player.paused = true; page.go(page.edit.segments[page.edit.segments.length - 1].end - page.frame, true) }
+                icon: "last"
+                tip: "To the end (End)"
+                onClicked: { page.focusEditor(); player.paused = true; page.go(page.edit.segments[page.edit.segments.length - 1].end - page.frame, true) }
             }
         }
         Row {
@@ -1073,8 +1113,9 @@ FocusScope {
                 visible: !page.cinema
                 icon: "trash"
                 text: transport.tight ? "" : "Remove part"
-                tip: "Remove the part chosen, or the one the playhead is in (Delete)"
-                enabled: page.edit.segments.length > 1
+                tip: page.removeLabel + " (Delete)"
+                Accessible.name: tip
+                enabled: page.edit.segments.length > 1 && page.removalIndex >= 0
                 onClicked: { page.focusEditor(); page.removeSelected() }
             }
             // Zooming the timeline under this bar.
@@ -1115,10 +1156,12 @@ FocusScope {
                 shell: page.formaTransport
                 anchors.verticalCenter: parent.verticalCenter
                 width: transport.width >= 1560 ? 90 : 64
-                value: player.volume
-                wheelStep: 0.01
+                modelValue: player.volume * 100
+                to: 100
+                unit: "%"
+                wheelStep: 1
                 fill: Theme.textDim
-                onMoved: v => player.volume = v
+                onMoved: v => player.volume = v / 100
                 // Kept for the next clip.
                 onReleased: Editor.setListening(player.volume)
                 Accessible.name: "Playback volume"
@@ -1218,7 +1261,7 @@ FocusScope {
                     page.focusEditor()
                     page.scrubbing = !exact
                     page.previewing = false
-                    page.go(t, exact)
+                    page.go(t, exact, true)
                 }
                 onHandleGrabbed: page.edgeGrab()
                 onHandleMoved: (index, start, t) => page.edgeMove(index, start, t)
@@ -1264,6 +1307,9 @@ FocusScope {
         }
         ExportPanel {
             id: exporting
+            game: page.recording.game || ""
+            savedAt: page.recording.savedAt || 0
+            cinema: page.cinema
             parent: page.forma ? exportHost : side
             width: parent.width
             revision: page.revision
@@ -1273,7 +1319,9 @@ FocusScope {
             title: page.title
             onRenamed: name => page.rename(name)
             onEntered: page.forma ? exporting.focusOptions() : page.focusEditor()
-            onSay: message => page.say(message)
+            onSay: message => {
+                if (!exporting.receipt || !exporting.visible) page.say(message)
+            }
         }
         ToolPanel {
             id: toolPanel
@@ -1301,12 +1349,20 @@ FocusScope {
 
     Sheet {
         id: exportSheet
-        title: "Export settings"
+        property Item restore: null
+        title: Theme.moonrise && exporting.running ? "Exporting" :
+            exporting.receipt ? "Export complete" : "Export settings"
+        viewportHeight: Theme.moonrise ? 332 : 0
         cue: ""
         panelWidth: 492
         Item { id: exportHost; width: parent.width; height: exporting.height }
         actions: Btn { x: exporting.contentInset; forma: page.forma; text: "Close"; onClicked: exportSheet.close() }
-        onClosed: page.focusEditor()
+        onClosed: {
+            const target = restore
+            restore = null
+            if (target?.visible && target.enabled) target.forceActiveFocus(Qt.BacktabFocusReason)
+            else page.focusEditor()
+        }
     }
     Item {
         id: peek

@@ -49,10 +49,14 @@ impl Rect {
     }
 }
 pub(crate) fn path(r: Rect, radius: f32) -> Path {
+    let mut p = PathBuilder::with_capacity(10, 17);
+    append_round(&mut p, r, radius);
+    p.finish().unwrap()
+}
+fn append_round(p: &mut PathBuilder, r: Rect, radius: f32) {
     let a = radius.min(r.w / 2.).min(r.h / 2.).max(0.);
     let b = a * 0.447715;
     let (x, y, u, v) = (r.x, r.y, r.right(), r.bottom());
-    let mut p = PathBuilder::new();
     p.move_to(x + a, y);
     p.line_to(u - a, y);
     p.cubic_to(u - b, y, u, y + b, u, y + a);
@@ -63,7 +67,6 @@ pub(crate) fn path(r: Rect, radius: f32) -> Path {
     p.line_to(x, y + a);
     p.cubic_to(x, y + b, x + b, y, x + a, y);
     p.close();
-    p.finish().unwrap()
 }
 #[derive(Clone, Copy)]
 pub enum FontStyle {
@@ -90,6 +93,7 @@ impl Face {
 pub struct Fonts(
     Vec<Face>,
     pub(crate) std::sync::Mutex<crate::glass::TileCache>,
+    bool,
 );
 impl Default for Fonts {
     fn default() -> Self {
@@ -102,10 +106,27 @@ impl Default for Fonts {
                 display,
             ],
             Default::default(),
+            false,
         )
     }
 }
 impl Fonts {
+    /// Opt this renderer into painting glass controls as independent overlays.
+    /// Set once before constructing canvases for an isolated host. Implicit
+    /// [`Canvas::surface`] calls then use translucency without sampling the
+    /// destination. Solid themes and explicit [`Canvas::host_surface`] calls
+    /// keep their own policies. The default is full-frame composition.
+    pub fn set_isolated_surfaces(&mut self, isolated: bool) {
+        if self.2 != isolated {
+            self.clear_material_cache();
+            self.2 = isolated;
+        }
+    }
+
+    pub(crate) fn isolated_surfaces(&self) -> bool {
+        self.2
+    }
+
     /// Add a host-supplied OpenType fallback for scripts beyond the bundled fonts.
     /// Use the same embedded font bytes on both targets for matching output.
     pub fn add_fallback(&mut self, data: &'static [u8]) -> bool {
@@ -129,15 +150,51 @@ impl Canvas<'_> {
         if r.w <= 0. || r.h <= 0. {
             return;
         }
+        self.fill_path(path(r, radius), c);
+    }
+    fn fill_path(&mut self, path: Path, c: Ink) -> PathBuilder {
+        // Transform our owned path in place. Passing a non-identity transform
+        // to tiny-skia would make a second copy on high-DPI displays.
+        let Some(path) = path.transform(self.transform()) else {
+            return PathBuilder::new();
+        };
         let mut paint = Paint::default();
         paint.set_color(rgb(c));
         self.pixels.fill_path(
-            &path(r, radius),
+            &path,
             &paint,
             FillRule::Winding,
-            self.transform(),
+            Transform::identity(),
             None,
-        )
+        );
+        path.clear()
+    }
+    /// Share a rasterization pass across same-color waveform bars or ticks.
+    /// Keep separate passes for clipped shapes and shared antialias pixels.
+    pub(crate) fn round_bars(&mut self, radius: f32, bars: impl Iterator<Item = (Rect, Ink)>) {
+        let scale = self.scale;
+        // tiny-skia switches AA modes above 8191 device pixels.
+        let width = self.pixels.width().min(8191) as f32;
+        let height = self.pixels.height().min(8191) as f32;
+        let inside = |r: Rect| {
+            r.x >= 0. && r.y >= 0. && r.right() * scale <= width && r.bottom() * scale <= height
+        };
+        // Three contours share rasterizer scratch space while keeping the edge sort small.
+        const GROUP: usize = 3;
+        let mut batch = PathBuilder::with_capacity(GROUP * 10, GROUP * 17);
+        let mut bars = bars.filter(|(r, _)| r.w > 0. && r.h > 0.).peekable();
+        while let Some((r, c)) = bars.next() {
+            append_round(&mut batch, r, radius);
+            if batch.len() < GROUP * 10
+                && inside(r)
+                && bars.peek().is_some_and(|&(next, color)| {
+                    color == c && inside(next) && next.x * scale >= (r.right() * scale).ceil()
+                })
+            {
+                continue;
+            }
+            batch = self.fill_path(batch.finish().unwrap(), c);
+        }
     }
     pub fn dot(&mut self, x: f32, y: f32, r: f32, c: Ink) {
         self.round(rect(x - r, y - r, r * 2., r * 2.), r, c)
@@ -278,6 +335,37 @@ fn draw_glyphs<'a>(
                     }
                 }
             });
+        }
+    }
+}
+
+#[test]
+fn batched_bars_match_individual_antialiasing() {
+    let fonts = Fonts::default();
+    for scale in [0.5, 1., 1.25, 1.5, 2., 3.] {
+        for pitch in [1.4, 3.01, 4.] {
+            let bars = (0..55).map(|i| {
+                let h = 2. + ((i * 13) % 31) as f32 * 0.75;
+                let r = rect(i as f32 * pitch - 1.3, 12. - h * 0.5, 2., h);
+                (r, if i < 21 { 0xaaaaff } else { 0x445566 })
+            });
+            let mut reference = Pixmap::new(200, 80).unwrap();
+            reference.fill(Color::from_rgba8(47, 21, 65, 123));
+            let mut batched = reference.clone();
+            let mut canvas = Canvas {
+                pixels: &mut reference,
+                scale,
+                fonts: &fonts,
+            };
+            for (r, c) in bars.clone() {
+                canvas.round(r, 1., c);
+            }
+            canvas.pixels = &mut batched;
+            canvas.round_bars(1., bars);
+            assert!(
+                reference.data() == batched.data(),
+                "scale={scale}, pitch={pitch}"
+            );
         }
     }
 }

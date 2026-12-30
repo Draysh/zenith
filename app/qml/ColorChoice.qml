@@ -60,7 +60,7 @@ Row {
             }
             Keys.onPressed: event => {
                 if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    select()
+                    if (!event.isAutoRepeat) select()
                     event.accepted = true
                 } else if (Theme.liquid && (event.key === Qt.Key_Left || event.key === Qt.Key_Right)) {
                     const direction = event.key === Qt.Key_Right ? 1 : -1

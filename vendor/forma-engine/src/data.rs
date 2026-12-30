@@ -154,19 +154,19 @@ impl Canvas<'_> {
     }
     pub fn waveform(&mut self, r: Rect, samples: &[f32], progress: f32, t: Theme) {
         let pitch = r.w / samples.len().max(1) as f32;
-        for (i, &s) in samples.iter().enumerate() {
+        let bars = samples.iter().enumerate().map(|(i, &s)| {
             let h = (r.h * s.abs().min(1.)).max(2.);
             let color = if (i as f32) < progress * samples.len() as f32 {
                 t.accent
             } else {
                 mix(t.rail, t.secondary, 0.55)
             };
-            self.round(
+            (
                 rect(r.x + pitch * i as f32, r.cy() - h / 2., pitch * 0.62, h),
-                pitch * 0.3,
                 color,
             )
-        }
+        });
+        self.round_bars(pitch * 0.3, bars);
     }
     pub fn status_row(&mut self, r: Rect, label: &str, detail: &str, t: Theme) {
         self.surface(r, 11., t.well, t, Layer::Field);

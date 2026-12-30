@@ -85,10 +85,8 @@ Sheet {
         visible: !!sheet.one?.previous
         width: parent.width
         spacing: 6
-        Text {
+        BodyText {
             width: parent.width
-            wrapMode: Text.Wrap
-            color: Theme.text
             text: "The file date changed. Previous edits and details are available. Restore them only if this is the same recording. Check any cuts and muted tracks before sharing."
         }
         Btn {
@@ -130,9 +128,11 @@ Sheet {
                 function toggle() { sheet.withFile = !sheet.withFile }
                 Accessible.onToggleAction: toggle()
                 Accessible.onPressAction: toggle()
-                Keys.onSpacePressed: toggle()
-                Keys.onReturnPressed: toggle()
-                Keys.onEnterPressed: toggle()
+                Keys.onPressed: event => {
+                    if (event.key !== Qt.Key_Space && event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter) return
+                    event.accepted = true
+                    if (!event.isAutoRepeat) toggle()
+                }
                 FormaCheck {
                     id: check
                     anchors.verticalCenter: parent.verticalCenter
@@ -193,11 +193,11 @@ Sheet {
                     width: Math.min(parent.width, chipText.implicitWidth + 16)
                     height: Theme.editorOptIn ? 28 : 24
                     radius: Theme.editorOptIn ? 8 : 2
-                    color: on ? Theme.accent : chipArea.containsMouse ? Theme.hover : Theme.raised
-                    border.color: Theme.editorOptIn && !on ? Theme.line : "transparent"
+                    color: Theme.moonrise ? Theme.raised : on ? Theme.accent : chipArea.containsMouse ? Theme.hover : Theme.raised
+                    border.color: Theme.editorOptIn && !Theme.moonrise && !on ? Theme.line : "transparent"
                     activeFocusOnTab: true
                     Keys.onPressed: event => {
-                        if (event.key === Qt.Key_Space || (Theme.editorOptIn && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))) { sheet.toggle(modelData.tag); event.accepted = true }
+                        if (event.key === Qt.Key_Space || (Theme.editorOptIn && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))) { if (!event.isAutoRepeat) sheet.toggle(modelData.tag); event.accepted = true }
                     }
                     Accessible.role: Accessible.CheckBox
                     Accessible.name: modelData.tag
@@ -205,6 +205,17 @@ Sheet {
                     Accessible.checked: on
                     Accessible.onToggleAction: sheet.toggle(modelData.tag)
                     Accessible.onPressAction: sheet.toggle(modelData.tag)
+                    MoonriseSelection {
+                        id: selection
+                        anchors.fill: parent
+                        visible: Theme.moonrise
+                        selected: chip.on
+                        hovered: chipArea.containsMouse
+                        reducedMotion: Theme.quiet
+                        ink: Theme.text
+                        paper: Theme.bg
+                        accent: Theme.accent
+                    }
                     Text {
                         id: chipText
                         width: parent.width - 16
@@ -213,7 +224,7 @@ Sheet {
                         textFormat: Text.PlainText
                         horizontalAlignment: Text.AlignHCenter
                         text: "#" + chip.modelData.tag
-                        color: chip.on ? Theme.accentInk : Theme.textDim
+                        color: Theme.moonrise && chip.on ? selection.labelColor : chip.on ? Theme.accentInk : Theme.textDim
                         font.family: Theme.monoFamily
                         font.pixelSize: Theme.editorOptIn ? 13 : 11
                         font.letterSpacing: Theme.editorOptIn ? 0 : 0.6

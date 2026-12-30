@@ -54,6 +54,11 @@ impl Controls {
             (0., value.maximum() as f32),
             value.level() as f32,
         );
+        let mut spoken = format!("{} of {}", value.level(), value.maximum());
+        if value.muted {
+            spoken.push_str(", muted");
+        }
+        self.describe(first, spoken);
         self.toggle(
             p,
             first + 1,

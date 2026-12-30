@@ -119,6 +119,10 @@ jobs:
         shell: pwsh
         timeout-minutes: 8
         run: .\tests\windows-forma.ps1 -AppDir "$env:LOCALAPPDATA\Programs\Zenith" -WorkDir "$env:RUNNER_TEMP"
+      - name: Exercise installed Moonrise settings, consent, editing and export
+        shell: pwsh
+        timeout-minutes: 8
+        run: .\tests\windows-forma.ps1 -AppDir "$env:LOCALAPPDATA\Programs\Zenith" -WorkDir "$env:RUNNER_TEMP" -Moonrise
       - name: Verify normal uninstall on the disposable runner
         shell: pwsh
         timeout-minutes: 5

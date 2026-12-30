@@ -26,7 +26,7 @@ Item {
         id: back
         anchors.right: parent.right
         text: "Editor"
-        icon: "arrowLeft"
+        icon: "returnArrow"
         tip: "Return to editor (M)"
         onClicked: rack.editor.mix()
     }
@@ -72,8 +72,8 @@ Item {
                     height: rack.rowHeight
                     readonly property bool single: height < 78
                     radius: Theme.radiusLarge
-                    color: Theme.customBackground ? (isolated ? Qt.tint(Theme.raised, Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.13)) : Theme.raised) : isolated ? "#2a2846" : "#b31e1e2b"
-                    border.color: isolated ? Theme.accent : Theme.customBackground ? Theme.line : "#19ffffff"
+                    color: Theme.moonrise ? (isolated ? Theme.raised : Theme.surface) : Theme.customBackground ? (isolated ? Qt.tint(Theme.raised, Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.13)) : Theme.raised) : isolated ? "#2a2846" : "#b31e1e2b"
+                    border.color: isolated ? Theme.accent : Theme.moonrise ? "transparent" : Theme.customBackground ? Theme.line : "#19ffffff"
                     Behavior on color { ColorAnimation { duration: Theme.quick } }
                     Text {
                         x: channel.pad + 3
@@ -129,13 +129,15 @@ Item {
                         height: 24
                         shell: true
                         from: 0
-                        to: 2
-                        wheelStep: 0.01
-                        value: channel.gain.volume
+                        to: 200
+                        unit: "%"
+                        wheelStep: 1
+                        keyStep: wheelStep
+                        modelValue: channel.gain.volume * 100
                         opacity: channel.gain.muted ? 0.45 : 1
                         Accessible.name: channel.modelData + " gain"
                         onPressed: rack.editor.volumeGrab(fader)
-                        onMoved: v => rack.editor.volumeMove(channel.index, !fine && Math.abs(v - 1) < 0.06 ? 1 : v, fader)
+                        onMoved: v => rack.editor.volumeMove(channel.index, !fine && Math.abs(v - 100) < 6 ? 1 : v / 100, fader)
                         onReleased: rack.editor.volumeRelease(fader)
                         onActiveFocusChanged: viewport.reveal(this)
                     }

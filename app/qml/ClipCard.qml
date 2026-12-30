@@ -8,6 +8,11 @@ import Zenith
 Item {
     id: card
     readonly property bool forma: Theme.editorOptIn
+    // Footage has no predictable luminance. Keep the accent and give it
+    // an opaque backing, even if a custom palette uses a very dark accent.
+    readonly property bool lightActions: Theme.contrast(Theme.accentWords, "#121113") < 3
+    readonly property color videoSurface: lightActions ? "#fff8ef" : "#121113"
+    readonly property color videoInk: lightActions ? "#121113" : "#fff8ef"
     readonly property real fraction: Math.min(1, Math.max(0, area.mouseX / Math.max(1, area.width)))
     property var entry: null
     // Picked, as one of the clips the next action is for.
@@ -48,6 +53,7 @@ Item {
                                                          : clip.trimmed ? "Trimmed" : clip.edited ? "Edited" : ""
     Accessible.name: clip.title + ", " + clip.game + ", " + Theme.duration(clip.seconds)
                      + (editLabel ? ", " + editLabel : "") + (selected ? ", selected" : "")
+    Accessible.description: Theme.day(clip.savedAt) + " " + Theme.clock(clip.savedAt) + ", " + Theme.size(clip.bytes)
     Accessible.onPressAction: card.pressed(0)
 
     implicitHeight: picture.height + 54
@@ -88,11 +94,14 @@ Item {
         id: act
         activeFocusOnTab: false
         externalPaint: glyph.painted
+        tint: Theme.moonrise ? (active ? Theme.accentWords : card.videoInk)
+                             : active ? Theme.accent : Theme.textDim
+        hoverInk: Theme.moonrise ? card.videoInk : Theme.text
         FormaSkin {
             id: glyph
             active: Theme.editorOptIn && act.visible
             kind: act.icon === "star" ? "favorite" : "cardIcon"
-            model: ({ icon: act.icon, selected: act.active })
+            model: ({ icon: act.icon, selected: act.active, lightActions: card.lightActions })
             over: act.formaHover ? 1 : 0
             down: act.formaPressed ? 1 : 0
         }
@@ -104,7 +113,7 @@ Item {
         width: parent.width
         radius: card.forma ? 13 : Theme.radius
         height: Math.round(width * 9 / 16)
-        color: card.forma ? "#090910" : Theme.surface
+        color: Theme.moonrise ? Theme.bg : card.forma ? "#090910" : Theme.surface
         clip: true
 
         Icon {
@@ -277,7 +286,7 @@ Item {
             Accessible.name: "Select " + card.heading
             Accessible.onToggleAction: card.picked()
             Accessible.onPressAction: card.picked()
-            Behavior on opacity { NumberAnimation { duration: Theme.quick } }
+            Behavior on opacity { enabled: !Theme.moonrise; NumberAnimation { duration: Theme.quick } }
             Icon {
                 anchors.centerIn: parent
                 visible: !pickFace.painted && card.selected
@@ -305,11 +314,13 @@ Item {
             width: buttons.implicitWidth + 6
             height: 36
             radius: Theme.radius
-            color: card.forma ? "#df14141e" : "#E606090B"
+            color: Theme.moonrise ? card.videoSurface : card.forma ? "#df14141e" : "#E606090B"
             opacity: card.hovered || card.clip.favorite ? 1 : 0
             visible: opacity > 0 && card.above < 60
             enabled: !card.forma || card.hovered || card.clip.favorite
-            Behavior on opacity { NumberAnimation { duration: Theme.quick } }
+            // The first hover frame can cover bright footage. Keep this
+            // backing solid, with hover and press feedback inside each glyph.
+            Behavior on opacity { enabled: !Theme.moonrise; NumberAnimation { duration: Theme.quick } }
             Row {
                 id: buttons
                 // The star stays put as the other actions appear beside it.
@@ -376,15 +387,27 @@ Item {
         id: title
         anchors.top: picture.bottom
         anchors.topMargin: 8
-        width: parent.width
-        text: card.heading
+        width: parent.width - (stamp.visible ? stamp.implicitWidth + 8 : 0)
+        text: stamp.visible ? Theme.day(card.clip.savedAt) : card.heading
         textFormat: Text.PlainText
-        color: Theme.text
+        color: Theme.moonrise && card.selected ? Theme.accentWords : Theme.text
         elide: Text.ElideRight
         font.family: Theme.titleFamily
         font.pixelSize: card.forma ? (card.width >= 300 ? 17 : 16) : 20
         font.weight: card.forma ? Font.DemiBold : Font.Normal
         font.capitalization: card.forma ? Font.MixedCase : Font.AllUppercase
+    }
+    Text {
+        id: stamp
+        anchors.right: parent.right
+        anchors.baseline: title.baseline
+        visible: Theme.moonrise && !card.named && card.width >= 190
+        text: Theme.clock(card.clip.savedAt)
+        font.family: Theme.family
+        font.pixelSize: 13
+        font.features: { "tnum": 1 }
+        color: card.hovered ? Theme.accentWords : Theme.textDim
+        Behavior on color { ColorAnimation { duration: Theme.quick } }
     }
     // The game: its cover, or a gamepad for one without, then its name.
     Item {
@@ -424,10 +447,11 @@ Item {
         anchors.topMargin: 2
         anchors.left: mark.right
         anchors.leftMargin: 6
-        width: parent.width - mark.width - 6 - (tags.visible ? tags.width + 10 : 0)
+        width: Math.max(0, parent.width - mark.width - 6 - (tags.visible ? tags.width + 10 : 0)
+                        - (sizeLabel.visible ? sizeLabel.width + 8 : 0))
         // The day and time are the heading of a clip without a name.
         textFormat: Text.PlainText
-        text: card.clip.game + (card.named ? "  " + Theme.day(card.clip.savedAt) + " " + Theme.clock(card.clip.savedAt) : "") + "  " + Theme.size(card.clip.bytes)
+        text: card.clip.game + (card.named ? "  " + Theme.day(card.clip.savedAt) + " " + Theme.clock(card.clip.savedAt) : "") + (Theme.moonrise ? "" : "  " + Theme.size(card.clip.bytes))
         color: Theme.textFaint
         elide: Text.ElideRight
         font.family: Theme.monoFamily
@@ -435,13 +459,25 @@ Item {
         font.letterSpacing: card.forma ? 0 : 0.6
         font.capitalization: card.forma ? Font.MixedCase : Font.AllUppercase
     }
+    Text {
+        id: sizeLabel
+        visible: Theme.moonrise
+        anchors.right: parent.right
+        anchors.rightMargin: tags.visible ? tags.width + 10 : 0
+        anchors.baseline: facts.baseline
+        text: Theme.size(card.clip.bytes)
+        font: facts.font
+        color: Theme.textFaint
+        Accessible.ignored: true
+    }
     // Its tags, at the end of the same line.
     Text {
         id: tags
         visible: card.clip.tags.length > 0
         anchors.right: parent.right
         anchors.baseline: facts.baseline
-        width: Math.min(implicitWidth, parent.width * 0.5)
+        width: Math.max(0, Math.min(implicitWidth, parent.width * 0.5,
+                        Theme.moonrise ? parent.width - sizeLabel.width - 86 : parent.width))
         text: card.clip.tags.map(t => "#" + t).join(" ")
         textFormat: Text.PlainText
         color: Theme.accentWords

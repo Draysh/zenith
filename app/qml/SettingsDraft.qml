@@ -66,10 +66,8 @@ Sheet {
     Timer { id: saver; interval: 500; onTriggered: draft.save() }
     onClosed: conflict = false
     title: conflict ? "Settings changed elsewhere" : "Unsaved settings"
-    Text {
+    BodyText {
         width: parent.width
-        wrapMode: Text.Wrap
-        color: Theme.text
         text: draft.conflict
             ? "The latest settings have been loaded. Review the recording and microphone choices, then repeat any changes you still want."
             : "The last changes could not be saved. Stay to correct them, or leave with your last saved settings."

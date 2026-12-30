@@ -77,7 +77,7 @@ impl Controls {
         if age < 0.21 || unit < 1 {
             return;
         }
-        // Ears first, blink, follow the falling glint, duck back down.
+        // Peek, blink, bat the glint away and duck back down.
         let enter = ((age - 0.21) / 0.3).clamp(0., 1.);
         let exit = ((age - 1.19) / 0.33).clamp(0., 1.);
         let rows = (8. * (1. - (1. - enter).powi(3)) * (1. - exit.powi(2))).round() as i32;
@@ -99,23 +99,28 @@ impl Controls {
                 }
             }
         }
+        let reach = ((age - 0.94) / 0.18).clamp(0., 1.);
+        let paw = (3. * (std::f32::consts::PI * reach).sin()).round() as i32;
         for (x, delay) in [(-1, 0.39), (8, 0.46)] {
             if age > delay && age < delay + 0.91 {
+                let raised = if x == 8 { paw } else { 0 };
                 p.cells(
-                    left + x * unit,
-                    base - unit,
+                    left + (x + i32::from(raised > 0)) * unit,
+                    base - (1 + raised) * unit,
                     2 * unit,
                     unit,
                     self.theme.accent,
                 );
             }
         }
-        let t = (age - 0.81) / 0.42;
+        let t = (age - 0.79) / 0.52;
         if (0.0..1.).contains(&t) {
             let d = unit as f32 / p.scale;
+            let drop = (t / 0.46).min(1.);
+            let bounce = ((t - 0.46) / 0.54).max(0.);
             p.spark(
-                r.cx() + 6. * d,
-                r.bottom() - (8. - 4. * t * t) * d,
+                r.cx() + (6. - 0.5 * drop + 1.25 * bounce) * d,
+                r.bottom() - (8. - 3.5 * drop * drop + 3. * bounce * (2. - bounce)) * d,
                 d * 1.15 * (std::f32::consts::PI * t).sin(),
                 self.theme.accent,
             );

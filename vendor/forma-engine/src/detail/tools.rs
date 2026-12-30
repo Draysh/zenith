@@ -260,12 +260,56 @@ pub(super) fn draw(g: Glyph, step: usize) -> Option<[u16; 16]> {
             tile.bar(13 + hop, 3, 2, 8);
             tile.rim(1 - hop, 4 + hop, 11, 11);
         }
-        LastFrame => {
+        PreviousFrame | NextFrame | PreviousCut | NextCut => {
+            let step = matches!(g, PreviousFrame | NextFrame);
+            if step {
+                tile.bar(2, 2, 2, 12);
+            }
+            for i in 0..6 {
+                let w = if i == 0 { 2 } else { 3 };
+                for y in [2 + i, 13 - i] {
+                    if !step {
+                        tile.bar(sweep + i, y, w, 1);
+                    }
+                    tile.bar((if step { 5 } else { 6 }) + sweep + i, y, w, 1);
+                }
+            }
+            if matches!(g, PreviousFrame | PreviousCut) {
+                tile.mirror();
+            }
+        }
+        FirstFrame | LastFrame => {
             tile.bar(9, 2, 2, 12);
             tile.bar(13, 2, 2, 12);
             for i in 0..6 {
                 tile.bar(sweep, i + 2, i + 1, 1);
                 tile.bar(sweep, 13 - i, i + 1, 1);
+            }
+            if g == FirstFrame {
+                tile.mirror();
+            }
+        }
+        Restart => {
+            tile.0 = mask([
+                b".......##.......",
+                b"......##........",
+                b".....#######....",
+                b".....#########..",
+                b"......##...###..",
+                b".......##...###.",
+                b".##..........##.",
+                b".##..........##.",
+                b".##..........##.",
+                b".##..........##.",
+                b".##..........##.",
+                b"..##........##..",
+                b"..###......###..",
+                b"...##########...",
+                b".....######.....",
+                b"................",
+            ]);
+            for (i, w) in [2, 4, 5, 4, 2].into_iter().enumerate() {
+                tile.bar(6 + hop, 7 + i, w, 1);
             }
         }
         MenuBars | More => {

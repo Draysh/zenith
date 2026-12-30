@@ -11,13 +11,18 @@ Loader {
     property int down: 0
     property bool action: kind === "switch" || kind === "checkbox" || kind === "shellSlider"
     property color dim: Theme.textDim
-    readonly property bool painted: status === Loader.Ready
+    // Wait for a real frame. A loaded renderer can still reject the request.
+    readonly property bool painted: status === Loader.Ready && !!item && item.painted === true
     sourceComponent: Component {
         FormaTrack {
             // Hover and press changes reuse the same control description.
-            readonly property string description: JSON.stringify({kind: skin.kind, model: skin.model})
+            // The description is the Rust cache key. Changing transparency
+            // must repaint an idle control even when its model stays put.
+            readonly property string description: JSON.stringify({
+                kind: skin.kind, model: skin.model, moonrise: Theme.moonrise, reduceTransparency: Theme.reduceTransparency
+            })
             state: ({
-                surface: description,
+                version: 1, surface: description,
                 reduced: Theme.quiet,
                 hover: skin.over, down: skin.down,
                 bg: Theme.bg, text: Theme.text, dim: skin.dim,

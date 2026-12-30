@@ -14,8 +14,8 @@ Item {
         panel.chosen.label + " · " + panel.megabytes(panel.chosen) + " MB"
     readonly property bool inspect: panel.running || !!panel.result || !!panel.problem || !panel.exportEnabled
     readonly property string action: panel.running ? "Exporting " + Math.round(panel.progress * 100) + "%" :
-        panel.result ? "View export" : panel.problem ? "Review export" :
-        !panel.exportEnabled ? "Export settings" : panel.full ? "Save to library" : "Export MP4"
+        panel.result ? "View export" : panel.problem ? (panel.problemSummary || "Review export") :
+        !panel.exportEnabled ? "Export settings" : panel.full ? "Save to library" : Theme.moonrise ? "Export & copy" : "Export MP4"
 
     Btn {
         id: settings
@@ -37,10 +37,15 @@ Item {
         height: 44
         forma: dock.visible
         primary: true
-        text: dock.compact && !dock.inspect && !dock.panel.full ?
+        editorial: Theme.moonrise
+        confirmed: dock.panel.result !== null
+        animateConfirmation: !dock.panel.visible
+        text: !Theme.moonrise && dock.compact && !dock.inspect && !dock.panel.full ?
             "Export · " + dock.panel.megabytes(dock.panel.chosen) + " MB" : dock.action
-        icon: "export"
-        tip: dock.inspect ? "Review export settings and results" : dock.panel.full ?
+        icon: dock.inspect ? "settings" : dock.panel.actionIcon
+        Accessible.name: dock.inspect || dock.panel.full ? text : text + ", " + dock.target
+        tip: dock.panel.problem ? "Review export details (Ctrl+E)" :
+            dock.inspect ? "Review export settings and results" : dock.panel.full ?
             "Save the edit as a new clip in your library" : "Export and copy an MP4 for " + dock.target
         onClicked: {
             const start = !dock.inspect

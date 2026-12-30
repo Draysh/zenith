@@ -10,6 +10,46 @@
 #include <cstring>
 #include <utility>
 
+// One observer per Quick window, owned by the window. Look it up on attach,
+// never in paint() or on the render thread.
+struct FormaItem::WindowState : QObject {
+  using QObject::QObject;
+  WindowStats counts;
+};
+FormaItem::WindowState *FormaItem::stateFor(QQuickWindow *view, bool create) {
+  if (!view)
+    return nullptr;
+  for (auto *child : view->children())
+    if (auto *state = dynamic_cast<WindowState *>(child))
+      return state;
+  return create ? new WindowState(view) : nullptr;
+}
+FormaItem::WindowStats FormaItem::windowStats(QQuickWindow *view) {
+  auto *state = stateFor(view, false);
+  return state ? state->counts : WindowStats{};
+}
+void FormaItem::bindWindow(QQuickWindow *view) {
+  disconnect(windowVisibility);
+  discardFrame();
+  clock.invalidate();
+  windowState = stateFor(view, true);
+  if (view)
+    windowVisibility = connect(view, &QWindow::visibilityChanged, this,
+                               [this] { layoutChanged(); });
+}
+bool FormaItem::suspended() const {
+  return !windowState || !isVisible() || !window() || !window()->isVisible() ||
+         window()->visibility() == QWindow::Minimized;
+}
+void FormaItem::discardFrame() {
+  if (frame.isNull())
+    return;
+  if (windowState) {
+    --windowState->counts.snapshots;
+    windowState->counts.snapshotBytes -= frame.sizeInBytes();
+  }
+  frame = {};
+}
 FormaItem::FormaItem(QQuickItem *parent, Render render, Send send)
     : QQuickPaintedItem(parent), render(std::move(render)),
       send(std::move(send)) {
@@ -18,71 +58,141 @@ FormaItem::FormaItem(QQuickItem *parent, Render render, Send send)
   setActiveFocusOnTab(true);
   tick.setTimerType(Qt::PreciseTimer);
   tick.setSingleShot(true);
-  connect(&tick, &QTimer::timeout, this, [this] { polish(); });
+  bindWindow(window());
+  connect(&tick, &QTimer::timeout, this, [this] {
+    if (windowState)
+      ++windowState->counts.timerTicks;
+    polish();
+  });
 }
-
-// Qt coalesces polish requests before scene sync. A resize can change the
-// width, height and control model multiple times between displayed frames.
+FormaItem::~FormaItem() { discardFrame(); }
+void FormaItem::setFrameStatus(std::function<void(bool)> status) {
+  frameStatus = std::move(status);
+}
+void FormaItem::setAnimationInterval(int milliseconds) {
+  animationInterval = std::max(0, milliseconds);
+}
+void FormaItem::polish() {
+  if (!suspended()) {
+    framePending = true;
+    QQuickItem::polish();
+  }
+}
 void FormaItem::updatePolish() {
   QQuickPaintedItem::updatePolish();
-  redraw();
+  // The Qt queue can still contain a resize or timer request already served
+  // by a synchronous press and release. Don't render that pose a third time.
+  if (framePending)
+    redraw();
+  else if (windowState)
+    ++windowState->counts.skippedPolishes;
 }
-
 void FormaItem::redraw() {
   tick.stop();
-  if (!window() || !isVisible() || width() <= 0 || height() <= 0) {
-    clock.invalidate();
-    if (describe && (width() <= 0 || height() <= 0)) {
-      frame = {};
-      syncControls();
-    }
-    return;
-  }
-  const auto scale = window()->effectiveDevicePixelRatio();
+  moving = false;
+  framePending = false;
+  layoutPending = false;
+  const auto scale = window() ? window()->effectiveDevicePixelRatio() : 1.;
   const int w = qRound(width() * scale), h = qRound(height() * scale);
-  if (w <= 0 || h <= 0)
-    return;
-  const float dt =
-      clock.isValid() ? std::min(0.10f, clock.nsecsElapsed() * 1.e-9f) : 0.f;
-  clock.start();
-  const auto result = render(w, h, scale, dt);
-  if (!result.pixels) {
-    frame = {};
-    syncControls();
-    update();
+  if (suspended() && w > 0 && h > 0) {
+    discardFrame();
+    clock.invalidate();
     return;
   }
-  // Pixel gestures can hold a pose over several animation ticks. Keep the
-  // existing texture when no pixel changed. The frame owns its storage.
-  const auto bytes = qsizetype(w) * h * 4;
+  Frame result{};
+  if (w > 0 && h > 0) {
+    const float dt =
+        clock.isValid() ? std::min(0.10f, clock.nsecsElapsed() * 1.e-9f) : 0.f;
+    clock.start();
+    ++windowState->counts.renders;
+    result = render(w, h, scale, dt);
+  }
+  // Keep the owned snapshot across ticks. An unchanged pose still needs its
+  // semantic updates and next tick, but no image copy or texture update.
   const bool resized = frame.size() != QSize(w, h);
-  if (resized || std::memcmp(frame.constBits(), result.pixels, bytes) != 0) {
-    if (resized)
-      frame = QImage(w, h, QImage::Format_RGBA8888_Premultiplied);
-    if (!frame.isNull())
+  if (!result.pixels || resized)
+    discardFrame();
+  if (result.pixels && resized) {
+    frame = QImage(w, h, QImage::Format_RGBA8888_Premultiplied);
+    if (!frame.isNull()) {
+      auto &counts = windowState->counts;
+      ++counts.snapshots;
+      counts.snapshotBytes += frame.sizeInBytes();
+      counts.peakSnapshotBytes =
+          std::max(counts.peakSnapshotBytes, counts.snapshotBytes);
+    }
+  }
+  if (frame.isNull()) {
+    clock.invalidate();
+    // Suspending releases the CPU snapshot while Qt can retain a texture.
+    // An invalid first result on reveal must clear that last painted pose.
+    if (paintValid) {
+      paintValid = false;
+      if (windowState)
+        ++windowState->counts.paintRequests;
+      update();
+    }
+  } else {
+    const auto bytes = frame.sizeInBytes();
+    if (resized || std::memcmp(frame.constBits(), result.pixels, bytes) != 0) {
       std::memcpy(frame.bits(), result.pixels, bytes);
-    update();
+      paintValid = true;
+      windowState->counts.bytesCopied += bytes;
+      ++windowState->counts.paintRequests;
+      update();
+    } else {
+      ++windowState->counts.unchanged;
+    }
+    if (result.moving) {
+      moving = true;
+      const auto *screen = window()->screen();
+      const double hz = screen ? screen->refreshRate() : 60.;
+      const int interval = std::clamp(int(1000. / std::max(1., hz)), 8, 16);
+      tick.start(animationInterval ? animationInterval : interval);
+    }
   }
   syncControls();
-  if (result.moving) {
-    const auto *screen = window()->screen();
-    const auto hz = screen ? screen->refreshRate() : 60.;
-    tick.start(std::clamp(int(1000. / std::max(1., double(hz))), 8, 16));
-  }
+  if (frameStatus)
+    frameStatus(!frame.isNull());
 }
 void FormaItem::paint(QPainter *p) { p->drawImage(boundingRect(), frame); }
+void FormaItem::layoutChanged() {
+  // Accessibility and IME clients can query a changed layout immediately.
+  // Other panels share a single pass before Qt syncs the scene.
+  if (describe || suspended() || width() <= 0 || height() <= 0) {
+    redraw();
+    return;
+  }
+  if (layoutPending)
+    ++windowState->counts.coalescedLayouts;
+  layoutPending = true;
+  polish();
+}
 void FormaItem::geometryChange(const QRectF &r, const QRectF &old) {
   QQuickPaintedItem::geometryChange(r, old);
   if (r.size() != old.size())
-    polish();
+    layoutChanged();
 }
 void FormaItem::itemChange(ItemChange change, const ItemChangeData &data) {
   QQuickPaintedItem::itemChange(change, data);
+  if (change == ItemSceneChange)
+    bindWindow(data.window);
+  // A hidden Quick item can retain focus. Drop preedit, held keys and
+  // pointer capture even when Qt doesn't transfer focus to a sibling.
+  if ((change == ItemVisibleHasChanged || change == ItemEnabledHasChanged) &&
+      !data.boolValue && hasActiveFocus()) {
+    if (flags().testFlag(ItemAcceptsInputMethod))
+      QGuiApplication::inputMethod()->reset();
+    input(Blur);
+  }
   if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange ||
       change == ItemVisibleHasChanged)
-    polish();
+    layoutChanged();
 }
 bool FormaItem::input(Input kind, QPointF pos, float delta) {
+  // A click can arrive between resize and polish. Refresh the hit map first.
+  if (layoutPending)
+    redraw();
   const bool handled = send(kind, pos.x(), pos.y(), delta);
   if (handled)
     redraw();
@@ -161,6 +271,28 @@ void FormaItem::keyPressEvent(QKeyEvent *e) {
   case Qt::Key_Up:
     e->setAccepted(input(Step, {}, 1));
     break;
+  case Qt::Key_Home:
+  case Qt::Key_End:
+    // Controls::step reserves these directions for the two endpoints.
+    e->setAccepted(input(Step, {}, e->key() == Qt::Key_Home ? -100000 : 100000));
+    break;
+  case Qt::Key_PageUp:
+  case Qt::Key_PageDown: {
+    const auto it =
+        std::find_if(controls.cbegin(), controls.cend(), [](const Control &c) {
+          return c.focused && c.enabled && c.role == QAccessible::Slider;
+        });
+    // Keep unclaimed page keys available to scrollable parents. The two
+    // endpoint values are reserved for Home and End in the Step protocol.
+    if (it == controls.cend() || it->pageSteps <= 0 ||
+        it->pageSteps >= 100000) {
+      e->ignore();
+      return;
+    }
+    const int page = it->pageSteps;
+    e->setAccepted(input(Step, {}, e->key() == Qt::Key_PageUp ? page : -page));
+    break;
+  }
   default:
     QQuickPaintedItem::keyPressEvent(e);
   }
@@ -182,6 +314,8 @@ void FormaItem::keyReleaseEvent(QKeyEvent *e) {
 }
 
 const FormaItem::Control *FormaItem::editor() const {
+  if (!isEnabled() || !isVisible())
+    return nullptr;
   for (const auto &c : controls)
     if (c.focused && c.enabled && c.role == QAccessible::EditableText)
       return &c;
@@ -189,7 +323,7 @@ const FormaItem::Control *FormaItem::editor() const {
 }
 
 bool FormaItem::edit(unsigned id, Edit op, int a, int b, const QString &text) {
-  if (!apply)
+  if (!apply || !isEnabled() || !isVisible())
     return false;
   if (op == Select || op == Replace || op == Mark) {
     auto it = std::find_if(controls.cbegin(), controls.cend(),

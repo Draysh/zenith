@@ -13,6 +13,18 @@ tar xzf "$archive" -C "$scratch"
 installer=$(echo "$scratch"/zenith-*/install.sh)
 "$installer"
 bin=$HOME/.local/bin
+# The main entry follows the saved startup setting. Explicit one-shot
+# appearances must launch this same install, even without ~/.local/bin on PATH.
+desktop=$HOME/.local/share/applications/zenith-clips.desktop
+grep -E '^(Exec=|Actions=|\[Desktop Action )' "$desktop" > "$scratch/launcher"
+cmp - "$scratch/launcher" <<EOF
+Exec="$bin/zenith-clips"
+Actions=Moonrise;Classic;
+[Desktop Action Moonrise]
+Exec="$bin/zenith-clips" --moonrise
+[Desktop Action Classic]
+Exec="$bin/zenith-clips" --classic
+EOF
 unit=$HOME/.config/systemd/user/zenithd.service
 cmp dist/zenithd.service "$unit"
 cp dist/release/legacy-zenithd.service "$unit"

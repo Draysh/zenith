@@ -109,8 +109,8 @@ FocusScope {
         width: body.width + 64
         height: footer.y + footer.height + 14 - y
         radius: 24
-        color: Theme.customBackground ? Theme.raised : "#b313131d"
-        border.color: Theme.customBackground ? Theme.line : "#1fffffff"
+        color: Theme.moonrise ? Theme.surface : Theme.customBackground ? Theme.raised : "#b313131d"
+        border.color: Theme.moonrise ? "transparent" : Theme.customBackground ? Theme.line : "#1fffffff"
     }
 
     Flickable {
@@ -183,7 +183,7 @@ FocusScope {
             Column {
                 width: parent.width
                 spacing: 12
-                Text {
+                MoonriseHeading {
                     width: parent.width
                     wrapMode: Text.WordWrap
                     text: page.step === "checking" ? "Keep the moment that just happened"
@@ -191,10 +191,16 @@ FocusScope {
                         : page.step === "key" ? "Pick your clip key"
                         : "What goes into a clip"
                     color: Theme.liquid ? Theme.text : Theme.accentWords
-                    font.family: Theme.titleFamily
-                    font.pixelSize: Theme.liquid ? (page.height >= 900 ? 40 : 34) : 48
-                    font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
-                    font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+                    moonrise: Theme.moonrise
+                    displayFamily: Theme.editorial
+                    bodyFamily: Theme.family
+                    classicFamily: Theme.titleFamily
+                    classicSize: Theme.liquid ? (page.height >= 900 ? 40 : 34) : 48
+                    displaySize: page.height >= 900 ? 54 : 44
+                    classicWeight: Theme.liquid ? Font.DemiBold : Font.Normal
+                    classicCaps: Theme.liquid ? Font.MixedCase : Font.AllUppercase
+                    maximumLineCount: 2147483647
+                    elide: Text.ElideNone
                     lineHeight: Theme.liquid ? 1 : 0.85
                 }
                 Text {
@@ -345,6 +351,8 @@ FocusScope {
                     onClicked: page.back()
                 }
                 Btn {
+                    editorial: Theme.moonrise && primary
+                    width: editorial ? Math.max(168, implicitWidth + 32) : implicitWidth
                     primary: page.step !== "ready" || checks.report.worst !== "problem"
                     implicitHeight: 42
                     text: page.step === "checking" ? "Skip the check"

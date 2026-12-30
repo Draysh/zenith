@@ -73,6 +73,7 @@ fn main() {
             "qml/qmldir",
             // The typefaces, so the look does not depend on what is installed.
             "fonts/Anton-Regular.ttf",
+            "fonts/MoonriseDisplay-Italic.ttf",
             "fonts/Inter.ttf",
             "fonts/Outfit-Regular.ttf", "fonts/Outfit-SemiBold.ttf", "fonts/SpaceGrotesk-VF.ttf",
             "fonts/IBMPlexMono-Regular.ttf",

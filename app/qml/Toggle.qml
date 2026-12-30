@@ -1,25 +1,18 @@
 import QtQuick
 
 // An on/off switch.
-Rectangle {
+KeyButton {
     id: toggle
     property bool shell: Theme.liquid
     property bool on: false
     signal toggled(bool on)
 
-    // Reachable with Tab; Space or Enter presses it.
-    activeFocusOnTab: true
-    Keys.onPressed: event => {
-        if (event.key === Qt.Key_Space || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            toggle.toggled(!toggle.on)
-            event.accepted = true
-        }
-    }
+    onKeyActivated: toggle.toggled(!toggle.on)
     Accessible.role: Accessible.CheckBox
     Accessible.checkable: true
     Accessible.checked: on
-    Accessible.onToggleAction: toggle.toggled(!toggle.on)
-    Accessible.onPressAction: toggle.toggled(!toggle.on)
+    Accessible.onToggleAction: if (enabled) toggle.toggled(!toggle.on)
+    Accessible.onPressAction: if (enabled) toggle.toggled(!toggle.on)
 
     implicitWidth: shell ? 56 : 42
     implicitHeight: shell ? 34 : 24
@@ -34,7 +27,7 @@ Rectangle {
         kind: "switch"
         model: ({ selected: toggle.on })
         over: area.containsMouse || toggle.activeFocus ? 1 : 0
-        down: area.pressed ? 1 : 0
+        down: area.pressed || toggle.keyDown ? 1 : 0
     }
 
     Rectangle {

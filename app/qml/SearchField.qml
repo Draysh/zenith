@@ -5,6 +5,11 @@ Rectangle {
     property alias text: input.text
     readonly property bool editing: input.activeFocus
     property string placeholder: "Search"
+    property Item escapeTarget: null
+    function focusSearch() {
+        input.forceActiveFocus(Qt.ShortcutFocusReason)
+        input.selectAll()
+    }
 
     implicitWidth: 260
     implicitHeight: 36
@@ -45,7 +50,13 @@ Rectangle {
         font.family: Theme.family
         font.pixelSize: Theme.body
         Keys.onEscapePressed: event => {
-            if (text === "" && Theme.editorOptIn) event.accepted = false
+            // Clear first so a replacement query can be typed straight away.
+            if (field.escapeTarget) {
+                if (event.isAutoRepeat) return
+                if (text !== "") text = ""
+                else if (field.escapeTarget.enabled) field.escapeTarget.forceActiveFocus(Qt.ShortcutFocusReason)
+                else focus = false
+            } else if (text === "" && Theme.editorOptIn) event.accepted = false
             else { text = ""; focus = false }
         }
         Text {

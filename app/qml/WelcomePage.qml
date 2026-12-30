@@ -68,6 +68,7 @@ FocusScope {
     }
     function reviewOptions() { flick.contentY = flick.atYEnd ? 0 : Math.max(0, flick.contentHeight - flick.height) }
     readonly property bool audioInView: flick.atYEnd
+    readonly property bool reviewAvailable: step === "record" && flick.contentHeight > flick.height + 8
     function back() { if (at > 0) { at -= 1; flick.contentY = 0 } }
 
     function lengthWords(seconds) {
@@ -375,7 +376,7 @@ FocusScope {
                     Accessible.name: text
                 }
                 Btn {
-                    visible: page.step === "record" && flick.contentHeight > flick.height + 8
+                    visible: page.reviewAvailable
                     anchors.verticalCenter: parent.verticalCenter
                     text: flick.atYEnd ? "Review capture" : "Review audio"
                     onClicked: page.reviewOptions()

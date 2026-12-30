@@ -627,14 +627,18 @@ Window {
                 // Probing Windows capture devices can outlast the initial timer.
                 // Wait for the same decision and layout the user sees, including
                 // the six-second fallback when hardware does not answer.
-                if (page.step === "checking" && selfTest.waiting < 40) {
+                // On Windows the probe can finish in the timer's frame.
+                // The record step is then visible before the column has
+                // laid out its rows. Wait for the compact review control.
+                if ((page.step === "checking" || (page.step === "record" && !page.reviewAvailable))
+                        && selfTest.waiting < 40) {
                     selfTest.waiting++
                     selfTest.restart()
                     return
                 }
                 console.log("selftest: welcome step", page.step, "needs consent", page.needsConsent,
                             "audio visible", page.audioInView, "waits", selfTest.waiting)
-                if (page.step !== "record" || !page.needsConsent || page.audioInView) {
+                if (page.step !== "record" || !page.needsConsent || !page.reviewAvailable || page.audioInView) {
                     console.error("selftest: expected compact recording consent"); Qt.exit(1); return
                 }
                 page.reviewOptions()

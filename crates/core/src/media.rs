@@ -212,7 +212,7 @@ fn media_key<'a>(kind: &str, name: &'a str) -> Option<&'a str> {
     }
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let ours = match kind {
-        "thumbs" => matches!(tail, ".jpg" | "-v2.jpg"),
+        "thumbs" => matches!(tail, ".jpg" | "-v2.jpg" | "-still-v1.jpg"),
         "strips" => tail == "-card-v1-640-4x3.jpg"
             || tail.strip_prefix("-v2-").or_else(|| tail.strip_prefix('-'))
                 .and_then(|s| s.strip_suffix(".jpg")).is_some_and(numeric),
@@ -341,6 +341,10 @@ impl Cache {
         self.dir.join("thumbs").join(format!("{}-v2.jpg", cache_key(file)))
     }
 
+    pub fn still_path(&self, file: &Path) -> PathBuf {
+        self.dir.join("thumbs").join(format!("{}-still-v1.jpg", cache_key(file)))
+    }
+
     pub fn filmstrip_path(&self, file: &Path, count: u32) -> PathBuf {
         self.dir.join("strips").join(format!("{}-v2-{count}.jpg", cache_key(file)))
     }
@@ -386,20 +390,30 @@ impl Cache {
     /// Avoid picking a fade to black as the card picture. Bound decoding
     /// before the filter so even long dark clips only need two brief seeks.
     pub fn thumbnail(&self, file: &Path, seconds: f64) -> Result<PathBuf, MediaError> {
-        let out = self.thumbnail_path(file);
+        self.picture(file, seconds, 640, self.thumbnail_path(file))
+    }
+
+    /// The thumbnail's moment, large enough to fill the top of the library.
+    pub fn still(&self, file: &Path, seconds: f64) -> Result<PathBuf, MediaError> {
+        self.picture(file, seconds, 1920, self.still_path(file))
+    }
+
+    fn picture(&self, file: &Path, seconds: f64, width: u32, out: PathBuf) -> Result<PathBuf, MediaError> {
         if !out.is_file() {
             let at = format!("{:.3}", seconds.max(0.0) / 3.0);
-            let filter = "scale=640:-2:flags=bilinear,blackframe=amount=0:threshold=32,metadata=mode=select:key=lavfi.blackframe.pblack:value=96:function=less";
+            let filter = format!(
+                "scale={width}:-2:flags=bilinear,blackframe=amount=0:threshold=32,metadata=mode=select:key=lavfi.blackframe.pblack:value=96:function=less"
+            );
             let first = ffmpeg(
                 &["-ss", &at, "-t", "0.12"],
                 file,
-                &["-frames:v", "1", "-vf", filter, "-q:v", "4", "-f", "mjpeg"],
+                &["-frames:v", "1", "-vf", &filter, "-q:v", "4", "-f", "mjpeg"],
                 &out,
             );
             match first {
                 Ok(()) => {}
                 // Empty output or a build without these optional filters.
-                Err(MediaError::Failed(_)) => thumbnail(file, seconds * 2.0 / 3.0, 640, &out)?,
+                Err(MediaError::Failed(_)) => thumbnail(file, seconds * 2.0 / 3.0, width, &out)?,
                 Err(error) => return Err(error),
             }
             self.finish_preview(file, &out)?;
@@ -571,6 +585,7 @@ mod tests {
         let remove = [
             cache.thumbnail_path(&clip), cache.card_preview_path(&clip),
             cache.dir.join("thumbs").join(format!("{key}.jpg")),
+            cache.dir.join("thumbs").join(format!("{key}-still-v1.jpg")),
             cache.dir.join("strips").join(format!("{key}-12.jpg")),
             cache.filmstrip_path(&clip, 16), cache.waveform_path(&key, 1, 8000),
         ];
@@ -585,7 +600,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "abc").unwrap();
         }
-        assert_eq!(cache.preview_bytes().unwrap(), 21);
+        assert_eq!(cache.preview_bytes().unwrap(), 24);
         std::fs::remove_file(clip).unwrap();
         cache.forget_previews(&[key].into()).unwrap();
         assert!(remove.iter().all(|p| !p.exists()));

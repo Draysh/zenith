@@ -27,7 +27,7 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     env:
       # What goes into the setup program from elsewhere is named exactly
       # and checked against its SHA-256 before it is used: the same files
@@ -109,11 +109,11 @@ jobs:
       - name: Download the previous installer for the upgrade check
         shell: pwsh
         run: |
-          $uri = 'https://github.com/Draysh/zenith-releases/releases/download/v0.12.2/Zenith-0.12.2-windows-x86_64-setup.exe'
+          $uri = 'https://github.com/Draysh/zenith-releases/releases/download/v0.13.0/Zenith-0.13.0-windows-x86_64-setup.exe'
           Invoke-WebRequest -Uri $uri -OutFile "$env:RUNNER_TEMP/previous.exe"
       - name: Install, upgrade and save synthetic clips on the disposable runner
         shell: pwsh
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: .\dist\windows\smoke.ps1 -DisposableVM -Previous "$env:RUNNER_TEMP/previous.exe"
       - name: Exercise installed Forma settings, consent, editing and export
         shell: pwsh
@@ -123,6 +123,14 @@ jobs:
         shell: pwsh
         timeout-minutes: 8
         run: .\tests\windows-forma.ps1 -AppDir "$env:LOCALAPPDATA\Programs\Zenith" -WorkDir "$env:RUNNER_TEMP" -Moonrise
+      # Everything above records a made-up picture. This is the real screen,
+      # a program in the game's place, and the real clip key.
+      - name: Record a stand-in game from the real screen with the clip key
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          python tests/windows-desktop.py "$env:LOCALAPPDATA\Programs\Zenith" "$env:FFMPEG_DIR\bin" "$env:RUNNER_TEMP\desktop"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify normal uninstall on the disposable runner
         shell: pwsh
         timeout-minutes: 5

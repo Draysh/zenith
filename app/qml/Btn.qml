@@ -76,7 +76,7 @@ KeyButton {
                 anchors.right: arrow.left; anchors.rightMargin: 4
                 anchors.verticalCenter: parent.verticalCenter
                 text: button.text
-                font.family: Theme.editorial; font.pixelSize: 24; font.italic: true
+                font.family: Theme.family; font.pixelSize: 18; font.weight: Font.DemiBold
                 minimumPixelSize: 14; fontSizeMode: Text.HorizontalFit; elide: Text.ElideRight
                 color: Theme.bg
             }

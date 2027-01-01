@@ -48,11 +48,26 @@ jobs:
           sh tests/ui.sh target/debug/zenith-clips --forma-editor
           sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still
           sh tests/ui.sh target/debug/zenith-clips --moonrise
+          sh tests/first-format.sh target/debug/zenith-clips
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
         env:
           # A green run means the tests that need ffmpeg ran.
           ZENITH_REQUIRE_FFMPEG: "1"
+      - name: An update from the published version keeps clips, edits and settings
+        env:
+          OLD_SHA256: "b70c50ea58d5022f58645ee685deae5646979631d26f9b471767a9487c6ab541"
+        run: |
+          mkdir previous
+          curl -fsSL -o previous/old.tar.gz https://github.com/Draysh/zenith-releases/releases/download/v0.13.0/zenith-0.13.0-linux-x86_64.tar.gz
+          echo "$OLD_SHA256  previous/old.tar.gz" | sha256sum -c
+          tar -xzf previous/old.tar.gz -C previous
+          old=$(find "$PWD/previous" -name zenithd -type f | head -1)
+          ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i sine=440 -t 4 -c:v libx264 -preset ultrafast -c:a aac previous/sample.mp4
+          export FAKE_GSR_SAMPLE="$PWD/previous/sample.mp4"
+          cargo build --locked -p zenith-daemon
+          python tests/upgrade.py seed "$old" previous/run
+          python tests/upgrade.py check target/debug/zenithd previous/run "$old"
       - name: Verify the release package and source bundle
         if: github.event_name != 'pull_request'
         run: |

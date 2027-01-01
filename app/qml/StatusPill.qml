@@ -49,7 +49,8 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             color: pill.capturing ? ((pill.status.fallback || pill.status.audioWarning) ? Theme.warn : Theme.record) : !pill.status.running || pill.status.state === "failed" || pill.status.state === "unavailable" ? Theme.warn : Theme.textFaint
             SequentialAnimation on opacity {
-                running: pill.capturing && !Theme.still
+                // Beside a game the window is drawn only when something changes.
+                running: pill.capturing && !Theme.still && (!Theme.moonrise || pill.Window.active)
                 loops: Animation.Infinite
                 alwaysRunToEnd: true
                 NumberAnimation { to: 0.35; duration: 900; easing.type: Easing.InOutSine }

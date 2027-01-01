@@ -910,6 +910,8 @@ FocusScope {
             mixing: page.mixing
             position: page.previewing ? page.outputTime(player.position) : player.position
             duration: page.previewing ? page.edit.kept : page.edit.duration
+            kept: page.edit.changed && Math.abs(page.edit.kept - page.edit.duration) > 0.05
+                ? Theme.duration(page.edit.kept) + " of " + Theme.duration(page.edit.duration) + " kept" : ""
             onMixer: page.mix()
         }
         // Three groups: the time, the player's buttons, the editing. As

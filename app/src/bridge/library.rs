@@ -80,6 +80,14 @@ pub mod ffi {
         /// The games that have clips, as a JSON array.
         #[qinvokable]
         fn shelves(self: &Library) -> QString;
+        /// The box picture of a game, or "" where there is none.
+        #[qinvokable]
+        fn cover_of(self: &Library, game: &QString) -> QString;
+        /// The latest play sessions as a JSON array, the newest first:
+        /// `{ game, started, ended, span, clips }`, with a session's clips
+        /// in the order they happened.
+        #[qinvokable]
+        fn sessions(self: &Library) -> QString;
         /// The tags in use and how many clips have each, as a JSON array.
         #[qinvokable]
         fn tags(self: &Library) -> QString;
@@ -468,6 +476,30 @@ impl ffi::Library {
         let out: Vec<Value> = shelves
             .iter()
             .map(|s| json!({ "game": s.game, "clips": s.clips, "latest": s.latest, "cover": self.cover(&s.game) }))
+            .collect();
+        QString::from(&Value::Array(out).to_string())
+    }
+
+    fn cover_of(&self, game: &QString) -> QString {
+        QString::from(&json!(self.cover(&game.to_string())).as_str().unwrap_or_default().to_string())
+    }
+
+    fn sessions(&self) -> QString {
+        // Enough to look back on. Older clips are in the library itself.
+        const LATEST: usize = 24;
+        let clips = self.db().and_then(|db| db.list(&Filter::default()).ok()).unwrap_or_default();
+        let out: Vec<Value> = lib::sessions(clips)
+            .iter()
+            .take(LATEST)
+            .map(|s| {
+                json!({
+                    "game": s.game,
+                    "started": s.clips.first().map_or(0, |c| c.saved_at),
+                    "ended": s.ended(),
+                    "span": s.span(),
+                    "clips": s.clips.iter().map(clip_json).collect::<Vec<_>>(),
+                })
+            })
             .collect();
         QString::from(&Value::Array(out).to_string())
     }

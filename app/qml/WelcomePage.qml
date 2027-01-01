@@ -43,6 +43,17 @@ FocusScope {
         target: Settings
         function onMachineReady() { page.machine = JSON.parse(Settings.machine()) }
     }
+    // Someone new starts on the format that is best for this computer. One
+    // who has settings already keeps the format they have.
+    readonly property bool untouched: Settings.untouched()
+    property bool formatGiven: false
+    function giveFormat() {
+        if (!untouched || formatGiven || !machine.known || !machine.recorder) { return }
+        formatGiven = true
+        if (machine.best !== cfg.capture.codec) { set("capture", "codec", machine.best) }
+    }
+    onMachineChanged: giveFormat()
+    Component.onCompleted: giveFormat()
     readonly property var estimate: { machine; return JSON.parse(Settings.estimate(JSON.stringify(cfg))) }
 
     // The steps there are: the first only while something is wrong. It is
@@ -100,6 +111,28 @@ FocusScope {
 
     Rectangle { anchors.fill: parent; color: Theme.bg; visible: !Theme.liquid }
     Frit { visible: !Theme.liquid; anchors.top: parent.top; anchors.right: parent.right; width: 520; height: 240 }
+    // The cover, behind the steps: it rises once, as the page opens.
+    Item {
+        visible: Theme.moonrise
+        anchors.fill: parent
+        MoonriseArt {
+            id: moon
+            kind: "moon"
+            width: Math.min(parent.height * 0.92, parent.width * 0.7)
+            height: width
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: (page.contained ? body.y - 28 : 0) - height * 0.5
+            property real rise: Theme.quiet ? 0 : 60
+            opacity: status === Image.Ready ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: Theme.quiet ? 0 : 700; easing.type: Easing.OutCubic } }
+            onStatusChanged: if (status === Image.Ready && rise > 0) { up.start() }
+            transform: Translate { y: moon.rise }
+            NumberAnimation { id: up; target: moon; property: "rise"; to: 0; duration: 1100; easing.type: Easing.OutQuint }
+        }
+        MoonriseArt { kind: "satin"; anchors.fill: parent }
+        // In a small window the words stand on the picture itself.
+        Rectangle { anchors.fill: parent; visible: !page.contained; color: Theme.bg; opacity: 0.78 }
+    }
     // On a tall display the actions stay with their step. On a shorter
     // screen only the choices scroll, leaving consent and review in reach.
     readonly property bool contained: Theme.liquid && body.implicitHeight + footer.height + 96 <= height
@@ -303,6 +336,7 @@ FocusScope {
                     label: "Clip length"
                     note: "How far back a clip reaches. Kept while capturing: about "
                         + Theme.size((page.estimate.megabytes || 0) * 1024 * 1024) + "."
+                        + (page.formatGiven && page.cfg.capture.codec === "av1" ? "\nRecords in AV1, the best format for this PC. Some older programs cannot open it. Exported clips play everywhere." : "")
                     Segmented {
                         shell: Theme.liquid
                         width: Theme.liquid ? options.length * 78 : implicitWidth

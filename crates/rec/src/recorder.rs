@@ -1,4 +1,4 @@
-//! The recording: ffmpeg kept running and fed, its ring kept to size, and
+//! The recording: ffmpeg kept running and fed, its pieces kept in memory, and
 //! the words on stdin carried out. `save` joins the newest pieces into a
 //! clip and prints its path, or `save-failed: ` and why there is no clip;
 //! `stop`, or stdin ending because the daemon is gone, ends the recording.
@@ -7,7 +7,7 @@
 //! screen: then that window alone is, for as long as it is there. Started
 //! because a game was (`-wait-for-game`), nothing is recorded until that
 //! window first appears: the desktop while a game starts up is no clip. Each
-//! change is a new ffmpeg writing on into the same ring, in the same
+//! change is a new ffmpeg adding to the same ring, in the same
 //! encoding and size, so a clip that spans one still joins. When the size
 //! or the encoder has to change (the monitor was given another mode), the
 //! ring starts over: a clip never joins pieces of two kinds.
@@ -19,7 +19,8 @@ use crate::game_window::{self, Rules, Window};
 use crate::mixer::{self, Sink};
 use crate::monitors::Monitor;
 use crate::sys::ChildLeash;
-use crate::{monitors, note, ring, sys};
+use crate::ring::{self, Feed, Piece, Ring};
+use crate::{monitors, note, sys};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -64,26 +65,12 @@ const BETTER_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Each try is made twice as long after the last, up to this: a way that
 /// only seems to work again costs a moment of the buffer every time.
 const BETTER_AT_MOST: Duration = Duration::from_secs(3600);
-/// How often the room left on the ring's disk is looked at.
-const DISK_EVERY: Duration = Duration::from_secs(5);
 /// What a track of sound comes to in the pieces, in kbit/s.
 const SOUND_KBPS: u64 = 192;
-/// The most the ring may come to. More than this was not meant: a day of
-/// buffer asked for by mistake would otherwise fill the disk before
-/// anything said so.
-pub const MAX_RING_BYTES: u64 = 32 << 30;
-/// What has to be left on the ring's disk beside a full ring for the
-/// recording to begin.
-pub const ROOM_TO_SPARE: u64 = 256 << 20;
-/// With less than this left on the ring's disk, the recording ends: the
-/// next pieces would not fit, and ffmpeg would only be started over and
-/// over.
-pub const LEAST_ROOM: u64 = 64 << 20;
-/// How every reason for ending that is about the disk begins: the daemon
-/// can tell it from any other by this, and by the exit code.
+/// The least memory the ring may use, however little is free.
+const LEAST_MEMORY: u64 = 128 << 20;
+/// How the reason begins when a clip does not fit on a disk.
 pub const NO_ROOM: &str = "no room on the disk";
-/// The exit code of a recording that ended for want of room on the disk.
-pub const NO_ROOM_CODE: u8 = 3;
 /// How the line on stdout begins that says a clip could not be saved, in
 /// place of the clip's path: the reason follows it.
 pub const SAVE_FAILED: &str = "save-failed: ";
@@ -143,7 +130,7 @@ pub fn stale_partials(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// What the ring comes to on disk when it is full, in bytes: the picture
+/// What the ring comes to in memory when it is full, in bytes: the picture
 /// and each track of sound for the buffer and the pieces kept beyond it,
 /// and a fifth more for what the container adds and the encoder overshoots.
 pub fn ring_bytes(bitrate_kbps: u32, tracks: usize, buffer_secs: u32) -> u64 {
@@ -155,39 +142,11 @@ fn megabytes(bytes: u64) -> u64 {
     bytes / 1_000_000
 }
 
-/// Whether a ring of `ring` bytes may be begun with `free` bytes left on
-/// its disk (`None`: it cannot be told), and if not, why.
-pub fn room_to_begin(ring: u64, free: Option<u64>) -> Result<(), String> {
-    if ring > MAX_RING_BYTES {
-        return Err(format!("{NO_ROOM} for a buffer this long: it would come to {} MB, and {} MB is the most one may", megabytes(ring), megabytes(MAX_RING_BYTES)));
-    }
-    match free {
-        Some(free) if free < ring + ROOM_TO_SPARE => {
-            Err(format!("{NO_ROOM} for the replay buffer: it needs about {} MB and {} MB are free", megabytes(ring + ROOM_TO_SPARE), megabytes(free)))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Whether a recording may go on with `free` bytes left on its ring's disk.
-pub fn room_to_go_on(free: Option<u64>) -> Result<(), String> {
-    match free {
-        Some(free) if free < LEAST_ROOM => Err(format!("{NO_ROOM} the replay buffer is on: {} MB are left", megabytes(free))),
-        _ => Ok(()),
-    }
-}
-
-/// Keep the rolling window and, during a save, the exact pieces referenced
-/// by the join list. The latter must outlive even a very slow reader.
-fn maintain_ring(dir: &Path, container: ring::Container, buffer_secs: u32, pinned: &[u64], free: Option<u64>) -> Result<Vec<u64>, String> {
-    let indices = ring::indices(dir);
-    for index in ring::expired(&indices, buffer_secs) {
-        if pinned.binary_search(index).is_err() {
-            let _ = std::fs::remove_file(dir.join(ring::piece_name(*index, container)));
-        }
-    }
-    room_to_go_on(free)?;
-    Ok(indices)
+/// How much memory the ring may use with `free` bytes of it free: half. A
+/// buffer that needs more is shorter than was asked for. The game would
+/// stutter otherwise, with its own memory put on the disk to make room.
+pub fn memory_for_ring(free: u64) -> u64 {
+    (free / 2).max(LEAST_MEMORY)
 }
 
 /// Whether a clip of `bytes` fits where `free` bytes are left.
@@ -290,23 +249,16 @@ fn choose_video(ffmpeg: &Path, has: &Abilities, options: &Options) -> Result<Cho
         ));
     }
     let scale = options.size.filter(|size| *size != monitor.size);
-    let mut codecs = vec![options.codec];
-    if options.codec != Codec::H264 {
-        codecs.push(Codec::H264);
-    }
-    for codec in codecs {
-        for (grab, frames, encoder) in ffmpeg::candidates(&grabs, codec, scale, has) {
-            let video = Video { grab, frames, encoder, fps: options.fps, cursor: options.cursor, scale, bitrate_kbps: options.bitrate_kbps };
-            let began = Instant::now();
-            match ffmpeg::run_quietly(ffmpeg, &ffmpeg::probe_args(&video), ffmpeg::PROBE_LIMIT) {
-                Ok(()) => {
-                    note!("{} works ({} ms)", video.describe(), began.elapsed().as_millis());
-                    return Ok(Chosen { video, canvas: scale.unwrap_or(monitor.size), monitor: monitor.name.clone() });
-                }
-                Err(err) => note!("{} does not work here: {err}", video.describe()),
+    for (grab, frames, encoder) in ffmpeg::ways(&grabs, options.codec, scale, has) {
+        let video = Video { grab, frames, encoder, fps: options.fps, cursor: options.cursor, scale, bitrate_kbps: options.bitrate_kbps };
+        let began = Instant::now();
+        match ffmpeg::run_quietly(ffmpeg, &ffmpeg::probe_args(&video), ffmpeg::PROBE_LIMIT) {
+            Ok(()) => {
+                note!("{} works ({} ms)", video.describe(), began.elapsed().as_millis());
+                return Ok(Chosen { video, canvas: scale.unwrap_or(monitor.size), monitor: monitor.name.clone() });
             }
+            Err(err) => note!("{} does not work here: {err}", video.describe()),
         }
-        note!("nothing here records {} as {}", monitor.name, codec.as_str());
     }
     Err(format!("no way of capturing and encoding {} works on this machine", monitor.name))
 }
@@ -317,6 +269,8 @@ struct Running {
     // piece from this process before the daemon advertises its new target.
     unconfirmed_from: Option<u64>,
     child: Child,
+    /// Reads what it sends into the ring.
+    pieces: Option<std::thread::JoinHandle<()>>,
     started: Instant,
     /// The last lines it wrote, for when it ends.
     tail: Arc<Mutex<VecDeque<String>>>,
@@ -461,8 +415,6 @@ struct Recorder {
     better_at: Option<Instant>,
     /// How long after this try the next one is made.
     better_wait: Duration,
-    /// When the room left on the ring's disk was last looked at.
-    disk_looked: Instant,
     /// `None` when a game's window cannot be told or recorded here.
     follow: Option<Follow>,
     /// The game's window being recorded.
@@ -475,7 +427,9 @@ struct Recorder {
     chosen_again: bool,
     options: Options,
     out_dir: PathBuf,
-    ring: PathBuf,
+    ring: Arc<Ring>,
+    /// Where the pieces of a clip are written down while it is joined.
+    join_dir: PathBuf,
     sink: Arc<Mutex<Sink>>,
     leash: &'static ChildLeash,
     audio_offset_ms: i64,
@@ -509,7 +463,7 @@ impl Recorder {
                 self.canvas.1,
                 self.screen.encoder.name
             );
-            ring::clear(&self.ring);
+            self.ring.clear();
             if let Some(follow) = self.follow.as_mut() {
                 follow.frames = None;
             }
@@ -608,14 +562,14 @@ impl Recorder {
     fn start(&mut self) -> Result<(), String> {
         note!("buffer-state starting");
         self.look_at_the_monitor()?;
-        let first = ring::next_start(&ring::indices(&self.ring));
-        let args = ffmpeg::record_args(&self.video, self.tracks(), &self.ring, first, self.audio_offset_ms);
+        let first = self.ring.next();
+        let args = ffmpeg::record_args(&self.video, self.tracks(), self.audio_offset_ms);
         note!("starting: {}", ffmpeg::shown(&self.ffmpeg, &args));
         let stdin = if self.tracks() > 0 { Stdio::piped() } else { Stdio::null() };
         let mut child = ffmpeg::recording_command(&self.ffmpeg)
             .args(&args)
             .stdin(stdin)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("ffmpeg ({}) could not be started: {err}", self.ffmpeg.display()))?;
@@ -624,12 +578,13 @@ impl Recorder {
         if let Some(stderr) = child.stderr.take() {
             follow(stderr, tail.clone());
         }
+        let pieces = child.stdout.take().map(|stdout| keep(stdout, self.ring.feed(self.video.container())));
         if let (Some(pipe), Ok(mut sink)) = (child.stdin.take(), self.sink.lock()) {
             sink.connect(pipe);
         }
         note!("ffmpeg is process {}, writing pieces from number {first}", child.id());
         say_way(&self.video, self.options.buffer_secs);
-        self.running = Some(Running { unconfirmed_from: Some(first), child, started: Instant::now(), tail });
+        self.running = Some(Running { unconfirmed_from: Some(first), child, pieces, started: Instant::now(), tail });
         self.progressed = Instant::now();
         Ok(())
     }
@@ -711,7 +666,7 @@ impl Recorder {
         self.record(video, wanted);
     }
 
-    /// Change what is recorded: a new ffmpeg, writing on into the ring.
+    /// Change what is recorded: a new ffmpeg, adding to the same ring.
     fn record(&mut self, video: Video, target: Option<Window>) {
         self.kill();
         self.video = video;
@@ -727,6 +682,10 @@ impl Recorder {
             note!("buffer-state starting");
             let _ = running.child.kill();
             let _ = running.child.wait();
+            // All it sent is in the ring before another adds to it.
+            if let Some(pieces) = running.pieces.take() {
+                let _ = pieces.join();
+            }
         }
         // Only now: the mixer may be inside a write that the kill ends.
         if let Ok(mut sink) = self.sink.lock() {
@@ -737,13 +696,7 @@ impl Recorder {
     /// Notice ffmpeg having ended or got stuck, and start it again when it
     /// is time. `Err` when it will not stay up.
     fn look_after_ffmpeg(&mut self) -> Result<(), String> {
-        let free = if self.disk_looked.elapsed() >= DISK_EVERY {
-            self.disk_looked = Instant::now();
-            sys::free_bytes(&self.ring)
-        } else {
-            None
-        };
-        let indices = maintain_ring(&self.ring, self.video.container(), self.options.buffer_secs, &[], free)?;
+        let indices = self.ring.indices();
         if indices.last().copied() != self.newest {
             self.newest = indices.last().copied();
             self.progressed = Instant::now();
@@ -762,7 +715,7 @@ impl Recorder {
         if let Some(first) = running.unconfirmed_from
             && let [.., completed, _open] = indices.as_slice()
             && *completed >= first
-            && std::fs::metadata(self.ring.join(ring::piece_name(*completed, self.video.container()))).is_ok_and(|m| m.len() > 0)
+            && !self.ring.pieces(&[*completed]).is_empty()
         {
             running.unconfirmed_from = None;
             note!("buffer-state ready");
@@ -828,20 +781,20 @@ impl Recorder {
 
     /// The pieces of a clip saved now: wait for the piece being written to
     /// be finished, so the clip reaches up to this moment.
-    fn pieces_for_clip(&mut self, stop: &AtomicBool) -> Vec<u64> {
-        let open = ring::indices(&self.ring).last().copied();
+    fn pieces_for_clip(&mut self, stop: &AtomicBool) -> Vec<Piece> {
+        let open = self.ring.indices().last().copied();
         let began = Instant::now();
         let alive = |r: &mut Recorder| r.running.as_mut().is_some_and(|run| matches!(run.child.try_wait(), Ok(None)));
         // The piece is finished when ffmpeg has begun the next one. A dead
         // ffmpeg begins nothing: what it left is all there will be.
-        while alive(self) && began.elapsed() < PIECE_WAIT && ring::indices(&self.ring).last().copied() == open {
+        while alive(self) && began.elapsed() < PIECE_WAIT && self.ring.indices().last().copied() == open {
             if stop.load(Ordering::Relaxed) {
                 self.kill();
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        let indices = ring::indices(&self.ring);
+        let indices = self.ring.indices();
         let Some(mut last) = indices.last().copied() else { return Vec::new() };
         if alive(self)
             && Some(last) != open
@@ -850,25 +803,33 @@ impl Recorder {
             // The one that was being written when the save was asked for.
             last = open;
         }
-        let container = self.video.container();
-        let filled = |index: &u64| std::fs::metadata(self.ring.join(ring::piece_name(*index, container))).is_ok_and(|m| m.len() > 0);
-        ring::covering(&indices, last, self.options.buffer_secs).iter().copied().filter(filled).collect()
+        self.ring.pieces(ring::covering(&indices, last, self.options.buffer_secs))
     }
 
     /// Write the buffer out as one MP4 and give its path.
-    fn save(&mut self, stop: &AtomicBool, gave_up: &mut Option<String>) -> Result<PathBuf, String> {
+    fn save(&mut self, stop: &AtomicBool) -> Result<PathBuf, String> {
         let began = Instant::now();
         let pieces = self.pieces_for_clip(stop);
-        let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+        let (Some(first), Some(last)) = (pieces.first().map(|p| p.index), pieces.last().map(|p| p.index)) else {
             return Err("nothing has been recorded yet".into());
         };
         let waited = began.elapsed();
         std::fs::create_dir_all(&self.out_dir).map_err(|err| format!("{} could not be made: {err}", self.out_dir.display()))?;
         let container = self.video.container();
-        let size: u64 = pieces.iter().map(|index| std::fs::metadata(self.ring.join(ring::piece_name(*index, container))).map_or(0, |m| m.len())).sum();
-        room_for_clip(size, sys::free_bytes(&self.out_dir))?;
-        let list = self.ring.join(ring::LIST_NAME);
-        std::fs::write(&list, ring::concat_list(&pieces, container)).map_err(|err| format!("the list of pieces could not be written: {err}"))?;
+        let (count, size) = (pieces.len(), pieces.iter().map(|piece| piece.bytes.len() as u64).sum::<u64>());
+        // Both the pieces and the clip, where they go on one disk.
+        let one_disk = self.out_dir.components().next() == self.join_dir.components().next();
+        room_for_clip(if one_disk { size * 2 } else { size }, sys::free_bytes(&self.out_dir))?;
+        if !one_disk {
+            room_for_clip(size, sys::free_bytes(&self.join_dir))?;
+        }
+        if let Err(err) = ring::write_down(&pieces, &self.join_dir, container) {
+            self.clear_join();
+            return Err(format!("the pieces could not be written to {}: {err}", self.join_dir.display()));
+        }
+        // On the disk now: the ring goes on with the memory they took.
+        drop(pieces);
+        let list = self.join_dir.join(ring::LIST_NAME);
         let name = clip_name(chrono::Local::now().naive_local(), |name| self.out_dir.join(name).exists());
         let out = self.out_dir.join(&name);
         // Written under another name and renamed: nobody sees half a clip.
@@ -877,23 +838,12 @@ impl Recorder {
         // The capture and join are distinct processes. Off may arrive
         // while the join runs for minutes. Retire only the capture now.
         let args = ffmpeg::join_args(&list, &partial, self.video.encoder.codec);
-        let mut next_check = Instant::now();
         let joined = ffmpeg::run_while(&self.ffmpeg.clone(), &args, ffmpeg::join_limit(size), || {
-            if self.running.is_none() { return; }
-            if stop.load(Ordering::Relaxed) {
+            if self.running.is_some() && stop.load(Ordering::Relaxed) {
                 self.kill();
-            } else if Instant::now() >= next_check {
-                next_check = Instant::now() + LOOK_EVERY;
-                let free = sys::free_bytes(&self.ring);
-                if let Err(why) = maintain_ring(&self.ring, container, self.options.buffer_secs, &pieces, free) {
-                    // Stop producing new segments now, but let the join
-                    // return its result before reporting the full disk.
-                    self.kill();
-                    *gave_up = Some(why);
-                }
             }
         });
-        let _ = std::fs::remove_file(&list);
+        self.clear_join();
         if let Err(err) = joined {
             let _ = std::fs::remove_file(&partial);
             return Err(format!("the pieces could not be joined: {err}"));
@@ -903,14 +853,36 @@ impl Recorder {
         note!(
             "saved {}: pieces {first}..={last} ({} of them, about {} s), {:.1} MB, in {} ms ({} ms waiting for the last piece)",
             out.display(),
-            pieces.len(),
-            pieces.len() as u32 * ring::PIECE_SECS,
+            count,
+            count as u32 * ring::PIECE_SECS,
             bytes as f64 / 1e6,
             began.elapsed().as_millis(),
             waited.as_millis()
         );
         Ok(out)
     }
+
+    fn clear_join(&self) {
+        ring::clear(&self.join_dir);
+        let _ = std::fs::remove_dir(&self.join_dir);
+    }
+}
+
+/// Read what ffmpeg sends into the ring until it ends, in a thread that a
+/// busy game does not hold up: ffmpeg waits for it.
+fn keep(mut from: impl std::io::Read + Send + 'static, mut feed: Feed) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        sys::prefer_this_thread();
+        let mut bytes = vec![0; 256 << 10];
+        loop {
+            match from.read(&mut bytes) {
+                Ok(0) => return,
+                Ok(count) => feed.take(&bytes[..count]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    })
 }
 
 /// Send each word on stdin down `words`; the end of stdin is a `Stop`.
@@ -937,11 +909,10 @@ fn listen(words: mpsc::Sender<Word>, stop: Arc<AtomicBool>) {
 }
 
 /// End for `what`. It is said again as the very last line: the last
-/// thing a recorder said is what the daemon shows for why it ended. For
-/// want of room on the disk it ends with a code of its own.
+/// thing a recorder said is what the daemon shows for why it ended.
 fn failed(what: &str) -> ExitCode {
     note!("giving up: {what}");
-    if what.starts_with(NO_ROOM) { ExitCode::from(NO_ROOM_CODE) } else { ExitCode::FAILURE }
+    ExitCode::FAILURE
 }
 
 /// Record until told to stop.
@@ -952,12 +923,7 @@ pub fn run(options: Options) -> ExitCode {
     if options.hdr_asked {
         note!("HDR or 10 bits were asked for and are not recorded: the clips are plain 8-bit {}", options.codec.as_str());
     }
-    let ring_dir = sys::ring_dir();
-    // Before anything is started: a ring that cannot fit is not begun.
-    let ring_size = ring_bytes(options.bitrate_kbps, options.audio.len(), options.buffer_secs);
-    if let Err(err) = room_to_begin(ring_size, sys::free_bytes(&ring_dir)) {
-        return failed(&format!("{err} (the buffer is kept in {})", ring_dir.display()));
-    }
+    let join_dir = sys::ring_dir();
     let ffmpeg = ffmpeg::locate();
     let has = ffmpeg::abilities(&ffmpeg);
     if has.version.is_empty() {
@@ -985,18 +951,20 @@ pub fn run(options: Options) -> ExitCode {
             None
         }
     };
-    if let Err(err) = std::fs::create_dir_all(&ring_dir) {
-        return failed(&format!("the ring directory {} could not be made: {err}", ring_dir.display()));
-    }
-    ring::clear(&ring_dir);
     if cfg!(windows) {
         // What a recorder that was ended without a word left behind.
-        for left in ring::forgotten(&crate::sys::rings_dir(), &ring_dir, std::time::SystemTime::now()) {
-            note!("clearing away a ring left behind: {}", left.display());
+        for left in ring::forgotten(&crate::sys::rings_dir(), &join_dir, std::time::SystemTime::now()) {
+            note!("clearing away pieces left behind: {}", left.display());
             let _ = std::fs::remove_dir_all(left);
         }
     }
-    note!("ring in {}, about {} MB when it is full", ring_dir.display(), megabytes(ring_size));
+    let wanted = ring_bytes(options.bitrate_kbps, options.audio.len(), options.buffer_secs);
+    let free = sys::free_memory();
+    let most = memory_for_ring(free);
+    note!("the buffer is kept in memory, about {} MB when it is full; clips are joined in {}", megabytes(wanted), join_dir.display());
+    if wanted > most {
+        note!("only {} MB of memory are free: the buffer may use {} MB, and reaches back less far than was asked for", megabytes(free), megabytes(most));
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let sink = Arc::new(Mutex::new(Sink::for_tracks(options.audio.len())));
@@ -1024,16 +992,16 @@ pub fn run(options: Options) -> ExitCode {
         monitor,
         better_at: None,
         better_wait: BETTER_AFTER,
-        disk_looked: Instant::now(),
         // Only where a game's window can be told at all.
         waiting: (options.wait_for_game && follow.is_some()).then(Instant::now),
         follow,
         target: None,
         has,
         chosen_again: false,
+        ring: Ring::new(options.buffer_secs, most),
+        join_dir,
         options,
         out_dir,
-        ring: ring_dir.clone(),
         sink,
         leash: crate::sys::leash(),
         audio_offset_ms,
@@ -1062,7 +1030,7 @@ pub fn run(options: Options) -> ExitCode {
                     // The one thing ever written to stdout is the answer to
                     // a `save`: the clip's path, which the daemon reads as
                     // the clip, or why there is none.
-                    let answer = match recorder.save(&stop, &mut gave_up) {
+                    let answer = match recorder.save(&stop) {
                         Ok(path) => path.display().to_string(),
                         Err(err) => {
                             note!("save failed: {err}");
@@ -1072,10 +1040,6 @@ pub fn run(options: Options) -> ExitCode {
                     let mut stdout = std::io::stdout().lock();
                     let _ = writeln!(stdout, "{answer}");
                     let _ = stdout.flush();
-                    if let Some(why) = &gave_up {
-                        code = failed(why);
-                        break;
-                    }
                     if stop.load(Ordering::Relaxed) { break; }
                 }
                 Ok(Word::Stop) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1095,9 +1059,6 @@ pub fn run(options: Options) -> ExitCode {
     for thread in threads {
         let _ = thread.join();
     }
-    ring::clear(&ring_dir);
-    // The directory was made for this run alone.
-    let _ = std::fs::remove_dir(&ring_dir);
     match gave_up {
         // The last line is the one the daemon shows for why it ended.
         Some(why) => note!("stopped: {why}"),
@@ -1157,44 +1118,17 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_is_begun_only_where_it_fits() {
+    fn the_buffer_uses_no_more_than_half_the_memory_that_is_free() {
         // A minute at 20 Mbit/s with three tracks: about 190 MB.
         let ring = ring_bytes(20_000, 3, 60);
         assert!((180_000_000..200_000_000).contains(&ring), "{ring}");
-        assert_eq!(room_to_begin(ring, None), Ok(()), "where it cannot be told, it is tried");
-        assert_eq!(room_to_begin(ring, Some(ring + ROOM_TO_SPARE)), Ok(()));
-        let err = room_to_begin(ring, Some(ring)).unwrap_err();
-        assert!(err.starts_with(NO_ROOM) && err.contains("MB are free"), "{err}");
-        // A day of buffer is more than was meant, however big the disk.
-        let day = ring_bytes(20_000, 3, 86_400);
-        let err = room_to_begin(day, Some(u64::MAX)).unwrap_err();
-        assert!(err.starts_with(NO_ROOM) && err.contains("the most one may"), "{err}");
-        // The longest buffer the app offers, at a bitrate above any it sets.
-        assert_eq!(room_to_begin(ring_bytes(150_000, 3, 600), Some(u64::MAX)), Ok(()));
+        assert!(ring < memory_for_ring(8 << 30));
+        assert_eq!(memory_for_ring(1 << 30), 512 << 20);
+        assert_eq!(memory_for_ring(0), LEAST_MEMORY, "there is always something to clip");
     }
 
     #[test]
-    fn a_join_preserves_its_segments_and_detects_a_full_disk() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path();
-        let container = ring::Container::MpegTs;
-        for i in 0..15 {
-            std::fs::write(dir.join(ring::piece_name(i, container)), b"segment").unwrap();
-        }
-        let err = maintain_ring(dir, container, 2, &[1, 2], Some(LEAST_ROOM - 1)).unwrap_err();
-        assert!(err.starts_with(NO_ROOM));
-        assert_eq!(ring::indices(dir), [1, 2, 10, 11, 12, 13, 14]);
-        maintain_ring(dir, container, 2, &[], Some(LEAST_ROOM)).unwrap();
-        assert_eq!(ring::indices(dir), [10, 11, 12, 13, 14]);
-    }
-
-    #[test]
-    fn a_disk_that_fills_up_ends_the_recording_with_its_own_reason() {
-        assert_eq!(room_to_go_on(None), Ok(()));
-        assert_eq!(room_to_go_on(Some(LEAST_ROOM)), Ok(()));
-        let err = room_to_go_on(Some(LEAST_ROOM - 1)).unwrap_err();
-        assert!(err.starts_with(NO_ROOM), "{err}");
-        // A clip that does not fit where the clips go is that save's failure.
+    fn a_clip_that_does_not_fit_on_its_disk_is_that_saves_failure() {
         assert_eq!(room_for_clip(100 << 20, Some(200 << 20)), Ok(()));
         assert_eq!(room_for_clip(100 << 20, None), Ok(()));
         assert!(room_for_clip(100 << 20, Some(100 << 20)).unwrap_err().starts_with(NO_ROOM));
@@ -1206,7 +1140,7 @@ mod tests {
     }
 
     fn monitor(size: (u32, u32), output_idx: Option<u32>) -> Monitor {
-        Monitor { name: "DISPLAY1".into(), size, origin: (0, 0), primary: true, output_idx, handle: 65537 }
+        Monitor { name: "DISPLAY1".into(), size, origin: (0, 0), primary: true, output_idx, handle: 65537, model: String::new() }
     }
 
     #[test]

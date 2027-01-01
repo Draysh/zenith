@@ -212,6 +212,46 @@ enum Order {
     Stop,
 }
 
+/// The sound cards, as the kernel lists them. `None` where it does not.
+fn sound_cards() -> Option<String> {
+    let list = std::env::var_os("ZENITH_SOUND_CARDS").map_or_else(|| PathBuf::from("/proc/asound/cards"), PathBuf::from);
+    std::fs::read_to_string(list).ok()
+}
+
+/// When to ask the recorder for its sound devices again. Asking starts a
+/// program, which every few seconds of a game costs more than reading the
+/// kernel's list: a card that came or went is asked about at once, and
+/// devices without one (Bluetooth) every `ASK_ANYWAY` looks.
+struct SoundWatch {
+    cards: Option<String>,
+    looks: u32,
+    /// Looks left at which to ask: a card is there before its devices are.
+    soon: u32,
+}
+
+impl SoundWatch {
+    const ASK_ANYWAY: u32 = 5;
+    const AFTER_A_CHANGE: u32 = 3;
+
+    fn new(cards: Option<String>) -> Self {
+        Self { cards, looks: 0, soon: 0 }
+    }
+
+    fn due(&mut self, cards: Option<String>) -> bool {
+        if cards != self.cards {
+            self.cards = cards;
+            self.soon = Self::AFTER_A_CHANGE;
+        }
+        self.looks += 1;
+        if self.cards.is_some() && self.soon == 0 && self.looks < Self::ASK_ANYWAY {
+            return false;
+        }
+        self.soon = self.soon.saturating_sub(1);
+        self.looks = 0;
+        true
+    }
+}
+
 /// Dropping the probe task also stops its subprocess. A hung hardware
 /// query must not outlive a reconfiguration or hold up Quit.
 async fn query(program: &str, question: &str) -> String {
@@ -505,7 +545,7 @@ impl Daemon {
                 let _ = old.changed().await;
             }
             let (video, audio) = tokio::join!(query(&recorder, "--list-capture-options"), query(&recorder, "--list-audio-devices"));
-            let monitors = outputs::parse(&video);
+            let monitors = outputs::named(&video);
             let devices = outputs::parse_audio_devices(&audio);
             let present = named.as_ref().is_some_and(|id| outputs::microphone_available(id, &devices));
             if tx.send(Msg::Devices { generation, monitors, devices }).is_err() { return; }
@@ -515,8 +555,12 @@ impl Daemon {
             // A missing input is omitted from the command line. Rebuild the
             // stream layout on disconnect/reconnect, never on a default change.
             let Some(id) = named else { return };
+            let mut watch = SoundWatch::new(sound_cards());
             loop {
                 tokio::time::sleep(SCAN_EVERY).await;
+                // One that is missing is waited for closely: every clip until
+                // it is back goes without it.
+                if !watch.due(sound_cards()) && present { continue; }
                 let list = query(&recorder, "--list-audio-devices").await;
                 if outputs::microphone_available(&id, &outputs::parse_audio_devices(&list)) != present {
                     let _ = tx.send(Msg::MicrophoneChanged(generation));
@@ -535,6 +579,7 @@ impl Daemon {
         let staging = std::sync::Arc::new(Staging(dir.clone()));
 
         let (source, native) = outputs::resolve(&self.cfg.capture.source, monitors);
+        let display = monitors.iter().find(|m| m.name == source).map_or(source.as_str(), |m| m.label()).to_string();
         let mut cfg = self.launch_config();
         cfg.capture.source = source;
         let output = outputs::output_device(&cfg.audio.output_device, devices);
@@ -657,7 +702,7 @@ impl Daemon {
             generation, orders, done, staging, tracks, root,
             microphone, microphone_missing, output_fallback,
             readiness: Readiness::Starting,
-            display: cfg.capture.source, buffer_secs: cfg.capture.buffer_secs, paused_audio: Default::default(),
+            display, buffer_secs: cfg.capture.buffer_secs, paused_audio: Default::default(),
         });
         Ok(())
     }
@@ -1245,6 +1290,21 @@ pub async fn run(opts: Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_devices_are_asked_for_when_a_card_changes_and_now_and_then() {
+        let cards = |s: &str| Some(s.to_string());
+        let mut watch = SoundWatch::new(cards("one"));
+        let asked = (0..30).filter(|_| watch.due(cards("one"))).count();
+        assert_eq!(asked, 6);
+        assert!(!watch.due(cards("one")));
+        // Plugged in: at once, and twice more while its devices appear.
+        let after: Vec<bool> = (0..5).map(|_| watch.due(cards("one, two"))).collect();
+        assert_eq!(after, [true, true, true, false, false]);
+        // No list to compare: asked every time, as the only way to know.
+        let mut blind = SoundWatch::new(None);
+        assert!((0..5).all(|_| blind.due(None)));
+    }
 
     #[test]
     fn a_maximum_buffer_can_be_written_and_filed_before_client_or_service_timeouts() {

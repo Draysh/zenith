@@ -14,6 +14,12 @@ Item {
     readonly property alias clipName: name
     readonly property alias cinemaAction: cinemaButton
     readonly property bool showCinemaLabel: Theme.moonrise && width >= (edited || solo ? 860 : 720)
+    // How wide the clip's name and its date are side by side, where its name
+    // is the one it was given: the game and the moment.
+    readonly property real labelled: Theme.moonrise && savedAt > 0 && automaticTitle(title, game)
+        ? Math.ceil(gameSize.advanceWidth + 5) + 18 + Math.ceil(dateSize.advanceWidth) : 0
+    TextMetrics { id: gameSize; font.family: Theme.editorial; font.italic: true; font.pixelSize: 29; text: header.game }
+    TextMetrics { id: dateSize; font.family: Theme.family; font.pixelSize: 13; text: new Date(header.savedAt * 1000).toLocaleString(Theme.tongue, "d MMM · HH:mm") }
     function automaticTitle(title, game) { return idleLabel.automaticTitle(title, game) }
     readonly property real dragStart: identity.width
     readonly property real dragWidth: Math.max(0, actions.x - dragStart)
@@ -34,7 +40,8 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 12
         Item {
-            width: 100; height: 36
+            width: Theme.moonrise ? 36 : 100; height: 36
+            anchors.verticalCenter: parent.verticalCenter
             activeFocusOnTab: true
             Accessible.role: Accessible.Button
             Accessible.name: "Back to library"
@@ -46,9 +53,11 @@ Item {
             }
             Item {
                 width: 24; height: 36
-                FormaSkin { kind: "brand"; active: header.visible }
+                FormaSkin { kind: "brand"; active: header.visible && !Theme.moonrise }
             }
+            Icon { visible: Theme.moonrise; anchors.centerIn: parent; name: "arrowLeft"; size: 22; color: home.containsMouse ? Theme.accentWords : Theme.text }
             Text {
+                visible: !Theme.moonrise
                 x: 32; anchors.verticalCenter: parent.verticalCenter
                 text: "Zenith"; font.family: Theme.titleFamily; font.pixelSize: Theme.moonrise ? 20 : 22
                 font.letterSpacing: Theme.moonrise ? 0.4 : 0
@@ -58,13 +67,13 @@ Item {
             MouseArea { id: home; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: header.back() }
             Tip { shown: home.containsMouse; text: "Back to library (Esc)" }
         }
-        Text { text: "›"; color: Theme.textDim; font.pixelSize: 18; anchors.verticalCenter: parent.verticalCenter }
+        Text { visible: !Theme.moonrise; text: "›"; color: Theme.textDim; font.pixelSize: 18; anchors.verticalCenter: parent.verticalCenter }
         TextInput {
             id: name
             anchors.verticalCenter: parent.verticalCenter
             visible: !header.mixing
-            readonly property real reserved: Theme.moonrise ? 258 + (rate.visible ? rate.implicitWidth + 12 : 0) : 320
-            width: Math.max(40, Math.min(header.width - actions.width - reserved, Math.max(50, implicitWidth + 4)))
+            readonly property real reserved: Theme.moonrise ? 180 + (rate.visible ? rate.implicitWidth + 12 : 0) : 320
+            width: Math.max(40, Math.min(header.width - actions.width - reserved, Math.max(50, !activeFocus && header.labelled > 0 ? header.labelled : implicitWidth + 4)))
             clip: true
             text: header.title
             readonly property bool shortened: !activeFocus && (contentWidth > width || idleLabel.hasStamp)
@@ -79,9 +88,10 @@ Item {
                 font: name.font
                 elide: Theme.moonrise ? Text.ElideRight : Text.ElideMiddle
             }
-            font.family: Theme.titleFamily
-            font.weight: Font.DemiBold
-            font.pixelSize: 19
+            font.family: Theme.moonrise ? Theme.editorial : Theme.titleFamily
+            font.italic: Theme.moonrise
+            font.weight: Theme.moonrise ? Font.Normal : Font.DemiBold
+            font.pixelSize: Theme.moonrise ? 29 : 19
             activeFocusOnTab: true
             Accessible.name: "Clip name"
             selectByMouse: true
@@ -115,6 +125,7 @@ Item {
             color: Theme.textDim; font.family: Theme.family; font.pixelSize: 14
         }
         IconButton {
+            anchors.verticalCenter: parent.verticalCenter
             shell: header.visible; icon: "star"; active: header.favorite
             tip: header.favorite ? "Remove from favourites" : "Add to favourites"
             onClicked: header.star()

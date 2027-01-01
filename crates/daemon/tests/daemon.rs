@@ -102,6 +102,8 @@ fn daemon_command(dir: &Path, mode: &str) -> Command {
         .env("FAKE_REC_ENDED", dir.join("ended"))
         .env("FAKE_GSR_MODE", mode)
         .env("ZENITH_NO_TRAY", "1")
+        // The monitors of the computer it runs on are not the test's.
+        .env("ZENITH_DISPLAYS", dir.join("displays"))
         // Nor a save hotkey: asking for one would reach the real desktop
         // of whoever runs the tests.
         .env("ZENITH_NO_HOTKEY", "1")
@@ -703,7 +705,10 @@ fn slow_device_checks_keep_ipc_available_and_cannot_replace_newer_settings() {
 #[test]
 fn a_named_mic_never_turns_into_the_default_and_recovers_when_reconnected() {
     let cfg = "activation = \"always\"\n[audio]\ngame=false\nchat=false\nmicrophone=true\ninput_device=\"usb.mic\"";
-    let Some(d) = start(cfg, "") else { return };
+    // Like a headset on a cable: its card goes when it does.
+    let cards = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(cards.path(), "0 [Headset]").unwrap();
+    let Some(d) = start_with(cfg, "", &[("ZENITH_SOUND_CARDS", &*cards.path().to_string_lossy())]) else { return };
     let absent = d.wait_for("mic unavailable", |s| s.audio_warning && d.path("args").exists());
     assert!(absent.detail.unwrap().contains("Microphone paused"));
     assert!(!d.recorder_args().contains("-a "));
@@ -711,6 +716,7 @@ fn a_named_mic_never_turns_into_the_default_and_recovers_when_reconnected() {
     let ready = d.wait_for("reconnect", |s| !s.audio_warning && d.recorder_args().contains("-a usb.mic"));
     assert!(ready.detail.unwrap().contains("Headset"));
     std::fs::write(d.path("args.devices"), "").unwrap();
+    std::fs::write(cards.path(), "no soundcards").unwrap();
     d.wait_for("unplug and empty enumeration", |s| s.audio_warning && !d.recorder_args().contains("-a "));
     d.write_config(&cfg.replace("usb.mic", "default_input"));
     assert_eq!(d.ask(Request::Reload), Response::Ok);

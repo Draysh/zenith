@@ -132,6 +132,8 @@ Window {
     }
     // Flush pending settings and edits before leaving. A closing window
     // hands off a persisted Undo batch without waiting for OS Trash.
+    // A recap left to edit one of its clips: where it goes on.
+    property var recapAfter: null
     function leaveEditor(clip) {
         if (Editor.exportBusy()) {
             say("Export in progress. Finish or cancel it before leaving.")
@@ -140,7 +142,10 @@ Window {
         if (editor.item && editor.item.flush && editor.item.flush() === false) { return }
         Qt.callLater(() => {
             editor.source = ""
+            const back = window.recapAfter
+            window.recapAfter = null
             if (clip) { editor.setSource("EditorPage.qml", { entry: clip }) }
+            else if (back) { editor.setSource("RecapPage.qml", back); library.refresh() }
             else { library.refresh() }
         })
     }
@@ -199,7 +204,7 @@ Window {
 
     Item {
         id: top
-        visible: window.ownFrame || editor.item === null
+        visible: editor.immersive ? window.ownFrame && editor.item.barShown : window.ownFrame || editor.item === null
         // Everything under the question about closing waits for its answer.
         enabled: !closeSheet.open
         height: window.ownFrame ? 44 : 56
@@ -210,14 +215,14 @@ Window {
         // native buttons in window coordinates, including the Snap target.
         readonly property Item toolbar: window.ownFrame && editor.item && "editorHeader" in editor.item
             && editor.item.forma && !editor.item.cinema ? editor.item.editorHeader : null
-        z: toolbar ? 1 : 0
+        z: toolbar || (Theme.moonrise && editor.item === null) || editor.immersive ? 1 : 0
 
         // Never start a window gesture on the rename field, slider or buttons.
         Item {
             id: moveArea
             enabled: window.ownFrame
-            x: top.toolbar ? top.toolbar.x + top.toolbar.dragStart : 0
-            width: top.toolbar ? top.toolbar.dragWidth : frameButtons.x
+            x: top.toolbar ? top.toolbar.x + top.toolbar.dragStart : editor.immersive ? 140 : 0
+            width: top.toolbar ? top.toolbar.dragWidth : frameButtons.x - x
             height: parent.height
             DragHandler {
                 target: null
@@ -230,7 +235,7 @@ Window {
         }
 
         Row {
-            visible: !top.toolbar
+            visible: !top.toolbar && !editor.immersive
             anchors.left: parent.left
             anchors.leftMargin: 24
             anchors.verticalCenter: parent.verticalCenter
@@ -327,14 +332,16 @@ Window {
                 }
             }
         }
-        Rectangle { visible: !top.toolbar; anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
+        Rectangle { visible: !top.toolbar && !Theme.moonrise; anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.line; opacity: 0.6 }
     }
 
     LibraryPage {
         id: library
         enabled: !closeSheet.open
         visible: editor.item === null
-        anchors.top: top.bottom
+        // The last session's picture goes up under the window's bar.
+        anchors.top: Theme.moonrise ? parent.top : top.bottom
+        topInset: Theme.moonrise ? top.height : 0
         anchors.bottom: parent.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -344,6 +351,7 @@ Window {
         onSettingsWanted: editor.setSource("SettingsPage.qml", {})
         onGameSettingsWanted: editor.setSource("SettingsPage.qml", { openGames: true })
         onOpenClip: clip => editor.setSource("EditorPage.qml", { entry: clip })
+        onRecapWanted: session => editor.setSource("RecapPage.qml", { session: session })
     }
 
     // The editor and the settings take the whole window, over the library.
@@ -352,7 +360,9 @@ Window {
         id: editor
         enabled: !closeSheet.open
         anchors.fill: parent
-        anchors.topMargin: window.ownFrame && !top.toolbar ? top.height : 0
+        // A page that fills the window has its own say over the bar.
+        readonly property bool immersive: !!(item && item.immersive)
+        anchors.topMargin: window.ownFrame && !top.toolbar && !immersive ? top.height : 0
         readonly property real captionWidth: top.toolbar ? frameButtons.width : 0
         focus: true
         onLoaded: item.forceActiveFocus()
@@ -367,6 +377,10 @@ Window {
         // From one clip to another: once the page that asked is done with
         // asking, it goes and the other clip's comes.
         function onOpenClip(clip) { window.leaveEditor(clip) }
+        function onEditing(clip, index) {
+            const after = { session: editor.item.session, startAt: index }
+            Qt.callLater(() => { window.recapAfter = after; editor.setSource("EditorPage.qml", { entry: clip }) })
+        }
         function onSay(message) { window.say(message) }
         // From the settings: the first steps once more.
         function onWelcome() { Qt.callLater(() => { editor.source = ""; editor.setSource("WelcomePage.qml", {}) }) }
@@ -405,6 +419,14 @@ Window {
             const wanted = (Qt.application.arguments[size + 1] || "").split("x").map(n => parseInt(n))
             if (wanted[0] > 0 && wanted[1] > 0) { width = wanted[0]; height = wanted[1] }
         }
+        // `--wear "#22BFFF,#04080D"`: another highlight and background, for a
+        // look at them. Nothing is kept.
+        const wear = Qt.application.arguments.indexOf("--wear")
+        if (wear >= 0 && Qt.application.arguments.includes("--forma-demo")) {
+            const colours = (Qt.application.arguments[wear + 1] || "").split(",")
+            Theme.ownAccent = colours[0] || ""
+            Theme.ownBg = colours[1] || ""
+        }
         if (updateAndQuit) { Updates.check(true) }
         if (Settings.firstRun() || Qt.application.arguments.indexOf("--welcome") >= 0) {
             editor.setSource("WelcomePage.qml", {})
@@ -417,6 +439,11 @@ Window {
             pendingClip = Qt.application.arguments[open + 1] || ""
             if (pendingClip) { Library.openClip(pendingClip) }
             else { window.say("Choose a clip to open.") }
+        }
+        if (Qt.application.arguments.indexOf("--recap") >= 0) {
+            Library.rescan()
+            const sessions = JSON.parse(Library.sessions())
+            if (sessions.length) { editor.setSource("RecapPage.qml", { session: sessions[0] }) }
         }
         if (Qt.application.arguments.indexOf("--edit") >= 0) {
             // A library not read yet (a test's fresh one) has its clips first.
@@ -551,14 +578,12 @@ Window {
         }
     }
 
-    // The window's own frame: a line around it, and its edges and corners
-    // to size it by. The line stays when the window fills the screen; the
-    // edges are not for sizing then.
+    // The window's own edges and corners, to size it by. Nothing is drawn
+    // there, and they are not for sizing when the window fills the screen.
     Item {
         anchors.fill: parent
         visible: window.ownFrame
         z: 100
-        Rectangle { anchors.fill: parent; color: "transparent"; border.width: 1; border.color: Theme.line }
         Repeater {
             model: [
                 { edges: Qt.TopEdge, cursor: Qt.SizeVerCursor }, { edges: Qt.BottomEdge, cursor: Qt.SizeVerCursor },
@@ -898,6 +923,11 @@ Window {
         source: "LibraryTest.qml"
         onLoaded: { item.page = library; item.window = window }
     }
+    Loader {
+        active: Qt.application.arguments.indexOf("--recaptest") >= 0 && Qt.application.arguments.includes("--forma-demo")
+        source: "RecapTest.qml"
+        onLoaded: { item.window = window; item.pages = editor; item.library = library }
+    }
 
     // `--resizetest`: the window is sized back and forth quickly for a few
     // seconds, as by a hand at its edge, and the program quits. The log
@@ -924,7 +954,8 @@ Window {
     // saves a picture of the window there and quits.
     Timer {
         readonly property int at: Qt.application.arguments.indexOf("--shot")
-        interval: 2500
+        readonly property int late: Qt.application.arguments.indexOf("--shot-after")
+        interval: late >= 0 ? parseInt(Qt.application.arguments[late + 1]) || 2500 : 2500
         running: at >= 0
         onTriggered: window.contentItem.grabToImage(function (result) {
             result.saveToFile(Qt.application.arguments[at + 1])

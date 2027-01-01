@@ -37,8 +37,8 @@ pub mod ffi {
         /// The settings and the consent state as reviewed together.
         #[qinvokable]
         fn load(self: &Settings) -> QString;
-        /// What this machine offers: `{monitors: [{name, width, height}],
-        /// codecs: [..], recorder: bool, known: bool}`. Finding out asks
+        /// What this machine offers: `{monitors: [{name, label, width, height}],
+        /// largest: label, codecs: [..], best: codec, recorder: bool, known: bool}`. Finding out asks
         /// the recorder program, which takes a moment: until it has
         /// answered, `known` is false and the lists are empty, and
         /// `machineReady` says when to ask again.
@@ -50,7 +50,10 @@ pub mod ffi {
         #[qsignal]
         fn machine_ready(self: Pin<&mut Settings>);
         /// What the settings in `json` come to: `{megabytes, width, height,
-        /// kbps, tracks}` for the monitor they would record.
+        /// kbps, tracks, memory, fits}` for the monitor they would record.
+        /// `memory` is the computer's, 0 where clips do not wait in it;
+        /// `fits` a clip length in seconds to suggest when this one takes
+        /// too much of it, or 0.
         #[qinvokable]
         fn estimate(self: &Settings, json: &QString) -> QString;
         /// Write the settings and have the recorder use them. Returns the
@@ -102,6 +105,9 @@ pub mod ffi {
         /// Whether the welcome screen has yet to be seen through.
         #[qinvokable]
         fn first_run(self: &Settings) -> bool;
+        /// Whether no settings have ever been kept here.
+        #[qinvokable]
+        fn untouched(self: &Settings) -> bool;
         #[qinvokable]
         fn recording_allowed(self: &Settings) -> bool;
         #[qinvokable]
@@ -234,9 +240,11 @@ impl ffi::Settings {
                 });
             }
             // Not known yet is not "no recorder": the page says nothing until it is.
-            return QString::from(&json!({ "monitors": [], "codecs": [], "speakers": [], "microphones": [], "recorder": true, "known": false }).to_string());
+            return QString::from(&json!({ "monitors": [], "largest": "", "codecs": [], "speakers": [], "microphones": [], "recorder": true, "known": false, "best": "" }).to_string());
         };
-        let monitors: Vec<Value> = monitors.iter().map(|m| json!({ "name": m.name, "width": m.size.0, "height": m.size.1 })).collect();
+        let (largest, _) = outputs::resolve("screen", monitors);
+        let largest = monitors.iter().find(|m| m.name == largest).map_or("", |m| m.label()).to_string();
+        let monitors: Vec<Value> = monitors.iter().map(|m| json!({ "name": m.name, "label": m.label(), "width": m.size.0, "height": m.size.1 })).collect();
         // What plays (speakers, headphones) apart from what listens (microphones).
         let listed = |input: bool| -> Vec<Value> {
             devices
@@ -253,8 +261,9 @@ impl ffi::Settings {
                 .collect()
         };
         let value = json!({
-            "monitors": monitors, "codecs": codecs, "speakers": listed(false), "microphones": listed(true),
+            "monitors": monitors, "largest": largest, "codecs": codecs, "speakers": listed(false), "microphones": listed(true),
             "recorder": !codecs.is_empty(), "known": true,
+            "best": zenith_core::config::Codec::best(codecs).as_str(),
         });
         QString::from(&value.to_string())
     }
@@ -264,12 +273,15 @@ impl ffi::Settings {
         let (_, native) = outputs::resolve(&cfg.capture.source, self.monitors());
         let (width, height) = cfg.capture.resolution.on(native);
         let tracks = recorder::tracks(&cfg).len() as u32;
+        let memory = zenith_core::doctor::buffer_memory();
         let value = json!({
             "megabytes": cfg.capture.buffer_megabytes(native, tracks),
             "width": width,
             "height": height,
             "kbps": cfg.capture.bitrate_kbps(native),
             "tracks": tracks,
+            "memory": memory,
+            "fits": cfg.capture.shorter_for_memory(native, tracks, memory).unwrap_or(0),
         });
         QString::from(&value.to_string())
     }
@@ -327,6 +339,10 @@ impl ffi::Settings {
 
     fn recording_allowed(&self) -> bool {
         paths::data_dir().join("welcomed").is_file()
+    }
+
+    fn untouched(&self) -> bool {
+        !paths::config_file().exists()
     }
 
     fn first_run(&self) -> bool {
@@ -388,7 +404,7 @@ impl ffi::Settings {
         names.sort_by_key(|n| n.to_lowercase());
         names.dedup();
         let from = if cfg!(windows) { "Steam, Epic, GOG, Ubisoft, Battle.net, the EA app, Riot, Rockstar and Xbox" } else { "Steam" };
-        let value = json!({ "count": names.len(), "names": names.iter().take(3).collect::<Vec<_>>(), "from": from, "steam": from_steam });
+        let value = json!({ "count": names.len(), "names": names.iter().take(3).collect::<Vec<_>>(), "all": names, "from": from, "steam": from_steam });
         QString::from(&value.to_string())
     }
 

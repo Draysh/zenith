@@ -1,5 +1,7 @@
 #pragma once
 
+#include "landscape.h"
+
 #include <QtGui/QColor>
 #include <QtGui/QImage>
 #include <QtQml/QQmlApplicationEngine>
@@ -49,6 +51,7 @@ public:
 
 inline void registerBackdrop(QQmlApplicationEngine &engine) {
   engine.addImageProvider("backdrop", new Backdrop);
+  engine.addImageProvider("moonrise", new Landscape);
 }
 
 } // namespace cct

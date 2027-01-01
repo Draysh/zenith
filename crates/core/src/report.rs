@@ -169,7 +169,7 @@ mod tests {
             Check { name: "Recorder", level: Level::Ok, detail: "zenith-rec is installed.".into(), fix: String::new() },
             Check { name: "Save hotkey", level: Level::Warning, detail: "Alt+F9 is taken.".into(), fix: "Pick another key.".into() },
         ];
-        let monitors = [Output { name: "DISPLAY1".into(), size: (2560, 1440) }];
+        let monitors = [Output { name: "DISPLAY1".into(), size: (2560, 1440), model: String::new() }];
         let log = ["recorder started".to_string(), "clip saved".to_string()];
         let text = text(&Report {
             version: "0.4.0",

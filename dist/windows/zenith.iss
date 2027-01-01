@@ -52,7 +52,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\zenith-clips.exe"; Parameters: "--start-recorder"; Flags: nowait
 Filename: "{app}\zenith-clips.exe"; Description: "Open Zenith"; Flags: nowait postinstall
 
-; What Zenith made for itself goes with it: the buffer, the logs, the
+; What Zenith made for itself goes with it: pieces of clips, the logs, the
 ; thumbnails. The clips, the library index and the settings are the
 ; user's, and stay.
 [UninstallDelete]

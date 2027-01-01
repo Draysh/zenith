@@ -31,6 +31,26 @@ pub struct Job {
     pub edit: Edit,
     pub picture: Picture,
     pub sound: Sound,
+    /// A game is running: leave it the processor (`gently`).
+    pub beside_game: bool,
+}
+
+/// An export on every core about doubles the time a game's own work takes.
+/// Four threads leave it as it was, for an export twice as long. A lower
+/// priority does not help: each app has its own share of the processor.
+const BESIDE_GAME: &str = "4";
+
+/// `args` kept to a few threads: reading, filtering and encoding.
+fn gently(mut args: Vec<String>) -> Vec<String> {
+    let mut at = 0;
+    while let Some(next) = args[at..].iter().position(|a| a == "-i") {
+        args.splice(at + next..at + next, ["-threads".to_string(), BESIDE_GAME.to_string()]);
+        at += next + 3;
+    }
+    let out = args.len() - 1;
+    args.splice(out..out, ["-threads".to_string(), BESIDE_GAME.to_string()]);
+    args.splice(0..0, ["-filter_complex_threads".to_string(), BESIDE_GAME.to_string()]);
+    args
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +194,11 @@ fn head() -> Vec<String> {
 /// The ffmpeg command lines for a job, to run one after the other. `passlog`
 /// is where the first pass leaves its notes for the second.
 pub fn commands(job: &Job, passlog: &Path) -> Vec<Vec<String>> {
+    let all = all_out(job, passlog);
+    if job.beside_game { all.into_iter().map(gently).collect() } else { all }
+}
+
+fn all_out(job: &Job, passlog: &Path) -> Vec<Vec<String>> {
     let s = |x: &str| x.to_string();
     let out = job.output.to_string_lossy().into_owned();
     let with_sound = |cmd: &mut Vec<String>, audio_kbps: u32| {
@@ -414,11 +439,27 @@ mod tests {
     use super::*;
 
     fn job(edit: Edit, picture: Picture, sound: Sound) -> Job {
-        Job { input: "/c/in.mp4".into(), output: "/c/out.mp4".into(), edit, picture, sound }
+        Job { input: "/c/in.mp4".into(), output: "/c/out.mp4".into(), edit, picture, sound, beside_game: false }
     }
 
     fn fit() -> Picture {
         Picture::Fit(Plan { width: 1280, height: 720, fps: 30.0, video_kbps: 2000, audio_kbps: 96 })
+    }
+
+    #[test]
+    fn beside_a_game_every_step_is_kept_to_a_few_threads() {
+        let mut j = job(Edit::new(10.0, 1), fit(), Sound::Mixed);
+        let plain = commands(&j, Path::new("/c/log"));
+        assert!(plain.iter().flatten().all(|a| a != "-threads"));
+        j.beside_game = true;
+        for (cmd, was) in commands(&j, Path::new("/c/log")).iter().zip(&plain) {
+            assert_eq!(cmd[..2], ["-filter_complex_threads", "4"]);
+            let input = cmd.iter().position(|a| a == "-i").unwrap();
+            assert_eq!(cmd[input - 2..input], ["-threads", "4"]);
+            assert_eq!(cmd[cmd.len() - 3..cmd.len() - 1], ["-threads", "4"]);
+            assert_eq!(cmd.last(), was.last());
+            assert_eq!(cmd.len(), was.len() + 6);
+        }
     }
 
     #[test]

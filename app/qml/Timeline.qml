@@ -560,7 +560,7 @@ Item {
                         width: parent.width
                         height: timeline.trackHeight
                         radius: Theme.radius
-                        color: Theme.surface
+                        color: Theme.moonrise ? "transparent" : Theme.surface
                         // As wide as the view and kept under it: zoomed
                         // in, only what can be seen is drawn.
                         Waveform {
@@ -573,8 +573,13 @@ Item {
                             offset: timeline.scroll - timeline.cx(timeline.sync / 1000)
                             peaks: timeline.waves[lane.index] || []
                             gain: lane.gain.muted ? 0.15 : lane.gain.volume
+                            // The kept stretches, as far as this lane is heard.
+                            spans: !Theme.moonrise ? null : lane.gain.muted ? [] : timeline.edit.segments.map(s => {
+                                const shift = timeline.cx(timeline.sync / 1000)
+                                return [timeline.cx(s.start) - shift, timeline.cx(s.end) - shift]
+                            })
                             opacity: timeline.solo < 0 || timeline.solo === lane.index ? 1 : 0.36
-                            tint: lane.gain.muted ? Theme.line : Theme.moonrise ? (timeline.solo === lane.index ? Theme.accent : Theme.textDim) : Theme.editorOptIn ? Theme.accent : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
+                            tint: lane.gain.muted ? Theme.line : Theme.moonrise ? Theme.accent : Theme.editorOptIn ? Theme.accent : Theme.onWindow([Theme.accent, "#F2D06B", "#B79CFF"][lane.index % 3])
                         }
                     }
                 }
@@ -591,8 +596,9 @@ Item {
                     x: timeline.cx(gap.start)
                     y: ruler.height
                     width: timeline.cx(gap.end) - x
-                    height: strip.height - ruler.height
-                    color: "#C80C0D10"
+                    // The cut sound is grey already: only the film goes dark.
+                    height: Theme.moonrise ? timeline.filmHeight : strip.height - ruler.height
+                    color: Theme.moonrise ? Qt.alpha(Theme.bg, 0.74) : "#C80C0D10"
                 }
             }
 
@@ -616,11 +622,12 @@ Item {
                     height: strip.height - ruler.height + 2
 
                     Rectangle {
-                        anchors.fill: parent
-                        radius: Theme.radius
+                        width: parent.width
+                        height: Theme.moonrise ? timeline.filmHeight + 4 : parent.height
+                        radius: Theme.moonrise ? 4 : Theme.radius
                         color: "transparent"
                         border.width: Theme.editorOptIn && !piece.chosen ? 0 : 2
-                        border.color: piece.chosen ? (Theme.moonrise ? Theme.accent : Theme.text) : Theme.accent
+                        border.color: piece.chosen ? Theme.text : Theme.accent
                     }
                     Repeater {
                         model: [true, false]
@@ -628,14 +635,18 @@ Item {
                             id: handle
                             required property bool modelData
                             x: modelData ? (piece.narrow ? -width : 0) : (piece.narrow ? piece.width : piece.width - width)
-                            width: 10
+                            width: Theme.moonrise ? 12 : 10
                             height: Theme.editorOptIn ? timeline.filmHeight + 4 : piece.height
                             radius: 2
+                            topLeftRadius: Theme.moonrise && modelData ? 5 : radius
+                            bottomLeftRadius: topLeftRadius
+                            topRightRadius: Theme.moonrise && !modelData ? 5 : radius
+                            bottomRightRadius: topRightRadius
                             // To be taken hold of, so in the colour of things to do.
-                            color: gripPaint.painted ? "transparent" : grip.pressed || grip.containsMouse ? Theme.actionHover : Theme.action
+                            color: gripPaint.painted ? "transparent" : Theme.moonrise ? (grip.pressed ? Theme.accent : Theme.text) : grip.pressed || grip.containsMouse ? Theme.actionHover : Theme.action
                             FormaSkin {
                                 id: gripPaint
-                                active: timeline.forma && (grip.pressed || (piece.x + handle.x >= timeline.scroll - 16
+                                active: timeline.forma && !Theme.moonrise && (grip.pressed || (piece.x + handle.x >= timeline.scroll - 16
                                         && piece.x + handle.x <= timeline.scroll + timeline.span + 16))
                                 kind: "grip"
                                 action: true
@@ -644,7 +655,7 @@ Item {
                                 over: grip.containsMouse ? 1 : 0
                                 down: grip.pressed ? 1 : 0
                             }
-                            Rectangle { visible: !gripPaint.painted; anchors.centerIn: parent; width: 2; height: 18; radius: 1; color: Theme.actionInk; opacity: 0.7 }
+                            Rectangle { visible: !gripPaint.painted; anchors.centerIn: parent; width: 2; height: 18; radius: 1; color: Theme.moonrise ? Theme.bg : Theme.actionInk; opacity: 0.7 }
                             MouseArea {
                                 id: grip
                                 anchors.fill: parent
@@ -697,8 +708,8 @@ Item {
                 y: 14
                 width: 2
                 height: strip.height - 14
-                Rectangle { anchors.fill: parent; color: Theme.moonrise ? Theme.accent : Theme.text }
-                Rectangle { width: 12; height: 12; radius: Theme.moonrise ? 6 : 3; x: -5; y: -4; rotation: timeline.forma ? 0 : 45; color: Theme.moonrise ? Theme.accent : Theme.text }
+                Rectangle { anchors.fill: parent; color: Theme.text }
+                Rectangle { width: 12; height: 12; radius: Theme.moonrise ? 6 : 3; x: -5; y: -4; rotation: timeline.forma ? 0 : 45; color: Theme.text }
             }
         }
     }

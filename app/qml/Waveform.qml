@@ -15,6 +15,11 @@ Item {
     property real gain: 1
     property real total: width
     property real offset: 0
+    // Moonrise draws the sound as a ribbon of satin, and as grey cloth
+    // where it was cut away: `spans` are the kept stretches, [from, to]
+    // along the whole track. Null draws the bars.
+    property var spans: null
+    onSpansChanged: if (!rest.running) paper.requestPaint()
     property size drawn: Qt.size(0, 0)
 
     function draw() { drawn = Qt.size(width, height); paper.requestPaint() }
@@ -44,12 +49,61 @@ Item {
             yScale: wave.drawn.height > 0 ? wave.height / wave.drawn.height : 1
         }
 
+        function ribbon(ctx) {
+            const step = 2
+            const points = Math.max(2, Math.floor(wave.total / step))
+            const first = Math.max(0, Math.floor(wave.offset / step) - 1)
+            const last = Math.min(points, Math.ceil((wave.offset + width) / step) + 1)
+            const mid = height / 2
+            const tops = []
+            for (let i = first; i <= last; i++) {
+                const from = Math.min(wave.peaks.length - 1, Math.floor(i * wave.peaks.length / points))
+                const to = Math.max(from + 1, Math.floor((i + 1) * wave.peaks.length / points))
+                let peak = 0
+                for (let j = from; j < to && j < wave.peaks.length; j++) { peak = Math.max(peak, wave.peaks[j]) }
+                tops.push(Math.max(0.9, Math.min(1, Math.sqrt(peak) * Math.min(wave.gain, 1.4)) * (height / 2 - 1)))
+            }
+            const shape = () => {
+                ctx.beginPath()
+                tops.forEach((h, i) => { const x = (first + i) * step - wave.offset; if (i) { ctx.lineTo(x, mid - h) } else { ctx.moveTo(x, mid - h) } })
+                for (let i = tops.length - 1; i >= 0; i--) { ctx.lineTo((first + i) * step - wave.offset, mid + tops[i] * 0.86) }
+                ctx.closePath()
+            }
+            // What was cut lies under it, in grey; the kept cloth over it.
+            ctx.fillStyle = Theme.step(0.17)
+            shape(); ctx.fill()
+            if (!wave.spans.length) { return }
+            ctx.save()
+            ctx.beginPath()
+            for (const [from, to] of wave.spans) { ctx.rect(from - wave.offset, 0, to - from, height) }
+            ctx.clip()
+            const at = t => Qt.rgba(wave.tint.r * t, wave.tint.g * t, wave.tint.b * t, 1)
+            const light = ctx.createLinearGradient(0, 0, 0, height)
+            light.addColorStop(0, at(1))
+            light.addColorStop(0.3, at(0.92))
+            light.addColorStop(0.5, at(0.72))
+            light.addColorStop(0.66, at(0.42))
+            light.addColorStop(1, at(0.3))
+            ctx.fillStyle = Theme.bg
+            ctx.fillRect(0, 0, width, height)
+            ctx.fillStyle = light
+            shape(); ctx.fill()
+            // The crest catches the light.
+            ctx.beginPath()
+            tops.forEach((h, i) => { const x = (first + i) * step - wave.offset; if (i) { ctx.lineTo(x, mid - h) } else { ctx.moveTo(x, mid - h) } })
+            ctx.strokeStyle = Qt.tint(wave.tint, "#59FFFFFF")
+            ctx.lineWidth = 1.2
+            ctx.stroke()
+            ctx.restore()
+        }
+
         onPaint: {
             const ctx = getContext("2d")
             ctx.clearRect(0, 0, width, height)
             if (!wave.peaks || wave.peaks.length === 0) {
                 return
             }
+            if (wave.spans) { ribbon(ctx); return }
             ctx.fillStyle = wave.tint
             const step = 3
             // The bars are counted along the whole track, so they stay where

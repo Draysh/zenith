@@ -123,6 +123,7 @@ jobs:
           sh tests/ui.sh target/debug/zenith-clips --forma-editor
           sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still
           sh tests/ui.sh target/debug/zenith-clips --moonrise
+          sh tests/first-format.sh target/debug/zenith-clips
       - name: Lints
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests

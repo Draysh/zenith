@@ -160,12 +160,20 @@ impl Codec {
         }
     }
 
-    /// How many bits it needs next to H.264 for the same picture.
-    fn efficiency(self) -> f64 {
+    /// The one to suggest on a graphics card that records `offered`. AV1
+    /// gives the smallest files and costs a game no more than the others;
+    /// HEVC saves too little to be worth what cannot open it.
+    pub fn best(offered: &[String]) -> Self {
+        if offered.iter().any(|c| c == "av1") { Self::Av1 } else { Self::H264 }
+    }
+
+    /// How many bits it needs next to AV1 for the same picture, measured on
+    /// a graphics card's encoder. HEVC saves far less there than on paper.
+    fn cost(self) -> f64 {
         match self {
-            Self::H264 => 1.0,
-            Self::Hevc => 0.7,
-            Self::Av1 => 0.6,
+            Self::H264 => 4. / 3.,
+            Self::Hevc => 1.25,
+            Self::Av1 => 1.0,
         }
     }
 }
@@ -180,16 +188,21 @@ pub enum Quality {
 }
 
 impl Quality {
-    /// Local AV1 capture targets in kbit/s. Interpolate by pixel count so
-    /// ultrawide and custom sizes use the same budget as comparable 16:9 video.
-    fn av1_capture_kbps(self, pixels: f64, fps: u32) -> Option<f64> {
+    /// What AV1 needs in kbit/s. Interpolate by pixel count so ultrawide and
+    /// custom sizes use the same budget as comparable 16:9 video.
+    fn av1_kbps(self, pixels: f64, fps: u32) -> f64 {
         // 60 fps at 720p, 1080p and 1440p, then the relative cost of
-        // 30 and 120 fps. Adjacent frames share detail at higher frame rates.
-        let (hd, full_hd, qhd, at_30, at_120) = match self {
-            Self::High => (10_000., 16_000., 25_000., 0.60, 1.60),
-            Self::Ultra => (16_000., 25_000., 40_000., 0.625, 1.625),
-            Self::Low | Self::Medium => return None,
+        // 30 fps. Adjacent frames share detail at higher frame rates.
+        // 720p30 was measured on busy game footage (VMAF, AMD VAAPI, constant
+        // rate). High is where every format scored 94 or more: 12 Mbit/s in
+        // AV1, 16 in H.264. The other sizes are scaled from it.
+        let (hd, full_hd, qhd, at_30) = match self {
+            Self::Low => (7_500., 11_500., 17_000., 0.60),
+            Self::Medium => (12_500., 19_000., 28_000., 0.60),
+            Self::High => (20_000., 30_000., 45_000., 0.60),
+            Self::Ultra => (32_000., 45_000., 70_000., 0.625),
         };
+        const AT_120: f64 = 1.60;
         const HD: f64 = 1280. * 720.;
         const FULL_HD: f64 = 1920. * 1080.;
         const QHD: f64 = 2560. * 1440.;
@@ -205,20 +218,10 @@ impl Quality {
         let rate = match fps {
             0..=30 => at_30 * fps as f64 / 30.,
             31..=60 => at_30 + (1. - at_30) * (fps - 30) as f64 / 30.,
-            61..=120 => 1. + (at_120 - 1.) * (fps - 60) as f64 / 60.,
-            _ => at_120 * fps as f64 / 120.,
+            61..=120 => 1. + (AT_120 - 1.) * (fps - 60) as f64 / 60.,
+            _ => AT_120 * fps as f64 / 120.,
         };
-        Some(base * rate)
-    }
-
-    /// Bits per pixel per frame for H.264.
-    fn bits_per_pixel(self) -> f64 {
-        match self {
-            Self::Low => 0.04,
-            Self::Medium => 0.07,
-            Self::High => 0.10,
-            Self::Ultra => 0.15,
-        }
+        base * rate
     }
 }
 
@@ -405,13 +408,7 @@ impl Capture {
     pub fn bitrate_kbps(&self, native: (u32, u32)) -> u32 {
         let (w, h) = self.resolution.on(native);
         let pixels = w as f64 * h as f64;
-        let target = match self.codec {
-            Codec::Av1 => self.quality.av1_capture_kbps(pixels, self.fps),
-            _ => None,
-        };
-        let kbps = target.unwrap_or_else(|| {
-            pixels * self.fps as f64 * self.quality.bits_per_pixel() * self.codec.efficiency() / 1000.
-        });
+        let kbps = self.quality.av1_kbps(pixels, self.fps) * self.codec.cost();
         (kbps.round() as u32).clamp(1_000, 150_000)
     }
 
@@ -420,6 +417,19 @@ impl Capture {
     pub fn buffer_megabytes(&self, native: (u32, u32), audio_tracks: u32) -> u32 {
         let kbps = self.bitrate_kbps(native) as u64 + 128 * audio_tracks as u64;
         (kbps * self.buffer_secs as u64 / 8 / 1000) as u32
+    }
+
+    /// The longest clip that leaves a game enough memory, when this one
+    /// does not: a buffer over a tenth of the `total` megabytes there are.
+    /// `None` when it is fine.
+    pub fn shorter_for_memory(&self, native: (u32, u32), audio_tracks: u32, total: u64) -> Option<u32> {
+        let most = total / 10;
+        if total == 0 || self.buffer_megabytes(native, audio_tracks) as u64 <= most {
+            return None;
+        }
+        let kbps = self.bitrate_kbps(native) as u64 + 128 * audio_tracks as u64;
+        let secs = (most * 8 * 1000 / kbps) as u32;
+        Some((secs / 15 * 15).max(MIN_BUFFER_SECS)).filter(|&secs| secs < self.buffer_secs)
     }
 }
 
@@ -913,46 +923,80 @@ mod tests {
     }
 
     #[test]
-    fn av1_local_capture_targets_and_buffer() {
-        let mut c = Capture { codec: Codec::Av1, buffer_secs: 90, ..Capture::default() };
-        for (height, fps, high, ultra) in [
-            (720, 30, 6000, 10000),
-            (720, 60, 10000, 16000),
-            (1080, 60, 16000, 25000),
-            (1440, 60, 25000, 40000),
-            (1440, 120, 40000, 65000),
+    fn capture_targets_and_buffer() {
+        let mut c = Capture { buffer_secs: 90, ..Capture::default() };
+        // Low, medium, high and ultra.
+        for (codec, height, fps, targets) in [
+            (Codec::Av1, 720, 30, [4500, 7500, 12000, 20000]),
+            (Codec::Av1, 720, 60, [7500, 12500, 20000, 32000]),
+            (Codec::Av1, 1080, 60, [11500, 19000, 30000, 45000]),
+            (Codec::Av1, 1440, 60, [17000, 28000, 45000, 70000]),
+            (Codec::Av1, 1440, 120, [27200, 44800, 72000, 112000]),
+            (Codec::Hevc, 1080, 60, [14375, 23750, 37500, 56250]),
+            (Codec::H264, 720, 30, [6000, 10000, 16000, 26667]),
+            (Codec::H264, 1080, 60, [15333, 25333, 40000, 60000]),
+            (Codec::H264, 1440, 120, [36267, 59733, 96000, 149333]),
         ] {
+            c.codec = codec;
             c.resolution = Resolution::height(height);
             c.fps = fps;
-            for (quality, target) in [(Quality::High, high), (Quality::Ultra, ultra)] {
+            let rates = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra].map(|quality| {
                 c.quality = quality;
-                assert_eq!(c.bitrate_kbps((2560, 1440)), target, "{height}p{fps} {quality:?}");
-            }
+                c.bitrate_kbps((2560, 1440))
+            });
+            assert_eq!(rates, targets, "{codec:?} {height}p{fps}");
         }
+        c.codec = Codec::Av1;
         c.fps = 30;
         c.quality = Quality::High;
         // A 1440p request on a 720p source still records at 720p.
-        assert_eq!(c.buffer_megabytes((1280, 720), 3), 71);
-        c.quality = Quality::Low;
-        assert_eq!(c.bitrate_kbps((1280, 720)), 1000);
-        c.quality = Quality::Medium;
-        assert_eq!(c.bitrate_kbps((1280, 720)), 1161);
+        assert_eq!(c.buffer_megabytes((1280, 720), 3), 139);
     }
 
     #[test]
-    fn av1_custom_sizes_and_rates_keep_quality_order_and_limits() {
-        let mut c = Capture { codec: Codec::Av1, ..Capture::default() };
-        for size in [(256, 144), (1600, 900), (2560, 1080), (3440, 1440), (7680, 4320)] {
-            let mut last = [0; 4];
-            for fps in 10..=240 {
-                c.fps = fps;
-                let rates = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra].map(|quality| {
-                    c.quality = quality;
-                    c.bitrate_kbps(size)
-                });
-                assert!(rates.windows(2).all(|pair| pair[0] <= pair[1]));
-                assert!(rates.iter().zip(last).all(|(&rate, prev)| rate >= prev && (1000..=150000).contains(&rate)));
-                last = rates;
+    fn a_buffer_too_big_for_the_memory_names_a_length_that_fits() {
+        let mut c = Capture { buffer_secs: 600, ..Capture::default() };
+        let native = (2560, 1440);
+        assert_eq!(c.buffer_megabytes(native, 3), 4528);
+        for total in [8_000, 16_000, 32_000] {
+            let secs = c.shorter_for_memory(native, 3, total).unwrap();
+            assert!(secs < 600 && secs.is_multiple_of(15));
+            let fits = Capture { buffer_secs: secs, ..c.clone() };
+            assert!(fits.buffer_megabytes(native, 3) as u64 <= total / 10);
+            assert_eq!(fits.shorter_for_memory(native, 3, total), None);
+        }
+        assert_eq!(c.shorter_for_memory(native, 3, 64_000), None);
+        assert_eq!(c.shorter_for_memory(native, 3, 0), None, "not known");
+        // Nothing shorter to offer.
+        c.buffer_secs = MIN_BUFFER_SECS;
+        assert_eq!(c.shorter_for_memory(native, 3, 500), None);
+    }
+
+    #[test]
+    fn the_suggested_format_is_av1_where_the_card_has_it() {
+        let offered = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(Codec::best(&offered(&["h264", "hevc", "av1"])), Codec::Av1);
+        assert_eq!(Codec::best(&offered(&["h264", "hevc"])), Codec::H264);
+        assert_eq!(Codec::best(&[]), Codec::H264);
+    }
+
+    #[test]
+    fn custom_sizes_and_rates_keep_quality_order_and_limits() {
+        let mut c = Capture::default();
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            c.codec = codec;
+            for size in [(256, 144), (1600, 900), (2560, 1080), (3440, 1440), (7680, 4320)] {
+                let mut last = [0; 4];
+                for fps in 10..=240 {
+                    c.fps = fps;
+                    let rates = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra].map(|quality| {
+                        c.quality = quality;
+                        c.bitrate_kbps(size)
+                    });
+                    assert!(rates.windows(2).all(|pair| pair[0] <= pair[1]));
+                    assert!(rates.iter().zip(last).all(|(&rate, prev)| rate >= prev && (1000..=150000).contains(&rate)));
+                    last = rates;
+                }
             }
         }
         assert_eq!(c.bitrate_kbps((7680, 4320)), 150_000);
@@ -961,14 +1005,14 @@ mod tests {
     #[test]
     fn bitrate_follows_size_rate_and_codec() {
         let mut c = Capture::default();
-        assert_eq!(c.bitrate_kbps((2560, 1440)), 22_118);
+        assert_eq!(c.bitrate_kbps((2560, 1440)), 60_000);
         c.codec = Codec::Hevc;
-        assert_eq!(c.bitrate_kbps((2560, 1440)), 15_483);
+        assert_eq!(c.bitrate_kbps((2560, 1440)), 56_250);
         c.resolution = Resolution::height(1080);
         c.fps = 30;
-        assert!(c.bitrate_kbps((2560, 1440)) < 5_000);
-        // 60 s at 22 Mbit/s with three audio tracks.
+        assert_eq!(c.bitrate_kbps((2560, 1440)), 22_500);
+        // 60 s at 60 Mbit/s with three audio tracks.
         let d = Capture::default();
-        assert_eq!(d.buffer_megabytes((2560, 1440), 3), 168);
+        assert_eq!(d.buffer_megabytes((2560, 1440), 3), 452);
     }
 }

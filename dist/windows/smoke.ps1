@@ -77,14 +77,20 @@ function Stop-Zenith {
 $setup = Get-ChildItem out\*-setup.exe | Select-Object -First 1
 $app = Join-Path $env:LOCALAPPDATA "Programs\Zenith"
 if ($Previous) {
-    $expected = "f648749391a3f9b7c9caee17c13502b2899dff4378b54b0255ed4d33fa4d3d7b"
+    $expected = "a5456a3886728bbd48cc95733ab44c425e408024a1746d84725560a26388fb49"
     if ((Get-FileHash -LiteralPath $Previous -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) {
-        throw "Expected the published 0.12.2 installer"
+        throw "Expected the published 0.13.0 installer"
     }
     if ((Run $Previous "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" 300) -ne 0) { throw "Previous install failed" }
     Start-Sleep -Seconds 5
     Stop-Zenith
     $old = (Get-FileHash "$app\zenith-clips.exe" -ErrorAction Stop).Hash
+    # Clips, an edit and settings made by that version, and the version
+    # itself, to go back to.
+    $kept = Join-Path $out "upgrade"
+    $oldApp = Join-Path $out "previous"
+    Copy-Item $app $oldApp -Recurse
+    if ((Run "python" "tests\upgrade.py seed `"$oldApp\zenithd.exe`" `"$kept`"" 300) -ne 0) { throw "The previous version could not be made ready" }
     # An update must preserve a disabled Start with Windows setting.
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     Remove-ItemProperty -LiteralPath $key -Name Zenith -ErrorAction Stop
@@ -95,9 +101,9 @@ if ($installCode -ne 0) { throw "Installation failed with code $installCode" }
 if ($Previous) {
     $installed = (Get-FileHash "$app\zenith-clips.exe" -ErrorAction Stop).Hash
     $built = (Get-FileHash "out\stage\zenith-clips.exe" -ErrorAction Stop).Hash
-    if ($installed -eq $old -or $installed -ne $built) { throw "Candidate did not replace 0.12.2" }
+    if ($installed -eq $old -or $installed -ne $built) { throw "Candidate did not replace 0.13.0" }
     if (Get-ItemPropertyValue $key Zenith -ErrorAction SilentlyContinue) { throw "Update enabled autostart" }
-    Say "RESULT upgraded from 0.12.2 and kept autostart disabled"
+    Say "RESULT upgraded from 0.13.0 and kept autostart disabled"
 }
 $inventory = Join-Path $app "notices\files.txt"
 if (-not (Test-Path $inventory)) { throw "No installed runtime inventory" }
@@ -111,6 +117,10 @@ Start-Sleep -Seconds 5
 Say "running after the install: $((Get-Process zenith-clips, zenithd, zenith-rec -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName }) -join ', ')"
 Stop-Zenith
 if (-not (Test-Path "$app\zenith-rec.exe")) { Say "RESULT: the recorder was not installed"; exit 1 }
+if ($Previous) {
+    if ((Run "python" "tests\upgrade.py check `"$app\zenithd.exe`" `"$kept`" `"$oldApp\zenithd.exe`"" 500) -ne 0) { throw "The update did not keep what was there" }
+    Say "RESULT clips, edits and settings are kept by the update, and by going back"
+}
 
 # Simulate an inaccessible control endpoint in this disposable profile.
 # The installed client must reject it and setup must defer before replacing

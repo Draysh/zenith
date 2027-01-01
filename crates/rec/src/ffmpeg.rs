@@ -348,6 +348,25 @@ pub fn candidates(grabs: &[Grab], codec: Codec, scale: Option<(u32, u32)>, has: 
     out
 }
 
+/// Every way worth trying for the codec `asked`: on the graphics card in
+/// that codec, on the card in H.264, and only then on the processor, in
+/// H.264. Encoding HEVC or AV1 on the processor takes it from the game:
+/// that is left for an ffmpeg with nothing else.
+pub fn ways(grabs: &[Grab], asked: Codec, scale: Option<(u32, u32)>, has: &Abilities) -> Vec<(Grab, Frames, Encoder)> {
+    let mut codecs = vec![asked];
+    if asked != Codec::H264 {
+        codecs.push(Codec::H264);
+    }
+    let mut all: Vec<_> = codecs.into_iter().flat_map(|codec| candidates(grabs, codec, scale, has)).collect();
+    // Stable: within each of the three the order stays best first.
+    all.sort_by_key(|(_, _, encoder)| match (encoder.family, encoder.codec) {
+        (Family::Software, Codec::H264) => 1,
+        (Family::Software, _) => 2,
+        _ => 0,
+    });
+    all
+}
+
 fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
@@ -366,14 +385,14 @@ pub fn audio_graph(tracks: usize) -> Option<String> {
     Some(graph)
 }
 
-/// The recording itself: capture, encode, and cut into numbered one-second
-/// pieces in the ring, starting at `start_number`. The sound of `tracks`
-/// tracks is read from stdin.
+/// The recording itself: capture, encode, and cut into one-second pieces,
+/// sent one after another to stdout, where `ring::Feed` tells them apart.
+/// The sound of `tracks` tracks is read from stdin.
 ///
 /// The pieces keep the recording's running timestamps (no
 /// `-reset_timestamps`): joined, they then line up exactly, where pieces
 /// that each start at zero drift apart by a few milliseconds a join.
-pub fn record_args(video: &Video, tracks: usize, ring: &Path, start_number: u64, audio_offset_ms: i64) -> Vec<String> {
+pub fn record_args(video: &Video, tracks: usize, audio_offset_ms: i64) -> Vec<String> {
     let mut args = words(&["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-y"]);
     args.extend(video.input());
     if tracks > 0 {
@@ -396,20 +415,23 @@ pub fn record_args(video: &Video, tracks: usize, ring: &Path, start_number: u64,
     if tracks > 0 {
         args.extend(words(&["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]));
     }
-    let container = video.container();
-    // Half a frame of leeway, so a keyframe a hair before the second still
-    // starts a piece.
-    let leeway = format!("{:.4}", 0.5 / video.fps as f64);
-    args.extend(words(&["-f", "segment", "-segment_time", "1", "-segment_time_delta", &leeway, "-segment_format"]));
-    match container {
-        Container::MpegTs => args.push("mpegts".to_string()),
+    match video.container() {
+        Container::MpegTs => {
+            // Half a frame of leeway, so a keyframe a hair before the second
+            // still starts a piece.
+            let leeway = format!("{:.4}", 0.5 / video.fps as f64);
+            args.extend(words(&["-f", "segment", "-segment_time", "1", "-segment_time_delta", &leeway, "-segment_format", "mpegts"]));
+            // The mark a piece is known to begin by; and without `-strftime`
+            // the name would have to hold a number for each piece.
+            args.extend(words(&["-segment_format_options", "mpegts_flags=+initial_discontinuity", "-strftime", "1"]));
+        }
+        // A fragment from each keyframe to the next, but for one an encoder
+        // puts in between because the scene changed.
         Container::FragmentedMp4 => {
-            // Fragments are whole as soon as they are written, like MPEG-TS.
-            args.extend(words(&["mp4", "-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof"]));
+            args.extend(words(&["-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-min_frag_duration", "900000"]));
         }
     }
-    args.extend(["-segment_start_number".to_string(), start_number.to_string()]);
-    args.push(ring.join(crate::ring::pattern(container)).to_string_lossy().into_owned());
+    args.push("pipe:1".to_string());
     args
 }
 
@@ -757,6 +779,20 @@ mod tests {
     }
 
     #[test]
+    fn a_codec_the_card_lacks_gives_way_to_h264_on_the_card_before_the_processor() {
+        for asked in [Codec::Av1, Codec::Hevc] {
+            let tries = ways(&[DDA, GFX], asked, None, &all_abilities());
+            let processor = tries.iter().position(|(_, _, e)| e.family == Family::Software).unwrap();
+            assert!(tries[..processor].iter().any(|(_, _, e)| e.codec == Codec::H264));
+            assert!(tries[processor..].iter().all(|(_, _, e)| e.family == Family::Software));
+            assert_eq!(tries[0].2.codec, asked);
+            assert_eq!(tries[processor].2.name, "libx264");
+            assert_eq!(tries.last().unwrap().2.codec, asked);
+        }
+        assert_eq!(ways(&[DDA, GFX], Codec::H264, None, &all_abilities()), candidates(&[DDA, GFX], Codec::H264, None, &all_abilities()));
+    }
+
+    #[test]
     fn the_sound_is_split_into_a_stereo_stream_a_track() {
         assert_eq!(audio_graph(0), None);
         assert_eq!(audio_graph(1), None, "one track is the stream as it is");
@@ -769,7 +805,7 @@ mod tests {
     #[test]
     fn the_recording_line_for_windows_with_two_tracks() {
         let v = video(DDA, Frames::Gpu, enc(Codec::H264, Family::Nvenc));
-        let line = record_args(&v, 2, Path::new("ring"), 17, 0).join(" ");
+        let line = record_args(&v, 2, 0).join(" ");
         assert_eq!(
             line,
             "-hide_banner -nostdin -nostats -loglevel info -y \
@@ -779,16 +815,15 @@ mod tests {
              -map 0:v -map [a0] -map [a1] \
              -c:v h264_nvenc -rc cbr -b:v 20000k -maxrate 20000k -bufsize 20000k -g 60 -bf 0 -fps_mode cfr -r 60 \
              -c:a aac -b:a 192k -ar 48000 \
-             -f segment -segment_time 1 -segment_time_delta 0.0083 -segment_format mpegts -segment_start_number 17 "
-                .to_string()
-                + &Path::new("ring").join("piece_%09d.ts").to_string_lossy()
+             -f segment -segment_time 1 -segment_time_delta 0.0083 -segment_format mpegts \
+             -segment_format_options mpegts_flags=+initial_discontinuity -strftime 1 pipe:1"
         );
     }
 
     #[test]
     fn the_recording_line_for_the_software_path_with_one_track() {
         let v = video(DDA, Frames::Memory, enc(Codec::H264, Family::Software));
-        let line = record_args(&v, 1, Path::new("ring"), 0, -80).join(" ");
+        let line = record_args(&v, 1, -80).join(" ");
         assert!(line.contains("-i ddagrab=output_idx=1:framerate=60:draw_mouse=1,hwdownload,format=bgra -itsoffset -0.080 -f f32le -ar 48000 -ac 2 -i pipe:0"), "{line}");
         assert!(line.contains(&format!("-filter_complex [0:v]{TO_709},format=yuv420p,{SAID_709}[v] -map [v] -map 1:a -c:v libx264 -preset ultrafast")), "{line}");
         assert!(line.contains(&format!("-bf 0 {TAGS_709} -fps_mode cfr -r 60")), "{line}");
@@ -797,14 +832,13 @@ mod tests {
     #[test]
     fn the_recording_line_with_no_sound_and_av1() {
         let v = video(GFX, Frames::Gpu, enc(Codec::Av1, Family::Nvenc));
-        let line = record_args(&v, 0, Path::new("ring"), 0, 0).join(" ");
+        let line = record_args(&v, 0, 0).join(" ");
         assert!(!line.contains("pipe:0") && !line.contains("-c:a"), "{line}");
         assert!(line.contains("-filter_complex [0:v]fps=60[v] -map [v] -c:v av1_nvenc"), "{line}");
         assert!(
-            line.contains("-segment_format mp4 -segment_format_options movflags=+frag_keyframe+empty_moov+default_base_moof -segment_start_number 0"),
+            line.contains("-f mp4 -movflags +frag_keyframe+empty_moov+default_base_moof -min_frag_duration 900000 pipe:1"),
             "AV1 cannot go in MPEG-TS: {line}"
         );
-        assert!(line.ends_with("piece_%09d.mp4"), "{line}");
     }
 
     #[test]
@@ -812,7 +846,7 @@ mod tests {
         let mut v = video(Grab::Test { size: (320, 180) }, Frames::Memory, enc(Codec::H264, Family::Software));
         v.fps = 30;
         v.bitrate_kbps = 1000;
-        let line = record_args(&v, 2, Path::new("r"), 0, 0).join(" ");
+        let line = record_args(&v, 2, 0).join(" ");
         assert!(line.starts_with("-hide_banner -nostdin -nostats -loglevel info -y -re -f lavfi -i testsrc2=size=320x180:rate=30 -f f32le"), "{line}");
         assert!(line.contains(&format!("-filter_complex [0:v]{TO_709},format=yuv420p,{SAID_709}[v];[1:a]asplit=2")), "{line}");
         assert!(line.contains(&format!("-g 30 -bf 0 {TAGS_709} -fps_mode cfr -r 30")), "{line}");

@@ -8,8 +8,13 @@ Column {
     property bool highlighted: titleFocused
     function focusTitle() { name.forceActiveFocus(Qt.ShortcutFocusReason) }
     default property alias rows: card.data
+    // In Moonrise a group is a page of its own. This is what it opens with:
+    // a picture of what its settings do.
+    property Component opening: null
+    property bool paged: false
+    readonly property Item picture: face.item
     width: parent ? parent.width : 0
-    spacing: Theme.liquid ? 9 : 10
+    spacing: paged ? 26 : Theme.liquid ? 9 : 10
 
     // The group's name, with a rule running on from it to the edge. A card
     // without a name is the card alone.
@@ -21,10 +26,10 @@ Column {
             id: name
             activeFocusOnTab: activeFocus
             text: group.title
-            color: group.highlighted ? (Theme.moonrise ? Theme.accentWords : Theme.accent) : Theme.text
+            color: group.highlighted && !group.paged ? (Theme.moonrise ? Theme.accentWords : Theme.accent) : Theme.text
             Behavior on color { ColorAnimation { duration: Theme.quick } }
             font.family: Theme.titleFamily
-            font.pixelSize: Theme.liquid ? 20 : 22
+            font.pixelSize: group.paged ? 30 : Theme.liquid ? 20 : 22
             font.weight: Theme.liquid ? Font.DemiBold : Font.Normal
             font.capitalization: Theme.liquid ? Font.MixedCase : Font.AllUppercase
         }
@@ -48,6 +53,13 @@ Column {
             height: 1
             color: Theme.line
         }
+    }
+    Loader {
+        id: face
+        active: group.paged && group.visible && group.opening !== null
+        visible: active
+        width: parent.width
+        sourceComponent: group.opening
     }
     Rectangle {
         width: parent.width

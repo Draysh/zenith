@@ -212,11 +212,11 @@ mod tests {
         cfg.capture.buffer_secs = 90;
         let native = (2560, 1440);
         let args = command_line(&cfg, native, Path::new("/tmp/out"));
-        assert_eq!(cfg.capture.bitrate_kbps(native), 6000);
+        assert_eq!(cfg.capture.bitrate_kbps(native), 12000);
         assert_eq!(value(&args, "-s"), ["1280x720"]);
         assert_eq!(value(&args, "-k"), ["av1"]);
         assert_eq!(value(&args, "-bm"), ["cbr"]);
-        assert_eq!(value(&args, "-q"), ["6000"]);
+        assert_eq!(value(&args, "-q"), ["12000"]);
         assert_eq!(value(&args, "-r"), ["90"]);
     }
 
@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(value(&args, "-r"), ["60"]);
         assert_eq!(value(&args, "-replay-storage"), ["ram"]);
         assert_eq!(value(&args, "-bm"), ["cbr"]);
-        assert_eq!(value(&args, "-q"), ["22118"]);
+        assert_eq!(value(&args, "-q"), ["60000"]);
         assert_eq!(value(&args, "-f"), ["60"]);
         assert_eq!(value(&args, "-k"), ["h264"]);
         assert_eq!(value(&args, "-o"), ["/tmp/out"]);

@@ -34,6 +34,9 @@ pub mod ffi {
         /// cards that are on screen get theirs first.
         #[qinvokable]
         fn thumbnail_unwanted(self: &Media, path: &QString);
+        /// The same moment as the thumbnail, large; `stillReady` follows.
+        #[qinvokable]
+        fn still(self: Pin<&mut Media>, path: &QString, seconds: f64) -> QString;
         /// `count` frames along the clip in one picture; as `thumbnail`.
         #[qinvokable]
         fn filmstrip(self: Pin<&mut Media>, path: &QString, seconds: f64, count: i32) -> QString;
@@ -52,6 +55,8 @@ pub mod ffi {
         #[qsignal]
         fn thumbnail_ready(self: Pin<&mut Media>, path: QString, file: QString);
         #[qsignal]
+        fn still_ready(self: Pin<&mut Media>, path: QString, file: QString);
+        #[qsignal]
         fn filmstrip_ready(self: Pin<&mut Media>, path: QString, count: i32, file: QString);
         #[qsignal]
         fn card_preview_ready(self: Pin<&mut Media>, path: QString, file: QString);
@@ -67,6 +72,7 @@ enum Job {
     // Include the cache identity so a replacement at the same path can queue
     // immediately. Recheck it when delivering a completed image to Qt.
     Thumbnail { path: PathBuf, cached: PathBuf, seconds_ms: u64 },
+    Still { path: PathBuf, cached: PathBuf, seconds_ms: u64 },
     Filmstrip { path: PathBuf, seconds_ms: u64, count: u32 },
     CardPreview { path: PathBuf, cached: PathBuf, seconds_ms: u64 },
     Waveforms { path: PathBuf, key: String, tracks: u32, buckets: usize },
@@ -128,6 +134,19 @@ fn work(shared: Arc<Shared>, qt: cxx_qt::CxxQtThread<ffi::Media>) {
                 }),
                 Err(e) => {
                     eprintln!("zenith-clips: no thumbnail for {}: {e}", path.display());
+                    failed = true;
+                    Ok(())
+                }
+            },
+            Job::Still { path, cached, .. } if cache.still_path(&path) != cached => Ok(()),
+            Job::Still { path, cached, seconds_ms } => match cache.still(&path, seconds_ms as f64 / 1000.0) {
+                Ok(file) => qt.queue(move |media| {
+                    if file == cached && self::cache().still_path(&path) == cached {
+                        media.still_ready(text(&path), text(&file));
+                    }
+                }),
+                Err(e) => {
+                    eprintln!("zenith-clips: no large still for {}: {e}", path.display());
                     failed = true;
                     Ok(())
                 }
@@ -208,6 +227,16 @@ impl ffi::Media {
     fn thumbnail_unwanted(&self, path: &QString) {
         let unwanted = PathBuf::from(path.to_string());
         self.shared.queue.lock().unwrap().withdraw(|job| matches!(job, Job::Thumbnail { path, .. } if *path == unwanted));
+    }
+
+    fn still(self: Pin<&mut Self>, path: &QString, seconds: f64) -> QString {
+        let path = PathBuf::from(path.to_string());
+        let cached = cache().still_path(&path);
+        if cached.is_file() {
+            return text(&cached);
+        }
+        self.submit(Job::Still { path, cached, seconds_ms: (seconds.max(0.0) * 1000.0) as u64 });
+        QString::default()
     }
 
     fn filmstrip(self: Pin<&mut Self>, path: &QString, seconds: f64, count: i32) -> QString {

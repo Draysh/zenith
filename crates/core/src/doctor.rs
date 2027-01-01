@@ -48,6 +48,31 @@ pub struct Facts {
     /// it none where it says that (`ipc::Status`).
     pub hotkey: Option<String>,
     pub hotkey_missing: Option<String>,
+    /// This computer's memory in megabytes, where clips wait in it.
+    pub memory: u64,
+}
+
+/// This computer's memory in megabytes, where clips wait until they are
+/// saved. 0 where it cannot be told.
+#[cfg(windows)]
+pub fn buffer_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` says its own size and is a place for the answer.
+    if unsafe { GlobalMemoryStatusEx(&raw mut status) } == 0 { 0 } else { status.ullTotalPhys / 1_000_000 }
+}
+
+/// This computer's memory in megabytes, where clips wait until they are
+/// saved. 0 where it cannot be told.
+#[cfg(not(windows))]
+pub fn buffer_memory() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| memory_total(&text)).unwrap_or(0)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn memory_total(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024 / 1_000_000)
 }
 
 fn runs(program: &str, arg: &str) -> Option<String> {
@@ -86,6 +111,7 @@ pub fn gather(cfg: &Config, recorder: &str, socket: &Path) -> Facts {
         hotkey: status.as_ref().and_then(|s| s.hotkey.clone()),
         hotkey_missing: status.as_ref().and_then(|s| s.hotkey_missing.clone()),
         daemon: status.map(|s| (s.state, s.detail)),
+        memory: buffer_memory(),
     }
 }
 
@@ -192,8 +218,24 @@ pub fn assess_on(facts: &Facts, cfg: &Config, platform: Platform) -> Vec<Check> 
             )
         } else {
             let (name, size) = outputs::resolve(source, &facts.monitors);
+            let name = facts.monitors.iter().find(|m| m.name == name).map_or(name.as_str(), Output::label);
             check("Screen capture", Level::Ok, format!("Selected display: {name} at {}\u{00D7}{}.", size.0, size.1), "")
         });
+
+        let (_, native) = outputs::resolve(source, &facts.monitors);
+        let tracks = crate::recorder::tracks(cfg).len() as u32;
+        if cfg.capture.shorter_for_memory(native, tracks, facts.memory).is_some() {
+            out.push(check(
+                "Memory",
+                Level::Warning,
+                format!(
+                    "The clip being kept ready takes about {:.1} GB of this computer's {:.0} GB while capturing.",
+                    cfg.capture.buffer_megabytes(native, tracks) as f64 / 1024.,
+                    facts.memory as f64 / 1024.
+                ),
+                "Shorten the clip length, or lower the quality, in Settings.",
+            ));
+        }
 
         if cfg.audio.chat {
             out.push(if facts.app_audio {
@@ -330,7 +372,7 @@ mod tests {
             recorder_installed: true,
             probe_failed: false,
             codecs: vec!["h264".into(), "hevc".into(), "h264_vulkan".into()],
-            monitors: vec![Output { name: "DP-1".into(), size: (2560, 1440) }],
+            monitors: vec![Output { name: "DP-1".into(), size: (2560, 1440), model: "M27Q".into() }],
             app_audio: true,
             ffmpeg: true,
             ffprobe: true,
@@ -340,7 +382,21 @@ mod tests {
             daemon: Some(("idle".into(), None)),
             hotkey: None,
             hotkey_missing: None,
+            memory: 32_000,
         }
+    }
+
+    #[test]
+    fn a_buffer_that_takes_much_of_the_memory_is_a_warning() {
+        assert_eq!(memory_total("MemTotal:       16384000 kB\nMemFree: 1 kB\n"), Some(16_777));
+        assert_eq!(memory_total("nothing"), None);
+        let mut cfg = Config::default();
+        let named = |cfg: &Config| assess_all(&healthy(), cfg).into_iter().find(|c| c.name == "Memory");
+        assert_eq!(named(&cfg), None);
+        cfg.capture.buffer_secs = 600;
+        let found = named(&cfg).unwrap();
+        assert_eq!(found.level, Level::Warning);
+        assert!(found.detail.contains("4.4 GB of this computer's 31 GB"), "{}", found.detail);
     }
 
     /// The checks in Linux's words, which most of these tests are about.
@@ -357,7 +413,7 @@ mod tests {
         let checks = assess_all(&healthy(), &Config::default());
         assert_eq!(worst(&checks), Level::Ok, "{checks:#?}");
         assert!(checks.iter().all(|c| c.fix.is_empty()));
-        assert!(checks.iter().any(|c| c.detail == "Selected display: DP-1 at 2560\u{00D7}1440."));
+        assert!(checks.iter().any(|c| c.detail == "Selected display: M27Q at 2560\u{00D7}1440."));
         assert!(checks.iter().any(|c| c.detail == "Your GPU records H.264, HEVC."));
     }
 

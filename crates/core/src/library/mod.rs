@@ -3,9 +3,11 @@
 
 pub mod db;
 pub mod probe;
+pub mod sessions;
 
 pub use db::{Changes, Clip, Details, Filter, Library, LibraryError, Order, Shelf, TagCount, tags_from};
 pub use probe::{Meta, probe};
+pub use sessions::{Session, sessions};
 
 use crate::games::{DESKTOP, folder_name};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};

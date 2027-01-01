@@ -48,6 +48,15 @@ FocusScope {
         Settings.inspectPreviews(false)
         if (openGames) Qt.callLater(openGameSection)
     }
+    // Moonrise shows one section at a time; the others are all on one page.
+    function onPage(group) { return !Theme.moonrise || sidebar.sections[sidebar.place]?.group === group }
+    // A whole theme at once: every colour that differs is set.
+    function wear(palette) {
+        for (const key of ["accent", "action", "background", "line"]) {
+            const value = palette[key] || ""
+            if ((page.cfg[Theme.paletteKey][key] || "") !== value) { page.set(Theme.paletteKey, key, value) }
+        }
+    }
     function openGameSection() {
         if (Theme.liquid) sidebar.showGroup(gamesGroup)
         else sidebar.reveal(gamesGroup, -1)
@@ -133,6 +142,29 @@ FocusScope {
                 key: key,
                 label: key.charAt(0).toUpperCase() + key.slice(1),
                 words: words[key],
+                videoMbps: (e.kbps || 0) / 1000,
+                megabytes: ((e.kbps || 0) + 128 * (e.tracks || 0)) * 60 / 8 / 1000
+            }
+        })
+    }
+    // The formats this graphics card records, the one to suggest first.
+    readonly property var formats: {
+        const kinds = [
+            { key: "av1", label: "AV1", words: "The smallest clips, and the least memory. Some older programs cannot open it." },
+            { key: "h264", label: "H.264", words: "Opens everywhere. Choose it if you send clips as they are, without exporting." },
+            { key: "hevc", label: "HEVC", words: "Only a little smaller than H.264, and many apps cannot open it. Rarely worth it." }
+        ]
+        return kinds.filter(c => machine.codecs.indexOf(c.key) >= 0 || c.key === cfg.capture.codec || c.key === "h264").map(c => {
+            const trial = JSON.parse(JSON.stringify(cfg))
+            trial.capture.codec = c.key
+            const e = JSON.parse(Settings.estimate(JSON.stringify(trial)))
+            const missing = machine.known && machine.recorder && machine.codecs.indexOf(c.key) < 0
+            return {
+                key: c.key,
+                label: c.label,
+                best: c.key === machine.best,
+                tag: missing ? "Not on your graphics card" : "",
+                words: c.words,
                 videoMbps: (e.kbps || 0) / 1000,
                 megabytes: ((e.kbps || 0) + 128 * (e.tracks || 0)) * 60 / 8 / 1000
             }
@@ -240,11 +272,11 @@ FocusScope {
             text: "Settings"
             color: Theme.liquid ? Theme.text : Theme.accentWords
             moonrise: Theme.moonrise
-            displayFamily: Theme.editorial
+            displayFamily: ""
             bodyFamily: Theme.family
             classicFamily: Theme.titleFamily
             classicSize: Theme.liquid ? 23 : 26
-            displaySize: 38
+            displaySize: 24
             classicWeight: Theme.liquid ? Font.DemiBold : Font.Normal
             classicCaps: Theme.liquid ? Font.MixedCase : Font.AllUppercase
         }
@@ -306,8 +338,14 @@ FocusScope {
         // A click can reveal several short sections at the same end position.
         // Retain the requested section until the user scrolls independently.
         property int target: -1
+        // The one section that is open, in Moonrise.
+        property int place: {
+            const at = Qt.application.arguments.indexOf("--section")
+            return at >= 0 ? Math.max(0, parseInt(Qt.application.arguments[at + 1]) || 0) : 0
+        }
         function offset(group) { return body.y + group.parent.y + group.y }
         readonly property int current: {
+            if (Theme.moonrise) return place
             if (target >= 0) return target
             if (scroller.atYEnd && scroller.contentY > 0) return sections.length - 1
             for (let i = sections.length - 1; i > 0; --i) {
@@ -325,6 +363,15 @@ FocusScope {
         function reveal(group, index) {
             scroller.cancelFlick()
             glide.stop()
+            if (Theme.moonrise) {
+                const next = sections.findIndex(section => section.group === group)
+                if (next >= 0 && next !== place) { place = next; turn.restart() }
+                header.jumping = true
+                group.focusTitle()
+                header.jumping = false
+                scroller.contentY = 0
+                return
+            }
             header.jumping = true
             group.focusTitle()
             header.jumping = false
@@ -402,6 +449,11 @@ FocusScope {
         // sidebar, so each heading has a distinct vertical position.
         Flow {
             id: body
+            // A page comes up into its place as it is turned to.
+            NumberAnimation on rise { id: turn; running: false; from: 1; to: 0; duration: Theme.quiet ? 0 : 320; easing.type: Easing.OutCubic }
+            property real rise: 0
+            opacity: 1 - rise
+            transform: Translate { y: 18 * body.rise }
             readonly property bool wide: !Theme.liquid && scroller.width >= 1180
             readonly property real column: wide ? Math.floor((width - spacing) / 2) : width
             y: Theme.liquid ? 18 : 28
@@ -438,17 +490,21 @@ FocusScope {
             }
 
             Column {
+            visible: !Theme.moonrise || sidebar.place < 4
             width: body.column
             spacing: Theme.liquid ? 22 : 28
 
             SettingGroup {
                 id: clipsGroup
+                visible: page.onPage(clipsGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroLength { seconds: page.cfg.capture.buffer_secs; key: page.keyHeld || page.cfg.capture.hotkey || "Alt+F9" } }
                 highlighted: Theme.liquid ? page.activeSection === clipsGroup : titleFocused
                 title: "Clips"
                 SettingRow {
                     label: "Clip length"
-                    note: "How far back a clip reaches. " + (Qt.platform.os === "windows" ? "Temporary disk space, about " : "Memory, about ")
-                        + Theme.size((page.estimate.megabytes || 0) * 1024 * 1024) + " while capturing."
+                    note: "How far back a clip reaches." + (page.estimate.fits ? "" : " Memory, about "
+                        + Theme.size((page.estimate.megabytes || 0) * 1024 * 1024) + " while capturing.")
                     stacked: true
                     Row {
                         spacing: 16
@@ -479,6 +535,13 @@ FocusScope {
                             font.pixelSize: Theme.body
                         }
                     }
+                }
+                MemoryNote {
+                    estimate: page.estimate
+                    length: page.lengthWords(page.cfg.capture.buffer_secs)
+                    suggestion: page.lengthWords(page.estimate.fits || 0)
+                    smaller: page.machine.best === "av1" && page.cfg.capture.codec === "h264"
+                    onShorten: page.set("capture", "buffer_secs", page.estimate.fits)
                 }
                 SettingRow {
                     label: "Capture"
@@ -549,6 +612,17 @@ FocusScope {
 
             SettingGroup {
                 id: videoGroup
+                visible: page.onPage(videoGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroFrame {
+                    options: page.sizeOptions()
+                    value: page.cfg.capture.resolution
+                    pixelsWide: page.estimate.width || 0
+                    pixelsHigh: page.estimate.height || 0
+                    fps: page.cfg.capture.fps
+                    perMinute: page.qualities.find(q => q.key === page.cfg.capture.quality)?.megabytes ?? 0
+                    onChosen: key => page.set("capture", "resolution", key)
+                } }
                 highlighted: Theme.liquid ? page.activeSection === videoGroup : titleFocused
                 title: "Video"
                 SettingRow {
@@ -587,97 +661,42 @@ FocusScope {
                             value: page.cfg.capture.quality
                             onChosen: key => page.set("capture", "quality", key)
                         }
-                        Column {
-                            width: parent.width
-                            spacing: 7
-                            Repeater {
-                                model: page.qualities
-                                Item {
-                                    id: meaning
-                                    required property var modelData
-                                    readonly property bool on: page.cfg.capture.quality === modelData.key
-                                    width: parent.width
-                                    height: Math.max(meant.implicitHeight, 16)
-                                    Text {
-                                        width: 64
-                                        text: meaning.modelData.label
-                                        color: meaning.on ? Theme.accentWords : Theme.textDim
-                                        font.family: Theme.family
-                                        font.pixelSize: Theme.small
-                                        font.weight: Font.DemiBold
-                                    }
-                                    Text {
-                                        id: meant
-                                        x: 72
-                                        width: parent.width - 72 - (Theme.liquid ? rate.width + 12 : 150) - (meter.visible ? meter.width + 16 : 0)
-                                        text: meaning.modelData.words
-                                        wrapMode: Text.WordWrap
-                                        color: meaning.on ? Theme.text : Theme.textFaint
-                                        font.family: Theme.family
-                                        font.pixelSize: Theme.small
-                                        lineHeight: 1.25
-                                    }
-                                    // Relative disk use for equal recording lengths.
-                                    Rectangle {
-                                        id: meter
-                                        visible: Theme.moonrise && meaning.width >= 780
-                                        anchors.right: rate.left
-                                        anchors.rightMargin: 16
-                                        anchors.verticalCenter: rate.verticalCenter
-                                        width: Math.min(140, parent.width * 0.125)
-                                        height: 5
-                                        radius: 3
-                                        color: Theme.raised
-                                        Rectangle {
-                                            width: parent.width * Math.min(1, meaning.modelData.megabytes /
-                                                Math.max(1, page.qualities[3].megabytes))
-                                            height: parent.height
-                                            radius: 3
-                                            color: meaning.on ? Theme.accentWords : Theme.textFaint
-                                            Behavior on color { ColorAnimation { duration: Theme.quick } }
-                                        }
-                                    }
-                                    Text {
-                                        id: rate
-                                        // Keep every bar on a common origin, even across digit changes.
-                                        width: meter.visible ? Math.max(180, implicitWidth) : implicitWidth
-                                        horizontalAlignment: Text.AlignRight
-                                        anchors.right: parent.right
-                                        readonly property string sizePerMinute: Theme.size(meaning.modelData.megabytes * 1024 * 1024)
-                                        text: Theme.liquid
-                                            ? meaning.modelData.videoMbps.toFixed(1) + " Mbit/s  ·  ~" + sizePerMinute + "/min"
-                                            : "about " + sizePerMinute + " a minute"
-                                        color: meaning.on ? Theme.text : Theme.textFaint
-                                        font.family: Theme.monoFamily
-                                        font.pixelSize: Theme.small
-                                        font.features: { "tnum": 1 }
-                                    }
-                                }
-                            }
-                        }
+                        MeaningRows { width: parent.width; rows: page.qualities; value: page.cfg.capture.quality }
                     }
                 }
                 SettingRow {
                     label: "Format"
-                    note: page.cfg.capture.codec === "h264"
-                        ? "H.264 plays everywhere, also when a clip is shared as it is."
-                        : "Smaller for the same picture, but some apps cannot play it. Exports are always H.264."
-                    Segmented {
-                        shell: Theme.liquid
-                        options: [
-                            { key: "h264", label: "H.264" }, { key: "hevc", label: "HEVC" }, { key: "av1", label: "AV1" }
-                        ].filter(c => page.machine.codecs.indexOf(c.key) >= 0 || c.key === page.cfg.capture.codec || c.key === "h264")
-                        value: page.cfg.capture.codec
-                        onChosen: key => page.set("capture", "codec", key)
+                    note: page.machine.best
+                        ? "Not sure? Use the one marked best for this PC. All three look the same, and exported clips are always H.264, which plays everywhere."
+                        : "All three look the same, and exported clips are always H.264, which plays everywhere."
+                    stacked: true
+                    Column {
+                        width: parent.width
+                        spacing: 12
+                        Segmented {
+                            shell: Theme.liquid
+                            width: Theme.liquid ? parent.width : implicitWidth
+                            options: page.formats.map(f => ({ key: f.key, label: f.label + (f.best ? " · Best for this PC" : "") }))
+                            value: page.cfg.capture.codec
+                            onChosen: key => page.set("capture", "codec", key)
+                        }
+                        MeaningRows { width: parent.width; rows: page.formats; value: page.cfg.capture.codec }
                     }
+                }
+                MemoryNote {
+                    estimate: page.estimate
+                    length: page.lengthWords(page.cfg.capture.buffer_secs)
+                    suggestion: page.lengthWords(page.estimate.fits || 0)
+                    smaller: page.machine.best === "av1" && page.cfg.capture.codec === "h264"
+                    onShorten: page.set("capture", "buffer_secs", page.estimate.fits)
                 }
                 SettingRow {
                     id: monitor
                     readonly property string selectedSource: page.cfg.capture.source
                     readonly property var displays: {
-                        const options = [{ key: "screen", label: "Largest" }]
+                        const options = [{ key: "screen", label: "Automatic" + (page.machine.largest ? " (" + page.machine.largest + ")" : "") }]
                         for (const m of page.machine.monitors) {
-                            options.push({key: m.name, label: m.name + "  " + m.width + "×" + m.height})
+                            options.push({key: m.name, label: m.label + (Theme.liquid ? "  " + m.width + "×" + m.height : "")})
                         }
                         if (Theme.liquid && page.machine.known && !options.some(o => o.key === monitor.selectedSource)) {
                             const portal = monitor.selectedSource === "portal"
@@ -688,7 +707,8 @@ FocusScope {
                     }
                     visible: page.machine.monitors.length > 1 || (Theme.liquid && page.machine.known && selectedSource !== "screen")
                     label: "Monitor"
-                    note: displays.some(o => o.bad) ? "The selected monitor is disconnected. Choose a connected display or Largest." : ""
+                    stacked: !Theme.liquid
+                    note: displays.some(o => o.bad) ? "The selected monitor is disconnected. Choose a connected display or Automatic." : ""
                     Dropdown {
                         fieldLabel: monitor.label
                         visible: Theme.liquid
@@ -715,6 +735,15 @@ FocusScope {
 
             SettingGroup {
                 id: soundGroup
+                visible: page.onPage(soundGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroSound {
+                    lanes: [
+                        { label: "Game", note: page.splitChat ? "Everything but the voices" : "Everything that plays", on: page.cfg.audio.game, gain: 1 },
+                        { label: "Voice chat", note: page.cfg.audio.voice_apps.join(", "), on: page.splitChat, gain: 1 },
+                        { label: "Microphone", note: "Your voice", on: page.cfg.audio.microphone, gain: 1 }
+                    ]
+                } }
                 highlighted: Theme.liquid ? page.activeSection === soundGroup : titleFocused
                 title: "Sound"
                 SettingRow {
@@ -820,6 +849,12 @@ FocusScope {
 
             SettingGroup {
                 id: editingGroup
+                visible: page.onPage(editingGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroSound {
+                    figures: true
+                    lanes: [["game_volume", "Game"], ["chat_volume", "Voice chat"], ["microphone_volume", "Microphone"]].map(([key, label]) => ({ label: label, gain: page.cfg.editor ? page.cfg.editor[key] : 1, on: true }))
+                } }
                 highlighted: Theme.liquid ? page.activeSection === editingGroup : titleFocused
                 title: "Editing"
                 SettingRow {
@@ -880,11 +915,15 @@ FocusScope {
             }
 
             Column {
+            visible: !Theme.moonrise || sidebar.place >= 4
             width: body.column
             spacing: Theme.liquid ? 22 : 28
 
             SettingGroup {
                 id: gamesGroup
+                visible: page.onPage(gamesGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroGames { added: page.cfg.games.added; onAdd: addGame.ask() } }
                 highlighted: Theme.liquid ? page.activeSection === gamesGroup : titleFocused
                 title: "Games"
                 SettingRow {
@@ -892,7 +931,7 @@ FocusScope {
                     note: Qt.platform.os === "windows"
                         ? "Games from Steam, Epic, GOG, Ubisoft, Battle.net, the EA app, Riot, Rockstar and Xbox are found by themselves. For one that is not, start it, then add it here: Zenith knows it by its program from then on."
                         : "Steam games are found by themselves. For one that is not, start it, then add it here: Zenith knows it by its program from then on."
-                    Btn { implicitHeight: 32; icon: "plus"; text: "Add a game"; onClicked: addGame.ask() }
+                    Btn { visible: !Theme.moonrise; implicitHeight: 32; icon: "plus"; text: "Add a game"; onClicked: addGame.ask() }
                 }
                 Repeater {
                     model: page.cfg.games.added
@@ -913,6 +952,9 @@ FocusScope {
 
             SettingGroup {
                 id: feedbackGroup
+                visible: page.onPage(feedbackGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroAlert { sound: page.cfg.feedback.sound; notification: page.cfg.feedback.notification; lengthWords: page.lengthWords(page.cfg.capture.buffer_secs) } }
                 highlighted: Theme.liquid ? page.activeSection === feedbackGroup : titleFocused
                 title: Theme.liquid ? "Clip alerts" : "When a clip is saved"
                 SettingRow {
@@ -927,6 +969,13 @@ FocusScope {
 
             SettingGroup {
                 id: colorsGroup
+                visible: page.onPage(colorsGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroTheme {
+                    palette: page.cfg[Theme.paletteKey]
+                    onChosen: palette => page.wear(palette)
+                    onMix: key => { if (page.flush()) { picker.choose({ accent: highlightChoice, action: controlChoice, background: backgroundChoice, line: lineChoice }[key]) } }
+                } }
                 highlighted: Theme.liquid ? page.activeSection === colorsGroup : titleFocused
                 title: Theme.liquid ? "Appearance" : "Colours"
                 SettingRow {
@@ -1039,6 +1088,19 @@ FocusScope {
 
             SettingGroup {
                 id: checksGroup
+                visible: page.onPage(checksGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroMoon {
+                    readonly property var checks: setupChecks.report.checks || []
+                    readonly property int wrong: checks.filter(c => c.level === "problem").length
+                    readonly property int unsure: checks.filter(c => c.level === "warning").length
+                    figure: setupChecks.report.worst === "checking" ? "Checking" : wrong ? (wrong === 1 ? "1 problem" : wrong + " problems") : unsure ? "Almost" : "Ready"
+                    words: setupChecks.report.worst === "checking" ? "Looking at what clipping needs on this computer."
+                        : wrong ? "Clips may not be saved until " + (wrong === 1 ? "this is" : "these are") + " put right."
+                        : unsure ? (unsure === 1 ? "One thing could be better. Clips work." : unsure + " things could be better. Clips work.")
+                        : "Everything clipping needs is in place."
+                    glow: setupChecks.report.worst === "checking" ? 0.4 : wrong ? 0 : unsure ? 0.7 : 1
+                } }
                 highlighted: Theme.liquid ? page.activeSection === checksGroup : titleFocused
                 title: "Setup check"
                 Checks { id: setupChecks; onSay: message => page.say(message) }
@@ -1074,8 +1136,10 @@ FocusScope {
             // On Windows the recorder listens for the key itself.
             SettingGroup {
                 id: windowsGroup
+                paged: Theme.moonrise
+                opening: Component { HeroKeys { combination: page.cfg.capture.hotkey || "Alt+F9" } }
                 highlighted: Theme.liquid ? page.activeSection === windowsGroup : titleFocused
-                visible: Qt.platform.os === "windows"
+                visible: Qt.platform.os === "windows" && page.onPage(windowsGroup)
                 title: "Shortcut"
                 SettingRow {
                     label: "Clip key"
@@ -1106,8 +1170,10 @@ FocusScope {
 
             SettingGroup {
                 id: linuxGroup
+                paged: Theme.moonrise
+                opening: Component { HeroKeys { combination: page.keyHeld || page.cfg.capture.hotkey || "Alt+F9" } }
                 highlighted: Theme.liquid ? page.activeSection === linuxGroup : titleFocused
-                visible: Qt.platform.os !== "windows"
+                visible: Qt.platform.os !== "windows" && page.onPage(linuxGroup)
                 title: "Shortcut"
                 // The desktop is asked for the key, where it can be asked
                 // (it may show a question of its own, and may give another
@@ -1134,6 +1200,16 @@ FocusScope {
 
             SettingGroup {
                 id: updatesGroup
+                visible: page.onPage(updatesGroup)
+                paged: Theme.moonrise
+                opening: Component { HeroMoon {
+                    figure: page.up.current
+                    words: page.up.state === "current" ? "This is the newest version."
+                        : page.up.state === "available" ? "Version " + page.up.latest + " is out."
+                        : page.up.state === "downloading" ? "Fetching version " + page.up.latest + ", " + Math.round(page.up.progress * 100) + "%"
+                        : page.up.state === "ready" ? "Version " + page.up.latest + " starts the next time Zenith does."
+                        : "The version you are running."
+                } }
                 highlighted: Theme.liquid ? page.activeSection === updatesGroup : titleFocused
                 title: "Updates"
                 SettingRow {
@@ -1225,6 +1301,8 @@ FocusScope {
     }
 
     FormaColorPicker { id: picker }
+    // `--mix`: the picker open, for a look at it in a test's own folder.
+    Timer { interval: 1800; running: Qt.application.arguments.includes("--mix") && Qt.application.arguments.includes("--forma-demo"); onTriggered: picker.choose(highlightChoice) }
     DiagnosticPreview {
         id: report
         onClosed: reviewButton.forceActiveFocus()

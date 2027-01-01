@@ -20,6 +20,11 @@ Flickable {
     // The space between two rows, and the room kept free under the last.
     property real gap: 0
     property real endSpace: 40
+    // Room over the first row for something that scrolls away with the list,
+    // and how much of the view's top edge lies under a bar of the page's own.
+    property real headSpace: 0
+    onHeadSpaceChanged: place()
+    property real topCover: 0
     // The shortest a row can be: how many are kept ready follows from it.
     property real smallest: 100
     // Rows are made ready this far before they scroll into sight.
@@ -30,7 +35,7 @@ Flickable {
     onRowsChanged: place()
     function place() {
         const starts = new Array(rows.length + 1)
-        let y = 0
+        let y = headSpace
         for (let i = 0; i < rows.length; i++) {
             starts[i] = y
             y += base + rows[i].h + gap
@@ -56,8 +61,8 @@ Flickable {
     function reveal(index) {
         if (index < 0 || index >= rows.length) { return }
         const top = tops[index]
-        if (top < contentY) {
-            contentY = Math.max(0, top - gap)
+        if (top < contentY + topCover) {
+            contentY = Math.max(0, top - gap - topCover)
         } else if (top + base + rows[index].h > contentY + height - endSpace) {
             // Clear of whatever lies over the foot of the list.
             contentY = top + base + rows[index].h - height + endSpace

@@ -25,9 +25,9 @@ pub fn logs_dir() -> PathBuf {
     if cfg!(windows) { data_dir().join("logs") } else { data_dir() }
 }
 
-/// Where the pieces of the replay buffer are kept: a folder of this run's
-/// own, so two recorders never clear each other's pieces. On Windows they
-/// sit together under `ring`, where one that was left behind is found.
+/// Where the pieces of a clip are joined: a folder of this run's own, there
+/// only while a clip is being saved. On Windows they sit together under
+/// `ring`, where one that was left behind is found.
 pub fn ring_dir() -> PathBuf {
     let pid = std::process::id();
     if cfg!(windows) { rings_dir().join(pid.to_string()) } else { data_dir().join(format!("zenith-rec-ring-{pid}")) }
@@ -58,14 +58,14 @@ pub fn build_has_app_audio(build: Option<u32>) -> bool {
 
 /// Ask that the calling thread runs before ordinary ones. A game takes
 /// every processor it can get, and a thread that reads the sound devices
-/// late has gaps to show for it. Does nothing where there is no Windows.
+/// late, or keeps ffmpeg waiting, has gaps to show for it. Does nothing where there is no Windows.
 pub fn prefer_this_thread() {
     #[cfg(windows)]
     {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         // SAFETY: the pseudo-handle of the calling thread is always valid.
         if let Err(err) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } {
-            crate::note!("sound: its thread could not be put before the others ({err})");
+            crate::note!("a thread could not be put before the others ({err})");
         }
     }
 }
@@ -130,6 +130,18 @@ impl ChildLeash {
             crate::note!("ffmpeg could not be tied to this process ({err}); it may outlive a crash");
         }
     }
+}
+
+/// The memory no program is using, in bytes. The tests say how much there
+/// is with `ZENITH_REC_TEST_FREE_MEMORY`.
+pub fn free_memory() -> u64 {
+    if let Some(pretend) = std::env::var("ZENITH_REC_TEST_FREE_MEMORY").ok().and_then(|v| v.trim().parse().ok()) {
+        return pretend;
+    }
+    // Where it cannot be told, the buffer is as long as was asked for.
+    let Ok(mut system) = sysinfo::System::new() else { return u64::MAX };
+    system.refresh_memory();
+    system.available_memory()
 }
 
 /// The room left for this user on the disk `dir` is on (or will be, when

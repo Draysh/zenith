@@ -36,7 +36,8 @@ pub fn run(argv: Vec<String>) -> ExitCode {
         args::Command::Record(options) => recorder::run(options),
         args::Command::ListCaptureOptions => {
             for monitor in monitors::list() {
-                println!("{}|{}x{}", monitor.name, monitor.size.0, monitor.size.1);
+                let model = if monitor.model.is_empty() { String::new() } else { format!("|{}", monitor.model) };
+                println!("{}|{}x{}{model}", monitor.name, monitor.size.0, monitor.size.1);
             }
             ExitCode::SUCCESS
         }

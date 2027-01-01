@@ -2,6 +2,7 @@
 //! the monitors (their names and sizes) and the codecs the GPU encodes.
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -51,19 +52,77 @@ fn ask(recorder: &str, question: &str) -> Option<(bool, String)> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Output {
+    /// The plug it is on, which is what the recorder knows it by.
     pub name: String,
     pub size: (u32, u32),
+    /// The name on the monitor itself (`M27Q`); empty when it gives none.
+    pub model: String,
+}
+
+impl Output {
+    /// What a person is shown: the monitor's own name, or else its plug.
+    pub fn label(&self) -> &str {
+        if self.model.is_empty() { &self.name } else { &self.model }
+    }
+}
+
+/// What a laptop's own screen is called. The name it gives is the panel's
+/// part number, which nobody knows it by.
+pub const BUILT_IN: &str = "Built-in display";
+
+/// The name in what a monitor tells about itself (its EDID).
+fn edid_name(edid: &[u8]) -> Option<String> {
+    if !edid.starts_with(&[0, 255, 255, 255, 255, 255, 255, 0]) {
+        return None;
+    }
+    // Four blocks of 18 bytes, one of which may be marked as the name.
+    let block = edid.get(54..126)?.chunks_exact(18).find(|b| b.starts_with(&[0, 0, 0, 0xFC, 0]))?;
+    let text = block[5..].split(|&b| b == b'\n').next()?;
+    let name: String = text.iter().map(|&b| b as char).filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// Give each of `outputs` the name its monitor goes by. Windows' recorder
+/// has already told it; Linux keeps what each monitor says about itself in
+/// `drm`. Two alike are told apart by the plug they are on.
+fn name_them(outputs: &mut [Output], drm: &Path) {
+    let cards: Vec<_> = std::fs::read_dir(drm).into_iter().flatten().flatten().collect();
+    for output in outputs.iter_mut().filter(|o| o.model.is_empty()) {
+        if ["eDP-", "LVDS-", "DSI-"].iter().any(|plug| output.name.starts_with(plug)) {
+            output.model = BUILT_IN.into();
+            continue;
+        }
+        // `card1-DP-1` is DP-1 on the second graphics card.
+        let found = cards.iter().filter(|card| card.file_name().to_string_lossy().split_once('-').is_some_and(|(_, plug)| plug == output.name));
+        output.model = found.filter_map(|card| edid_name(&std::fs::read(card.path().join("edid")).ok()?)).next().unwrap_or_default();
+    }
+    let models: Vec<String> = outputs.iter().map(|o| o.model.clone()).collect();
+    for output in outputs {
+        if !output.model.is_empty() && models.iter().filter(|m| **m == output.model).count() > 1 {
+            output.model = format!("{} ({})", output.model, output.name);
+        }
+    }
+}
+
+/// The recorder's list with the monitors' own names.
+pub fn named(text: &str) -> Vec<Output> {
+    let mut outputs = parse(text);
+    let drm = std::env::var_os("ZENITH_DISPLAYS").map_or_else(|| PathBuf::from("/sys/class/drm"), PathBuf::from);
+    name_them(&mut outputs, &drm);
+    outputs
 }
 
 /// Read the recorder's `--list-capture-options`: a line a monitor,
-/// `DP-1|2560x1440`, among other things it can capture (`region`, `portal`).
+/// `DP-1|2560x1440` and on Windows its own name after that, among other things it can capture (`region`, `portal`).
 pub fn parse(text: &str) -> Vec<Output> {
     text.lines()
         .filter_map(|line| {
-            let (name, size) = line.trim().split_once('|')?;
+            let mut parts = line.trim().splitn(3, '|');
+            let (name, size) = (parts.next()?, parts.next()?);
+            let model = parts.next().unwrap_or_default().trim().to_string();
             let (w, h) = size.split_once('x')?;
             let size = (w.parse().ok()?, h.parse().ok()?);
-            (size.0 > 0 && size.1 > 0).then(|| Output { name: name.to_string(), size })
+            (size.0 > 0 && size.1 > 0).then(|| Output { name: name.to_string(), size, model })
         })
         .collect()
 }
@@ -71,7 +130,7 @@ pub fn parse(text: &str) -> Vec<Output> {
 /// The monitors the recorder can capture, as it sees them (a turned monitor
 /// has its sides swapped). Empty when it cannot be asked.
 pub fn list(recorder: &str) -> Vec<Output> {
-    ask(recorder, "--list-capture-options").map(|(_, text)| parse(&text)).unwrap_or_default()
+    ask(recorder, "--list-capture-options").map(|(_, text)| named(&text)).unwrap_or_default()
 }
 
 /// Read the codecs out of the recorder's `--info`: the lines of its
@@ -217,7 +276,38 @@ mod tests {
     }
 
     fn out(name: &str, w: u32, h: u32) -> Output {
-        Output { name: name.into(), size: (w, h) }
+        Output { name: name.into(), size: (w, h), model: String::new() }
+    }
+
+    fn edid(name: &str) -> Vec<u8> {
+        let mut edid = vec![0u8; 128];
+        edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+        edid[90..95].copy_from_slice(&[0, 0, 0, 0xFC, 0]);
+        edid[95..108].copy_from_slice(&format!("{name}\n            ").as_bytes()[..13]);
+        edid
+    }
+
+    #[test]
+    fn a_monitor_tells_its_name() {
+        assert_eq!(edid_name(&edid("M27Q")).as_deref(), Some("M27Q"));
+        assert_eq!(edid_name(&edid("DELL U2720QM!")).as_deref(), Some("DELL U2720QM!"), "the longest there can be");
+        assert_eq!(edid_name(&edid("")), None);
+        assert_eq!(edid_name(&edid("M27Q")[..100]), None, "cut short");
+        assert_eq!(edid_name(&[0; 128]), None);
+    }
+
+    #[test]
+    fn monitors_go_by_their_own_names() {
+        let drm = tempfile::tempdir().unwrap();
+        for (plug, name) in [("card1-DP-1", "M27Q"), ("card1-DP-2", "Twin"), ("card1-HDMI-A-1", "Twin"), ("card1-eDP-1", "B156HAN02")] {
+            std::fs::create_dir(drm.path().join(plug)).unwrap();
+            std::fs::write(drm.path().join(plug).join("edid"), edid(name)).unwrap();
+        }
+        let mut outs = parse("DP-1|2560x1440\nDP-2|1920x1080\nHDMI-A-1|1920x1080\neDP-1|1920x1080\nDP-3|1920x1080\nDISPLAY1|1920x1080|Odyssey G7\n");
+        name_them(&mut outs, drm.path());
+        let labels: Vec<_> = outs.iter().map(Output::label).collect();
+        assert_eq!(labels, ["M27Q", "Twin (DP-2)", "Twin (HDMI-A-1)", BUILT_IN, "DP-3", "Odyssey G7"]);
+        assert_eq!(resolve("DP-2", &outs).0, "DP-2", "the setting stays the plug");
     }
 
     #[test]

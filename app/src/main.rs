@@ -67,6 +67,9 @@ fn main() {
         if let Some(folder) = test.filter(|t| t.ours) {
             let _ = std::fs::remove_dir_all(folder.root);
         }
+        // The window's pictures are read on a thread of the engine's own.
+        // It is seen to an end too: leaving under it is a crash.
+        drop(engine);
         // Closed as it should: a start without this line after it did not.
         eprintln!("{}", zenith_core::applog::closed());
         std::process::exit(code);

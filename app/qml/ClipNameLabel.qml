@@ -14,6 +14,7 @@ Item {
     readonly property bool hasStamp: Theme.moonrise && savedAt > 0 &&
         (sourceOnly || automaticTitle(title, game)) && width > stamp.implicitWidth + 48
 
+    // How wide the name and its date are side by side, where there is a date.
     function automaticTitle(title, game) {
         return game !== "" && title.startsWith(game + " ") &&
             /^\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}( \(\d+\))?$/.test(title.slice(game.length + 1))
@@ -25,6 +26,7 @@ Item {
         text: label.hasStamp ? label.game : label.title
         textFormat: Text.PlainText
         font: label.font
+        rightPadding: label.font.italic ? Math.ceil(label.font.pixelSize * 0.15) : 0
         elide: label.hasStamp ? Text.ElideRight : label.elide
         color: Theme.text
         Accessible.ignored: true
@@ -34,7 +36,7 @@ Item {
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         visible: label.hasStamp
-        text: new Date(label.savedAt * 1000).toLocaleString(Qt.locale(), "d MMM · HH:mm")
+        text: new Date(label.savedAt * 1000).toLocaleString(Theme.tongue, "d MMM · HH:mm")
         font.family: Theme.family
         font.pixelSize: 13
         color: Theme.textDim

@@ -10,18 +10,20 @@ Item {
     required property bool mixing
     required property real position
     required property real duration
+    // What is left of the clip, said beside the tools when parts are cut.
+    property string kept: ""
     signal mixer()
     Row {
         visible: !bar.cinema
         anchors.verticalCenter: parent.verticalCenter
         spacing: 20
         Text {
+            visible: !Theme.moonrise
             text: bar.mixing ? "Mixer" : "Timeline"
             anchors.verticalCenter: parent.verticalCenter
-            font.family: Theme.moonrise ? Theme.editorial : Theme.titleFamily
-            font.weight: Theme.moonrise ? Font.Normal : Font.DemiBold
-            font.italic: Theme.moonrise
-            font.pixelSize: Theme.moonrise ? 28 : 22
+            font.family: Theme.titleFamily
+            font.weight: Font.DemiBold
+            font.pixelSize: 22
             color: Theme.text
         }
         Btn {
@@ -30,6 +32,12 @@ Item {
             tip: "Show all audio tracks (M)"
             icon: "tracks"; width: 102; height: 34
             onClicked: bar.mixer()
+        }
+        Text {
+            visible: Theme.moonrise && !bar.mixing && bar.kept !== "" && bar.barX > 290
+            anchors.verticalCenter: parent.verticalCenter
+            text: bar.kept
+            color: Theme.textDim; font.family: Theme.family; font.pixelSize: 15; font.features: { "tnum": 1 }
         }
         Text {
             visible: bar.mixing

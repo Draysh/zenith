@@ -98,9 +98,10 @@ impl Recorder {
         lines.iter().filter_map(|l| l.split_once(marker)?.1.split(',').next()?.trim().parse().ok()).collect()
     }
 
-    fn ring_dir(&self) -> Option<PathBuf> {
+    /// Where the pieces of a clip are joined: there only while one is saved.
+    fn join_dir(&self) -> Option<PathBuf> {
         let lines = self.stderr.lock().unwrap();
-        lines.iter().find_map(|l| l.split_once(" ring in ").map(|(_, dir)| PathBuf::from(dir.rsplit_once(", about ").map_or(dir, |(path, _)| path).trim())))
+        lines.iter().find_map(|l| l.split_once("; clips are joined in ").map(|(_, dir)| PathBuf::from(dir.trim())))
     }
 
     /// Wait until `ready` holds of what it has logged.
@@ -139,16 +140,16 @@ impl Recorder {
         }
     }
 
-    /// After it has exited: no ffmpeg of its own is left, nor its ring, and
+    /// After it has exited: no ffmpeg of its own is left, nor any piece, and
     /// nothing but clip paths was ever on stdout.
     fn assert_clean(&self) {
         for pid in self.ffmpeg_pids() {
             assert!(!Path::new(&format!("/proc/{pid}")).exists(), "ffmpeg {pid} was left behind:\n{}", self.log());
         }
-        if let Some(ring) = self.ring_dir() {
+        if let Some(dir) = self.join_dir() {
             #[cfg(windows)]
-            assert!(ring.starts_with(self.dir.path().join("local/Zenith/ring")), "unexpected ring location: {}", ring.display());
-            assert!(!ring.exists(), "the ring {} was left behind", ring.display());
+            assert!(dir.starts_with(self.dir.path().join("local/Zenith/ring")), "unexpected place for the pieces: {}", dir.display());
+            assert!(!dir.exists(), "the pieces in {} were left behind", dir.display());
         }
         assert!(self.stdout.try_recv().is_err(), "something more was printed on stdout");
     }
@@ -164,7 +165,7 @@ impl Drop for Recorder {
                 let _ = Command::new("kill").arg(pid.to_string()).status();
             }
         }
-        if let Some(ring) = self.ring_dir().filter(|ring| ring.file_name().is_some_and(|n| n.to_string_lossy().starts_with("zenith-rec-ring-"))) {
+        if let Some(ring) = self.join_dir().filter(|ring| ring.file_name().is_some_and(|n| n.to_string_lossy().starts_with("zenith-rec-ring-"))) {
             let _ = std::fs::remove_dir_all(ring);
         }
     }
@@ -207,6 +208,15 @@ fn probe(clip: &Path) -> (Vec<String>, f64) {
     let kinds = text.lines().filter_map(|l| l.strip_prefix("codec_type=")).map(String::from).collect();
     let duration = text.lines().find_map(|l| l.strip_prefix("duration=")).and_then(|d| d.parse().ok()).unwrap_or(0.0);
     (kinds, duration)
+}
+
+/// The longest and shortest step from one packet of `stream` to the next, in
+/// milliseconds: a clip that hitches where its pieces join shows here.
+fn steps(clip: &Path, stream: &str) -> (f64, f64) {
+    let out = Command::new("ffprobe").args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(clip).output().unwrap();
+    let times: Vec<f64> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split(',').next()?.parse().ok()).collect();
+    let steps = times.windows(2).map(|w| (w[1] - w[0]) * 1000.0);
+    steps.fold((0.0, f64::MAX), |(most, least), step| (step.max(most), step.min(least)))
 }
 
 /// The pitch of the clip's `track`th sound stream, from how often it
@@ -292,18 +302,19 @@ PATH="$REAL_PATH" exec ffmpeg "$@"
     let gate = dir.path().display().to_string();
     let mut rec = Recorder::start_in(dir, "h264", 2, &[], &[("GATE", &gate), ("REAL_PATH", &path), ("PATH", &format!("{gate}:{path}"))]);
     rec.wait_for("frames", |r| r.log().contains("buffer-state ready"));
-    let ring = rec.ring_dir().unwrap();
-    rec.wait_for("a full replay", |_| ring::indices(&ring).len() >= 3);
+    let join = rec.join_dir().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!join.exists(), "nothing is written to a disk until a clip is saved");
     let pid = rec.ffmpeg_pids()[0];
     rec.say("save");
     rec.wait_for("join", |r| r.dir.path().join("joining").exists());
-    // Let several complete replay windows pass while the join is paused.
-    // At most the two pinned pieces and one rolling window must remain.
-    let first = *ring::indices(&ring).last().unwrap();
-    rec.wait_for("bounded rolling window during join", |_| {
-        let pieces = ring::indices(&ring);
-        pieces.last().is_some_and(|&latest| latest >= first + 7) && pieces.len() <= 2 + 2 + ring::SPARE
-    });
+    // The ring moves on by several whole replays while the join is held: what
+    // is being joined stays what it was, and nothing more is written down.
+    let sizes = || ring::on_disk(&join).iter().map(|n| (*n, std::fs::metadata(join.join(format!("piece_{n:09}.ts"))).unwrap().len())).collect::<Vec<_>>();
+    let written = sizes();
+    assert_eq!(written.len(), 2, "{written:?}");
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(sizes(), written);
     assert!(rec.stdout.try_recv().is_err(), "the join must still be held");
     rec.say("stop");
     rec.wait_for("capture to stop", |_| !Path::new(&format!("/proc/{pid}")).exists());
@@ -361,15 +372,35 @@ fn a_clip_left_half_written_by_a_recorder_that_was_killed_is_cleared_away() {
 }
 
 #[test]
-fn a_disk_with_no_room_for_the_buffer_ends_it_with_a_reason_and_code_of_its_own() {
-    // A megabyte free, the test says: no ffmpeg is needed to see that a
-    // buffer does not fit.
-    let mut rec = Recorder::start_in(tempfile::tempdir().unwrap(), "h264", 30, &["default_output"], &[("ZENITH_REC_TEST_FREE_BYTES", "1000000")]);
-    assert_eq!(rec.finish(), Some(3), "{}", rec.log());
-    let log = rec.log();
-    let last = log.lines().last().unwrap_or_default();
-    assert!(last.contains("giving up: no room on the disk for the replay buffer") && last.contains("1 MB are free"), "the last line is the one the daemon shows: {last}");
-    assert!(rec.ffmpeg_pids().is_empty(), "nothing was started");
+fn a_clip_that_does_not_fit_is_answered_and_nothing_is_left_of_it() {
+    if ffmpeg_missing("a disk with no room") {
+        return;
+    }
+    // A megabyte free, the test says. The buffer is in memory and goes on.
+    let mut rec = Recorder::start_in(tempfile::tempdir().unwrap(), "h264", 3, &["default_output"], &[("ZENITH_REC_TEST_FREE_BYTES", "1000000")]);
+    rec.wait_for("frames", |r| r.log().contains("buffer-state ready"));
+    let answer = rec.save();
+    let answer = answer.to_string_lossy();
+    assert!(answer.starts_with("save-failed: no room on the disk for the clip") && answer.contains("1 MB are free"), "{answer}");
+    assert!(!rec.join_dir().unwrap().exists());
+    rec.say("stop");
+    assert_eq!(rec.finish(), Some(0), "{}", rec.log());
+    rec.assert_clean();
+}
+
+#[test]
+fn little_memory_makes_the_clip_shorter_and_not_the_computer_slower() {
+    if ffmpeg_missing("little memory") {
+        return;
+    }
+    // Nothing free: the 128 MB it may always use hold far less than twenty
+    // minutes of this.
+    let mut rec = Recorder::start_in(tempfile::tempdir().unwrap(), "h264", 1200, &[], &[("ZENITH_REC_TEST_FREE_MEMORY", "1000000")]);
+    rec.wait_for("frames", |r| r.log().contains("buffer-state ready"));
+    assert!(rec.log().contains("only 1 MB of memory are free: the buffer may use 134 MB"), "{}", rec.log());
+    assert!(rec.save().is_file());
+    rec.say("stop");
+    assert_eq!(rec.finish(), Some(0), "{}", rec.log());
     rec.assert_clean();
 }
 
@@ -394,7 +425,18 @@ fn the_buffer_survives_ffmpeg_dying() {
     if ffmpeg_missing("restarting ffmpeg") {
         return;
     }
-    let mut rec = Recorder::start(10, &["default_output", "default_input"]);
+    for codec in ["h264", "av1"] {
+        if codec == "av1" && !has_encoder("libsvtav1") {
+            println!("NOTE: restarting an AV1 recording skipped: this ffmpeg has no libsvtav1");
+            continue;
+        }
+        survives_ffmpeg_dying(codec);
+    }
+}
+
+#[cfg(unix)]
+fn survives_ffmpeg_dying(codec: &str) {
+    let mut rec = Recorder::start_with(codec, 10, &["default_output", "default_input"]);
     rec.wait_for("ffmpeg to start", |r| !r.ffmpeg_pids().is_empty());
     std::thread::sleep(Duration::from_millis(3500));
     let first = rec.ffmpeg_pids()[0];
@@ -447,6 +489,11 @@ fn the_other_codecs_are_saved_too() {
         let (kinds, duration) = probe(&clip);
         assert_eq!(kinds, ["video", "audio", "audio"], "{codec}:\n{}", rec.log());
         assert_eq!(video_codec(&clip), codec);
+        // 30 frames a second, and sound in blocks of 1024.
+        for (stream, step) in [("v:0", 1000.0 / 30.0), ("a:0", 1024.0 / 48.0)] {
+            let (most, least) = steps(&clip, stream);
+            assert!(most < step + 1.0 && least > step - 1.0, "{codec} {stream}: {least} to {most} ms, not {step}");
+        }
         assert!((2.5..=3.9).contains(&duration), "{codec}: {duration} s:\n{}", rec.log());
         let (first, second) = (pitch(&clip, 0), pitch(&clip, 1));
         assert!((425.0..455.0).contains(&first) && (850.0..910.0).contains(&second), "{codec}: {first} Hz and {second} Hz");

@@ -501,7 +501,10 @@ impl ffi::Editor {
         let qt = self.qt_thread();
         *export() = Some(cancel.clone());
         std::thread::spawn(move || {
-            let job = Job { input: clip.path.clone(), output: output.clone(), edit, picture, sound };
+            use zenith_core::ipc::{self, Request};
+            let answer = ipc::ask(&paths::socket(), &Request::Status, std::time::Duration::from_millis(500));
+            let beside_game = ipc::status_result(answer).is_some_and(|status| status.game.is_some());
+            let job = Job { input: clip.path.clone(), output: output.clone(), edit, picture, sound, beside_game };
             let progress_qt = qt.clone();
             let mut last = -1.0;
             let result = run_identified(&job, limit, &cancel, move |fraction: f64| {

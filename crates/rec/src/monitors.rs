@@ -18,6 +18,9 @@ pub struct Monitor {
     pub output_idx: Option<u32>,
     /// Windows' handle for it, which Windows.Graphics.Capture takes.
     pub handle: u64,
+    /// The name on the monitor itself, as Windows' own settings show it;
+    /// empty when it gives none.
+    pub model: String,
 }
 
 /// The name of the pretend monitor the test picture stands for.
@@ -32,7 +35,7 @@ pub fn test_source() -> bool {
 /// The monitors, the primary one first.
 pub fn list() -> Vec<Monitor> {
     if test_source() {
-        return vec![Monitor { name: TEST_NAME.into(), size: (1280, 720), origin: (0, 0), primary: true, output_idx: None, handle: 0 }];
+        return vec![Monitor { name: TEST_NAME.into(), size: (1280, 720), origin: (0, 0), primary: true, output_idx: None, handle: 0, model: String::new() }];
     }
     #[cfg(windows)]
     {
@@ -93,6 +96,12 @@ pub fn grabs(monitor: &Monitor, filters: &std::collections::HashSet<String>, onl
 #[cfg(windows)]
 mod windows_impl {
     use super::{Monitor, short_name};
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    };
     use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
@@ -139,7 +148,51 @@ mod windows_impl {
         names
     }
 
-    fn describe(handle: HMONITOR, outputs: &[String]) -> Option<Monitor> {
+    /// What each monitor in use calls itself, by Windows' device name.
+    fn models() -> Vec<(String, String)> {
+        let (mut paths, mut modes) = (0, 0);
+        // SAFETY: both counts are written by the call and read after it.
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut paths, &raw mut modes) }.is_err() {
+            return Vec::new();
+        }
+        let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        // SAFETY: the lists have as much room as the counts say.
+        if unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &raw mut paths, path.as_mut_ptr(), &raw mut modes, mode.as_mut_ptr(), None) }.is_err() {
+            return Vec::new();
+        }
+        path.truncate(paths as usize);
+        let mut found = Vec::new();
+        for path in &path {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapterId = path.targetInfo.adapterId;
+            target.header.id = path.targetInfo.id;
+            // SAFETY: each header says what its structure is and how large.
+            let told = unsafe { DisplayConfigGetDeviceInfo(&raw mut source.header) == 0 && DisplayConfigGetDeviceInfo(&raw mut target.header) == 0 };
+            if !told {
+                continue;
+            }
+            let built_in = [
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+            ]
+            .contains(&target.outputTechnology);
+            let model = if built_in { "Built-in display".to_string() } else { text(&target.monitorFriendlyDeviceName).trim().replace(['|', '\n', '\r'], " ") };
+            found.push((text(&source.viewGdiDeviceName), model));
+        }
+        found
+    }
+
+    fn describe(handle: HMONITOR, outputs: &[String], models: &[(String, String)]) -> Option<Monitor> {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: `info` is a MONITORINFOEXW with its size set, which is
@@ -168,12 +221,14 @@ mod windows_impl {
             primary: info.monitorInfo.dwFlags & PRIMARY != 0,
             output_idx: outputs.iter().position(|name| *name == device).map(|at| at as u32),
             handle: handle.0 as usize as u64,
+            model: models.iter().find(|(name, _)| *name == device).map(|(_, model)| model.clone()).unwrap_or_default(),
         })
     }
 
     pub fn enumerate() -> Vec<Monitor> {
         let outputs = first_adapter_outputs();
-        handles().into_iter().filter_map(|handle| describe(handle, &outputs)).filter(|m| m.size.0 > 0 && m.size.1 > 0).collect()
+        let models = models();
+        handles().into_iter().filter_map(|handle| describe(handle, &outputs, &models)).filter(|m| m.size.0 > 0 && m.size.1 > 0).collect()
     }
 }
 
@@ -183,7 +238,7 @@ mod tests {
     use std::collections::HashSet;
 
     fn monitor(name: &str, w: u32, h: u32, output_idx: Option<u32>) -> Monitor {
-        Monitor { name: name.into(), size: (w, h), origin: (0, 0), primary: false, output_idx, handle: 65537 }
+        Monitor { name: name.into(), size: (w, h), origin: (0, 0), primary: false, output_idx, handle: 65537, model: String::new() }
     }
 
     #[test]

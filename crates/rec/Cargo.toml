@@ -19,6 +19,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.27"
 windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

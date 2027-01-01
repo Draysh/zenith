@@ -230,6 +230,8 @@ QtObject {
     }
 
     // The day a clip was saved, the way one would say it.
+    // Moonrise says its days in the language of the rest of its words.
+    readonly property var tongue: moonrise ? Qt.locale("en_GB") : Qt.locale()
     function day(epochSeconds) {
         const then = new Date(epochSeconds * 1000)
         const start = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
@@ -241,10 +243,10 @@ QtObject {
             return "Yesterday"
         }
         if (days < 7) {
-            return then.toLocaleDateString(Qt.locale(), "dddd")
+            return then.toLocaleDateString(tongue, "dddd")
         }
         const sameYear = then.getFullYear() === new Date().getFullYear()
-        return then.toLocaleDateString(Qt.locale(), sameYear ? "d MMMM" : "d MMMM yyyy")
+        return then.toLocaleDateString(tongue, sameYear ? "d MMMM" : "d MMMM yyyy")
     }
 
     function clock(epochSeconds) {

@@ -133,18 +133,19 @@ cargo run -p zenith -- --librarytest a.mp4      # pick, tag, rename, move, trash
 During games controls when the buffer runs. The selected display can include
 the desktop, other windows and notifications, including for 30 seconds after
 a game closes. Windows can switch from a game window to monitor capture.
-Linux normally keeps the buffer in memory. Windows uses a temporary disk ring.
+The buffer is kept in memory. Only the clips you save are written to your disk.
 
-AV1 High and Ultra reserve more space for fast motion. These are constant
-video bitrate targets in Mbps. Audio adds to the buffer and file size.
+These are constant AV1 video bitrate targets in Mbps, set for fast motion.
+For the same picture HEVC uses a quarter more and H.264 a third more. Audio
+adds to the buffer and file size.
 
-| Recording | High | Ultra |
-|---|---:|---:|
-| 720p at 30 fps | 6 | 10 |
-| 720p at 60 fps | 10 | 16 |
-| 1080p at 60 fps | 16 | 25 |
-| 1440p at 60 fps | 25 | 40 |
-| 1440p at 120 fps | 40 | 65 |
+| AV1 recording | Low | Medium | High | Ultra |
+|---|---:|---:|---:|---:|
+| 720p at 30 fps | 4.5 | 7.5 | 12 | 20 |
+| 720p at 60 fps | 7.5 | 12.5 | 20 | 32 |
+| 1080p at 60 fps | 11.5 | 19 | 30 | 45 |
+| 1440p at 60 fps | 17 | 28 | 45 | 70 |
+| 1440p at 120 fps | 27.2 | 44.8 | 72 | 112 |
 
 Other sizes and frame rates scale from these targets. Settings shows the
 estimate for the selected display. Export size limits are independent.

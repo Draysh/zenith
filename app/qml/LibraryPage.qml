@@ -22,6 +22,33 @@ Item {
     property string place: ""
     // Only clips with this tag, in every game.
     property string tag: ""
+    // In Moonrise the whole library is one page: the last session on top of
+    // it, and one row of filters that can be used together.
+    readonly property bool whole: Theme.moonrise
+    property bool onlyFavorites: false
+    property var sessions: []
+    readonly property bool pictured: !!lastSession && lastSession.pictured
+    signal recapWanted(var session)
+    // The window's bar lies over the top of the page.
+    property real topInset: 0
+    readonly property bool narrowed: place !== "" || tag !== "" || onlyFavorites || search.text !== ""
+    readonly property bool coverShown: whole && !readProblem && sessions.length > 0 && !narrowed
+    readonly property real coverFull: Math.round(Math.max(330, Math.min(980, height * 0.54)))
+    property real coverOpen: coverShown ? 1 : 0
+    // The folder has been looked through once (or is taking its time about
+    // it): only now is an empty library said to be empty. What the window
+    // opens with is in its place at once; later changes are seen to move.
+    property bool looked: false
+    property bool settled: false
+    Connections { target: Library; function onRescanFinished() { page.looked = true; calm.restart() } }
+    Timer { interval: 4000; running: page.whole && !page.looked; onTriggered: { page.looked = true; calm.restart() } }
+    Timer { id: calm; interval: 700; onTriggered: page.settled = true }
+    property bool hold: false
+    Behavior on coverOpen { enabled: page.settled && !page.hold && !bar.away && page.visible && !Theme.quiet; NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
+    readonly property real coverHeight: whole ? topInset + Math.max(0, coverFull - topInset) * coverOpen : 0
+    onCoverHeightChanged: { for (const m of [gamePick, tagPick, order]) { if (m.open) { Qt.callLater(m.place) } } }
+    readonly property real edge: !whole ? 28 : width < 1080 ? 28 : 40
+    function showEverything() { tag = ""; place = ""; onlyFavorites = false; search.text = "" }
     // A flat listing keeps sparse libraries usable when only one clip was saved per day.
     property string grouping: forma ? "recent" : "day"
     property string sort: "newest"
@@ -141,6 +168,7 @@ Item {
             shelves = JSON.parse(shelvesText)
             tags = JSON.parse(Library.tags())
             total = shelves.reduce((n, s) => n + s.clips, 0)
+            if (whole) { sessions = JSON.parse(Library.sessions()) }
             if (place !== "" && place !== "★" && !shelves.some(s => s.game === place)) {
                 place = ""
             }
@@ -149,6 +177,7 @@ Item {
             }
         }
         const filter = { search: search.text, sort: sort, tag: tag }
+        if (onlyFavorites) { filter.favorites = true }
         if (place === "★") {
             filter.favorites = true
         } else if (place !== "") {
@@ -249,7 +278,7 @@ Item {
         let first = 0
         for (const g of groups) {
             for (let i = 0; i < g.clips.length; i += grid.columns) {
-                const head = i === 0 ? { name: g.name, count: g.clips.length, top: out.length === 0 ? 0 : 8 } : null
+                const head = i === 0 && !(whole && grouping === "recent") ? { name: g.name, count: g.clips.length, top: out.length === 0 ? 0 : 8 } : null
                 const some = g.clips.slice(i, i + grid.columns)
                 out.push({ head: head, headH: head ? head.top + 48 : 0, clips: some, first: first, h: head ? head.top + 48 : 0 })
                 first += some.length
@@ -311,7 +340,7 @@ Item {
         if (current < 0 || current >= clips.length) return false
         const row = rowOf(current)
         const top = grid.tops[row] + rows[row].headH
-        return top < grid.contentY + grid.height && top + grid.cardHeight > grid.contentY
+        return top < grid.contentY + grid.height && top + grid.cardHeight > grid.contentY + grid.topCover
     }
     function keyboardTargets() {
         if (!actionsReady) return []
@@ -419,9 +448,17 @@ Item {
     // What is indexed shows at once; the folder is read on another thread.
     Component.onCompleted: { refresh(); if (total === 0) { games = JSON.parse(Settings.gamesFound()) } Library.finishOldTrash(); Library.rescanStart() }
     Timer { interval: 11000; running: true; repeat: true; onTriggered: Library.finishOldTrash() }
-    function relist() { grid.contentY = 0; current = -1; anchor = -1; refresh(true) }
+    function relist() {
+        // Chosen from the row at the top of the window: it stays there, and
+        // the new list begins under it.
+        hold = bar.away
+        if (hold) { Qt.callLater(() => { grid.contentY = page.coverHeight - page.topInset; page.hold = false }) }
+        else { grid.contentY = 0 }
+        current = -1; anchor = -1; refresh(true)
+    }
     onPlaceChanged: relist()
     onTagChanged: relist()
+    onOnlyFavoritesChanged: relist()
     onGroupingChanged: relist()
     onSortChanged: relist()
 
@@ -458,6 +495,27 @@ Item {
     // Typing a word is one search, when the typing pauses.
     Timer { id: searching; interval: 150; onTriggered: page.relist() }
 
+    // `--look down`, `--look games`, `--look earlier`, `--look game:Name`,
+    // `--look picked`: the library in that state, for a look at it without a
+    // person. Only in a test's own folder (see main.rs).
+    Timer {
+        readonly property int at: Qt.application.arguments.indexOf("--look")
+        interval: 1800
+        running: at >= 0 && page.whole && Qt.application.arguments.includes("--forma-demo")
+        onTriggered: {
+            const what = Qt.application.arguments[at + 1] || ""
+            if (what === "down") { grid.contentY = page.coverHeight + 200 }
+            // Scrolled down first, and then narrowed from the row up there.
+            else if (what === "downgame") { grid.contentY = page.coverHeight + 200; Qt.callLater(() => page.place = page.shelves[0].game) }
+            else if (what === "downsort") { grid.contentY = page.coverHeight + 200; Qt.callLater(() => page.sort = "oldest") }
+            else if (what === "games") { gamePick.show() }
+            else if (what === "order") { order.show() }
+            else if (what === "earlier") { lastSession.show(1) }
+            else if (what === "picked") { page.setPicked(page.clips.slice(0, 3).map(c => c.id)) }
+            else if (what.startsWith("game:")) { page.place = what.slice(5) }
+        }
+    }
+
     // Everything under a sheet waits for it: no key or Tab reaches it.
     Item {
         id: workspace
@@ -466,7 +524,7 @@ Item {
 
         Shortcut {
             sequences: [StandardKey.Find]
-            enabled: workspace.visible && workspace.enabled && !sortOrder.open
+            enabled: workspace.visible && workspace.enabled && !sortOrder.open && !order.open && !gamePick.open && !tagPick.open
             autoRepeat: false
             onActivated: search.focusSearch()
         }
@@ -484,7 +542,8 @@ Item {
         }
         Rectangle {
             id: side
-            width: page.forma ? Math.round(Math.max(174, Math.min(256, page.width * 0.184))) : page.width < 1080 ? 172 : 248
+            visible: !page.whole
+            width: page.whole ? 0 : page.forma ? Math.round(Math.max(174, Math.min(256, page.width * 0.184))) : page.width < 1080 ? 172 : 248
             anchors.top: parent.top
             anchors.bottom: parent.bottom
             color: page.forma ? "transparent" : Theme.bg
@@ -564,16 +623,102 @@ Item {
 
             Item {
                 id: bar
-                height: page.forma ? 84 : 92
+                height: page.whole ? 78 : page.forma ? 84 : 92
+                // With no clip there is nothing to filter or sort.
+                visible: !(page.whole && page.total === 0 && (!page.looked || empty.onboarding && empty.visible))
+                // Under the last session, until it has scrolled away; from
+                // there on it stays under the window's bar.
+                // Scrolled to there by someone, and not for want of a session.
+                readonly property bool away: stuck && grid.contentY > 0.5
+                readonly property bool stuck: page.whole && grid.contentY >= page.coverHeight - page.topInset - 0.5
+                y: page.whole ? Math.max(page.topInset, page.coverHeight - grid.contentY) : 0
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.leftMargin: 28
-                anchors.rightMargin: 28
+                anchors.leftMargin: page.edge
+                anchors.rightMargin: page.edge
                 // Over the grid: what scrolls up goes under the bar.
                 z: 1
-                Rectangle { anchors.fill: parent; anchors.leftMargin: -28; anchors.rightMargin: -28; color: page.forma ? "transparent" : Theme.bg }
+                Rectangle { visible: !page.whole; anchors.fill: parent; anchors.leftMargin: -28; anchors.rightMargin: -28; color: page.forma ? "transparent" : Theme.bg }
+                Rectangle { visible: bar.stuck; x: -page.edge; y: -bar.y; width: page.width; height: bar.y + bar.height; color: Theme.bg }
+
+                Row {
+                    id: filters
+                    visible: page.whole
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    readonly property bool tight: bar.width < 1060
+                    spacing: 2
+                    Text {
+                        visible: bar.width >= 1240
+                        anchors.verticalCenter: parent.verticalCenter
+                        rightPadding: 18
+                        text: "Clips"
+                        color: Theme.text
+                        font.family: Theme.family
+                        font.pixelSize: 26
+                        font.weight: Font.DemiBold
+                        Accessible.role: Accessible.Heading
+                    }
+                    PickMenu {
+                        id: gamePick
+                        what: "Game"
+                        find: "Find a game"
+                        // Its words begin where the cards do.
+                        text: page.place === "" || page.place === "★" ? "All games" : page.place.length > 24 ? page.place.slice(0, 23).trim() + "…" : page.place
+                        active: page.place !== "" && page.place !== "★"
+                        chosenKeys: [page.place]
+                        options: [{ key: "", label: "All games", count: page.total, icon: "grid" }].concat(
+                            page.shelves.map(s => ({ key: s.game, label: s.game, count: s.clips, cover: s.cover || "", icon: "gamepad" })))
+                        onChosen: key => page.place = key
+                    }
+                    PickMenu {
+                        id: tagPick
+                        visible: page.tags.length > 0
+                        what: "Tag"
+                        find: "Find a tag"
+                        text: page.tag === "" ? (filters.tight ? "Tags" : "Any tag") : "#" + page.tag
+                        active: page.tag !== ""
+                        chosenKeys: [page.tag]
+                        listWidth: 260
+                        options: [{ key: "", label: "Any tag" }].concat(page.tags.map(t => ({ key: t.tag, label: "#" + t.tag, count: t.clips })))
+                        onChosen: key => page.tag = key
+                    }
+                    PlainButton {
+                        text: filters.tight ? "" : "Favourites"
+                        icon: "star"
+                        filled: active
+                        active: page.onlyFavorites || page.place === "★"
+                        tip: active ? "Show all clips again" : "Only favourites"
+                        Accessible.checkable: true
+                        Accessible.checked: active
+                        onClicked: { if (page.place === "★") { page.place = "" } else { page.onlyFavorites = !page.onlyFavorites } }
+                    }
+                    // What the filters leave, played through like a session.
+                    PlainButton {
+                        visible: page.narrowed && page.clips.length > 1
+                        enabled: !page.loading
+                        icon: "play"
+                        filled: true
+                        text: filters.tight ? "" : "Recap " + page.clipsWord(page.clips.length)
+                        tip: "Play these " + page.clips.length + " clips, the oldest first"
+                        onClicked: page.recapWanted({
+                            game: page.place === "★" ? "" : page.place,
+                            title: page.place !== "" && page.place !== "★" ? "" : page.tag !== "" ? page.tag : page.onlyFavorites || page.place === "★" ? "Favourites" : "Clips",
+                            clips: page.clips.slice().sort((a, b) => a.savedAt - b.savedAt)
+                        })
+                    }
+                    PlainButton {
+                        visible: page.narrowed
+                        icon: "x"
+                        text: filters.tight ? "" : "Clear"
+                        tip: "Clear the filters"
+                        Accessible.name: tip
+                        onClicked: page.showEverything()
+                    }
+                }
 
                 MoonriseHeading {
+                    visible: !page.whole
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.right: barTools.left
@@ -604,12 +749,27 @@ Item {
                     SearchField {
                         id: search
                         escapeTarget: grid
+                        anchors.verticalCenter: page.whole ? parent.verticalCenter : undefined
                         // Narrower in a small window, so the title keeps some room.
-                        implicitWidth: page.forma ? Math.max(140, Math.min(276, bar.width - 510)) : Math.max(150, Math.min(260, bar.width - 444))
+                        implicitWidth: page.whole ? Math.max(150, Math.min(300, bar.width - filters.width - 250)) : page.forma ? Math.max(140, Math.min(276, bar.width - 510)) : Math.max(150, Math.min(260, bar.width - 444))
                         placeholder: width < (page.forma ? 232 : 205) ? "Search" : "Search clips, tags, notes"
                         onTextChanged: searching.restart()
                     }
+                    PickMenu {
+                        id: order
+                        visible: page.whole
+                        anchors.verticalCenter: parent.verticalCenter
+                        fromRight: true
+                        listWidth: 230
+                        what: "Order"
+                        text: page.sorts.find(s => s.name === page.sort).label
+                        chosenKeys: [page.sort, "by " + page.grouping]
+                        options: [{ heading: "Order" }].concat(page.sorts.map(s => ({ key: s.name, label: s.label })),
+                            [{ heading: "Group" }, { key: "by recent", label: "All together" }, { key: "by day", label: "By day" }, { key: "by game", label: "By game" }])
+                        onChosen: key => { if (key.startsWith("by ")) { page.grouping = key.slice(3) } else { page.sort = key } }
+                    }
                     Segmented {
+                        visible: !page.whole
                         shell: page.forma
                         readonly property bool compact: page.forma && page.width < 1080
                         width: page.forma ? (compact ? 222 : 290) : implicitWidth
@@ -626,6 +786,7 @@ Item {
                         }
                     }
                     SortButton {
+                        visible: !page.whole
                         id: sortOrder
                         anchors.verticalCenter: parent.verticalCenter
                         options: page.sorts
@@ -642,15 +803,25 @@ Item {
                 }
             }
 
+            Rectangle {
+                visible: page.whole
+                z: 1
+                width: parent.width
+                height: page.topInset
+                color: Theme.bg
+                opacity: Math.max(0, Math.min(1, grid.contentY / 90))
+            }
+
             // The first clip there is: what can be done with it, once.
             Rectangle {
                 id: hint
                 visible: !page.readProblem && page.firstClipHint && (page.forma ? page.total === 1 : page.total > 0) && search.text === "" && page.place === "" && page.tag === ""
                 anchors.top: bar.bottom
+                z: 1
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.leftMargin: 28
-                anchors.rightMargin: 28
+                anchors.leftMargin: page.edge
+                anchors.rightMargin: page.edge
                 height: visible ? hintWords.implicitHeight + 28 : 0
                 radius: Theme.radiusLarge
                 color: Theme.surface
@@ -682,8 +853,10 @@ Item {
 
             VirtualRows {
                 id: grid
-                anchors.top: hint.visible ? hint.bottom : bar.bottom
-                anchors.topMargin: hint.visible ? 16 : 0
+                anchors.top: page.whole ? parent.top : hint.visible ? hint.bottom : bar.bottom
+                anchors.topMargin: hint.visible && !page.whole ? 16 : 0
+                topCover: page.whole ? page.topInset + bar.height : 0
+                headSpace: page.whole ? page.coverHeight + bar.height + (hint.visible ? hint.height + 16 : 0) : 0
                 anchors.bottom: parent.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -695,9 +868,21 @@ Item {
                 smallest: grid.cardHeight
                 endSpace: 20 + page.lift
 
-                readonly property int inner: width - 56
+                LastSession {
+                    id: lastSession
+                    visible: page.coverOpen > 0.01
+                    opacity: page.coverOpen
+                    width: grid.width
+                    height: page.coverFull
+                    sessions: page.sessions
+                    scrolled: grid.contentY
+                    edge: page.edge
+                    onRecap: session => page.recapWanted(session)
+                }
+
+                readonly property int inner: width - 2 * page.edge
                 // Keep three columns at minimum size, then let preview detail grow on a large monitor.
-                readonly property int pitch: Math.min(354, 246 + Math.max(0, page.width - 1280) * 0.1)
+                readonly property int pitch: page.whole ? Math.min(430, 270 + Math.max(0, page.width - 900) * 0.13) : Math.min(354, 246 + Math.max(0, page.width - 1280) * 0.1)
                 // Grow the cards in small libraries. Filtering or sorting must not resize them.
                 readonly property int capacity: Math.max(3, Math.floor((inner + 20) / pitch))
                 readonly property int columns: page.forma ? Math.min(capacity, Math.max(3, page.total, Math.ceil(inner / 780)))
@@ -767,7 +952,7 @@ Item {
                     // The day or the game, a rule running on from it, and how many.
                     Item {
                         visible: line.head !== null
-                        x: 28
+                        x: page.edge
                         y: line.head ? line.head.top : 0
                         width: grid.inner
                         height: groupName.implicitHeight
@@ -809,7 +994,7 @@ Item {
                         }
                     }
                     Row {
-                        x: 28
+                        x: page.edge
                         y: line.row ? line.row.headH : 0
                         spacing: grid.between
                         Repeater {
@@ -835,7 +1020,7 @@ Item {
                                 cover: entry !== null ? page.covers[entry.game] || "" : ""
                                 width: grid.cardWidth
                                 viewportTop: page.y + grid.y
-                                above: line.row ? grid.contentY - (line.parent.y + line.row.headH) : 0
+                                above: line.row ? grid.contentY + grid.topCover - (line.parent.y + line.row.headH) : 0
                                 selected: entry !== null && page.picked[entry.id] === true
                                 selecting: page.pickedCount > 0
                                 batchCount: page.forma && selected ? page.pickedCount : 0
@@ -864,7 +1049,7 @@ Item {
                 visible: grid.visible && grid.contentHeight > grid.height
                 anchors.right: parent.right
                 anchors.rightMargin: 6
-                y: grid.y + (grid.height - height) * grid.contentY / Math.max(1, grid.contentHeight - grid.height)
+                y: grid.y + grid.topCover + (grid.height - grid.topCover - height) * grid.contentY / Math.max(1, grid.contentHeight - grid.height)
                 width: 3
                 height: Math.max(28, grid.height * grid.height / grid.contentHeight)
                 radius: 2
@@ -882,6 +1067,12 @@ Item {
                 count: page.readProblem ? 0 : page.pickedCount
                 allFavorite: page.pickedClips.length > 0 && page.pickedClips.every(c => c.favorite)
                 wide: main.width > 760
+                recaps: page.whole && count > 1
+                onRecap: page.recapWanted({
+                    game: page.pickedClips.every(c => c.game === page.pickedClips[0].game) ? page.pickedClips[0].game : "",
+                    title: page.pickedClips.every(c => c.game === page.pickedClips[0].game) ? "" : "Clips",
+                    clips: page.pickedClips.slice().sort((a, b) => a.savedAt - b.savedAt)
+                })
                 onFavorite: page.favorite(page.pickedClips)
                 onTag: page.details(page.pickedClips)
                 onMove: page.move(page.pickedClips)
@@ -890,6 +1081,19 @@ Item {
                 onCleared: { if (page.forma) grid.forceActiveFocus(); page.clearPicked() }
             }
 
+            // Before the first clip: the cover itself.
+            Item {
+                visible: page.whole && empty.onboarding && empty.visible
+                anchors.fill: grid
+                MoonriseArt {
+                    kind: "moon"
+                    width: Math.min(parent.height * 1.15, parent.width * 0.8)
+                    height: width
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: parent.height * 0.3 - height / 2
+                }
+                MoonriseArt { kind: "satin"; anchors.fill: parent }
+            }
             // Nothing to show: say why, and what to do about it, in an empty
             // viewfinder.
             Item {
@@ -932,10 +1136,11 @@ Item {
                     color: Theme.action
                     Accessible.ignored: true
                 }
-                visible: !!page.readProblem || page.clips.length === 0
+                visible: !!page.readProblem || page.clips.length === 0 && (!page.whole || page.looked || page.total > 0)
                 readonly property bool onboarding: !noMatch && !page.readProblem && !page.loading && page.total === 0 &&
                                                    search.text === "" && page.place === "" && page.tag === ""
                 anchors.centerIn: grid
+                anchors.verticalCenterOffset: page.whole && onboarding ? grid.height * 0.2 : 0
                 spacing: 10
                 MoonriseHeading {
                     id: message
@@ -951,7 +1156,7 @@ Item {
                     moonrise: Theme.moonrise
                     displayFamily: Theme.editorial
                     bodyFamily: Theme.family
-                    displaySize: page.width < 1080 ? 34 : 43
+                    displaySize: empty.onboarding ? (page.width < 1080 ? 64 : 92) : page.width < 1080 ? 34 : 43
                     classicFamily: Theme.titleFamily
                     classicSize: 30
                     classicWeight: page.forma ? Font.DemiBold : Font.Normal
@@ -971,7 +1176,7 @@ Item {
                         : page.firstWords(page.recorder)
                     color: Theme.textDim
                     font.family: Theme.family
-                    font.pixelSize: Theme.body
+                    font.pixelSize: page.whole && empty.onboarding ? 17 : Theme.body
                     lineHeight: 1.3
                 }
                 Btn {
@@ -992,7 +1197,7 @@ Item {
                 }
                 // A recorder that is not running is started from here.
                 Btn {
-                    visible: empty.onboarding && !page.recorder.running
+                    visible: !page.whole && empty.onboarding && !page.recorder.running
                     anchors.horizontalCenter: parent.horizontalCenter
                     implicitHeight: 34
                     icon: "play"
@@ -1001,6 +1206,13 @@ Item {
                         Settings.startRecorder()
                         Recorder.poll()
                     }
+                }
+                SolidButton {
+                    visible: page.whole && empty.onboarding && !page.recorder.running
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    icon: "play"
+                    text: "Start the recorder"
+                    onClicked: { Settings.startRecorder(); Recorder.poll() }
                 }
             }
         }

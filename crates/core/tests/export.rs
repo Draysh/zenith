@@ -55,7 +55,7 @@ fn fractional_frame_cuts_exclude_the_next_picture_in_both_export_modes() {
     let fit = plan(source, Preset::Discord).unwrap();
     for (name, picture) in [("full.mp4", Picture::Full), ("share.mp4", Picture::Fit(fit))] {
         let output = dir.path().join(name);
-        let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture, sound: Sound::Mixed };
+        let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture, sound: Sound::Mixed, beside_game: false };
         run(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
         let frames = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&output)
             .args(["-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]).output().unwrap();
@@ -90,7 +90,7 @@ fn an_edited_clip_is_exported_under_the_limit() {
     let source = Source { width: meta.width, height: meta.height, fps: meta.fps, seconds: kept, has_audio: edit.audible() };
     let p = plan(source, preset).unwrap();
     let output = dir.path().join("out/for discord.mp4");
-    let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture: Picture::Fit(p), sound: Sound::Mixed };
+    let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture: Picture::Fit(p), sound: Sound::Mixed, beside_game: true };
     let mut seen = Vec::new();
     let bytes = run(&job, Some(preset.max_bytes()), &AtomicBool::new(false), |f| seen.push(f)).unwrap();
 
@@ -127,7 +127,7 @@ fn an_edited_clip_is_exported_under_the_limit() {
 
     // The same edit at full quality keeps the tracks apart.
     let full = dir.path().join("out/full.mp4");
-    let job = Job { input, output: full.clone(), edit, picture: Picture::Full, sound: Sound::Tracks };
+    let job = Job { input, output: full.clone(), edit, picture: Picture::Full, sound: Sound::Tracks, beside_game: false };
     std::fs::write(&full, b"created by another writer").unwrap();
     let output = zenith_core::export::ffmpeg::run_identified(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
     assert!(output.current());
@@ -160,7 +160,7 @@ fn a_result_over_the_limit_is_made_again_smaller_or_given_up() {
     let source = Source { width: meta.width, height: meta.height, fps: meta.fps, seconds: edit.kept(), has_audio: true };
     let p = plan(source, Preset::Custom { megabytes: 1 }).unwrap();
     let output = dir.path().join("out/smaller.mp4");
-    let job = Job { input, output: output.clone(), edit, picture: Picture::Fit(p), sound: Sound::Mixed };
+    let job = Job { input, output: output.clone(), edit, picture: Picture::Fit(p), sound: Sound::Mixed, beside_game: false };
     let limit = 600 * 1024;
     let mut seen = Vec::new();
     let bytes = run(&job, Some(limit), &AtomicBool::new(false), |f| seen.push(f)).unwrap();
@@ -194,7 +194,7 @@ fn sound_moved_against_the_picture_exports_at_the_same_length() {
         edit.remove(1);
         edit.set_audio_offset(offset);
         let output = dir.path().join(format!("moved {offset}.mp4"));
-        let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture: Picture::Full, sound };
+        let job = Job { input: input.clone(), output: output.clone(), edit: edit.clone(), picture: Picture::Full, sound, beside_game: false };
         run(&job, None, &AtomicBool::new(false), |_| {}).unwrap();
         let result = probe(&output).unwrap();
         assert_eq!(result.audio_tracks, tracks, "moved by {offset}");
@@ -218,7 +218,7 @@ fn a_cancelled_or_failed_export_leaves_nothing() {
     }
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.mp4");
-    let job = |input: &Path| Job { input: input.into(), output: output.clone(), edit: Edit::new(5.0, 0), picture: Picture::Full, sound: Sound::Mixed };
+    let job = |input: &Path| Job { input: input.into(), output: output.clone(), edit: Edit::new(5.0, 0), picture: Picture::Full, sound: Sound::Mixed, beside_game: false };
     let err = run(&job(&dir.path().join("missing.mp4")), None, &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(matches!(err, ExportError::Failed(_)), "{err}");
     let input = sample(dir.path());

@@ -13,6 +13,9 @@ Rectangle {
     readonly property string favoriteLabel: allFavorite ? "Unfavourite" : "Favourite"
     // Room for the words beside the icons.
     property bool wide: true
+    // Whether the picked clips can be played one after another from here.
+    property bool recaps: false
+    signal recap()
     signal favorite()
     signal tag()
     signal move()
@@ -86,6 +89,7 @@ Rectangle {
             font.letterSpacing: Theme.editorOptIn ? 0 : 1.4
             font.capitalization: Theme.editorOptIn ? Font.MixedCase : Font.AllUppercase
         }
+        Act { visible: bar.recaps; icon: "play"; label: "Recap"; onClicked: bar.recap() }
         IconButton {
             id: star
             visible: Theme.moonrise && !bar.wide

@@ -6,6 +6,7 @@
 //! everywhere.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// The combination used when none is set, or the one set cannot be read.
 pub const DEFAULT: &str = "Alt+F9";
@@ -219,9 +220,125 @@ pub fn parse_or_default(text: &str) -> (Hotkey, Option<String>) {
     }
 }
 
+/// The desktops whose own settings are files that name keys for commands,
+/// and the folder each keeps them in.
+const DESKTOPS: [&str; 5] = ["umbriel", "hypr", "niri", "sway", "i3"];
+
+/// The key that runs `zenithd save` in the settings of this person's own
+/// desktop, and the file that says so. That key works whatever Zenith asked
+/// the desktop for, and only changing that file changes it.
+pub fn set_in_desktop(settings: &Path) -> Option<(String, PathBuf)> {
+    for desktop in DESKTOPS {
+        let Ok(files) = std::fs::read_dir(settings.join(desktop)) else { continue };
+        let named = |path: &PathBuf| {
+            path.file_name().is_some_and(|name| name == "config") || path.extension().is_some_and(|ext| ["toml", "conf", "kdl"].iter().any(|known| ext == *known))
+        };
+        let mut files: Vec<PathBuf> = files.flatten().map(|file| file.path()).filter(named).collect();
+        files.sort();
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            if let Some(key) = text.lines().find_map(saving_key) {
+                return Some((key, file));
+            }
+        }
+    }
+    None
+}
+
+/// The key of a line that binds one to `zenithd save`:
+/// `"Alt+S" = "spawn zenithd save"` (Umbriel), `Alt+S { spawn "zenithd" "save"; }`
+/// (niri), `bindsym Mod1+s exec zenithd save` (Sway, i3) or
+/// `bind = ALT, S, exec, zenithd save` (Hyprland).
+fn saving_key(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with('#') || line.starts_with("//") || !line.replace('"', "").contains("zenithd save") {
+        return None;
+    }
+    let parts: Vec<&str> = if let Some(rest) = line.strip_prefix("bindsym ").or_else(|| line.strip_prefix("bindcode ")) {
+        rest.split_whitespace().find(|word| !word.starts_with("--"))?.split('+').collect()
+    } else if let Some((_, rest)) = line.split_once('=').filter(|(bind, _)| bind.trim_end().starts_with("bind")) {
+        let mut fields = rest.split(',');
+        let (held, key) = (fields.next()?, fields.next()?);
+        held.split([' ', '+', '_']).chain([key]).collect()
+    } else if let Some(rest) = line.strip_prefix('"') {
+        rest.split('"').next()?.split('+').collect()
+    } else {
+        line.split([' ', '{']).next()?.split('+').collect()
+    };
+    let parts: Vec<String> = parts.into_iter().map(str::trim).filter(|part| !part.is_empty()).map(key_word).collect();
+    // A name of the person's own, or nothing at all: not a key to show.
+    (!parts.is_empty() && parts.iter().all(|part| part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))).then(|| parts.join("+"))
+}
+
+/// A key as the settings of a desktop spell it, the way Zenith does.
+fn key_word(word: &str) -> String {
+    match word.to_ascii_lowercase().as_str() {
+        "alt" | "mod1" => "Alt".into(),
+        "ctrl" | "control" => "Ctrl".into(),
+        "shift" => "Shift".into(),
+        "super" | "mod" | "mod4" | "win" => "Super".into(),
+        other if other.len() == 1 => other.to_ascii_uppercase(),
+        other => other[..1].to_ascii_uppercase() + &word[1..],
+    }
+}
+
+/// What the daemon says of a key set in the desktop's own settings.
+pub fn said_of_desktop(key: &str, file: &Path) -> String {
+    let file = file.strip_prefix(crate::paths::home()).map_or_else(|_| file.display().to_string(), |rest| format!("~/{}", rest.display()));
+    format!("{key} (set in {file})")
+}
+
+/// The key alone, from what the daemon says it has (`Alt+F9 (bound through
+/// the desktop)`), and the file it is set in, where it is set in one.
+pub fn key_and_file(said: &str) -> (&str, Option<&str>) {
+    match said.split_once(" (") {
+        Some((key, about)) => (key, about.strip_prefix("set in ").map(|file| file.trim_end_matches(')'))),
+        None => (said, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_in_the_desktops_own_settings_is_found() {
+        for (line, key) in [
+            (r#""Alt+S" = "spawn /home/me/.local/bin/zenithd save"   # the last seconds"#, "Alt+S"),
+            (r#""Mod+Shift+F9" = { action = "spawn zenithd save", repeat = false }"#, "Super+Shift+F9"),
+            (r#"    Mod+S { spawn "zenithd" "save"; }"#, "Super+S"),
+            (r#"Mod+Alt+R hotkey-overlay-title="Clip" { spawn "zenithd" "save"; }"#, "Super+Alt+R"),
+            ("bindsym --release Mod1+s exec /usr/bin/zenithd save", "Alt+S"),
+            ("bind = ALT SHIFT, s, exec, zenithd save", "Alt+Shift+S"),
+            ("bindl=, F9, exec, zenithd save", "F9"),
+        ] {
+            assert_eq!(saving_key(line).as_deref(), Some(key), "{line}");
+        }
+        for line in ["# bindsym Mod1+s exec zenithd save", r#"// Mod+S { spawn "zenithd" "save"; }"#, r#""Alt+S" = "spawn zenithd status""#, "bind = $mainMod, S, exec, zenithd save", ""] {
+            assert_eq!(saving_key(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_desktops_files_are_looked_through_and_their_old_copies_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(set_in_desktop(dir.path()), None);
+        let umbriel = dir.path().join("umbriel");
+        std::fs::create_dir(&umbriel).unwrap();
+        std::fs::write(umbriel.join("config.toml.old"), r#""Alt+X" = "spawn zenithd save""#).unwrap();
+        assert_eq!(set_in_desktop(dir.path()), None);
+        let file = umbriel.join("config.toml");
+        std::fs::write(&file, "[keybinds]\n\"Alt+S\" = \"spawn zenithd save\"\n").unwrap();
+        assert_eq!(set_in_desktop(dir.path()), Some(("Alt+S".into(), file)));
+    }
+
+    #[test]
+    fn what_is_said_of_a_key_is_taken_apart_again() {
+        let said = said_of_desktop("Alt+S", &crate::paths::home().join(".config/sway/config"));
+        assert_eq!(key_and_file(&said), ("Alt+S", Some("~/.config/sway/config")));
+        assert_eq!(key_and_file("Alt+F9 (bound through the desktop)"), ("Alt+F9", None));
+        assert_eq!(key_and_file("Alt+F9"), ("Alt+F9", None));
+    }
 
     fn parsed(text: &str) -> Hotkey {
         text.parse().unwrap_or_else(|e| panic!("{text}: {e}"))

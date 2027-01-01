@@ -943,6 +943,11 @@ impl Daemon {
             }
         }
         notes.extend(self.hotkey_problem.clone());
+        // Looked up each time: it is changed in an editor, and says nothing.
+        let set_in_desktop = (!cfg!(windows))
+            .then(|| zenith_core::hotkey::set_in_desktop(&zenith_core::paths::settings_folder()))
+            .flatten()
+            .map(|(key, file)| zenith_core::hotkey::said_of_desktop(&key, &file));
         Status {
             state: state.into(),
             detail: (!notes.is_empty()).then(|| notes.join(" ")),
@@ -962,8 +967,8 @@ impl Daemon {
             clips_saved: self.clips_saved,
             recording: self.way.clone().filter(|_| matches!(state, "capturing" | "saving")),
             version: env!("CARGO_PKG_VERSION").into(),
-            hotkey: self.hotkey_held.clone(),
-            hotkey_missing: self.hotkey_missing.clone(),
+            hotkey: set_in_desktop.clone().or_else(|| self.hotkey_held.clone()),
+            hotkey_missing: self.hotkey_missing.clone().filter(|_| set_in_desktop.is_none()),
         }
     }
 

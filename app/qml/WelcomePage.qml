@@ -89,7 +89,7 @@ FocusScope {
         return m + (m === 1 ? " minute" : " minutes") + (s ? " " + s + " s" : "")
     }
     // The key a clip is saved with, as the person will press it.
-    readonly property string key: page.cfg.capture.hotkey || "Alt+F9"
+    readonly property string key: page.status.hotkeySetIn ? page.status.hotkey : page.cfg.capture.hotkey || "Alt+F9"
 
     Connections {
         target: page.Window.window
@@ -288,11 +288,13 @@ FocusScope {
                     note: keyPicker.problem !== "" ? keyPicker.problem
                         : !page.linux ? (page.status.detail && /hotkey|key/i.test(page.status.detail) ? page.status.detail : "Click it and press the key you want.")
                         : !page.status.running ? "The recorder is not running, so the desktop cannot be asked for a key yet."
+                        : page.status.hotkeySetIn ? "Press " + page.status.hotkey + " to save a clip. It is set in " + page.status.hotkeySetIn + "."
                         : page.status.hotkey ? "Your desktop holds " + page.status.hotkey + " for Zenith."
                         : page.status.hotkeyMissing ? "No key from your desktop: " + page.status.hotkeyMissing + ". Use the command below instead."
                         : "Zenith asks your desktop for this key. It may show a question of its own first."
                     KeyPicker {
                         id: keyPicker
+                        visible: !page.status.hotkeySetIn
                         value: page.key
                         onPicked: combination => {
                             problem = Settings.hotkeyProblem(combination)

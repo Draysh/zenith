@@ -29,6 +29,11 @@ pub fn config_file() -> PathBuf {
     if cfg!(windows) { folder("APPDATA", "AppData/Roaming") } else { folder("XDG_CONFIG_HOME", ".config") }.join(APP).join("config.toml")
 }
 
+/// Where programs on Linux keep their settings: `~/.config`.
+pub fn settings_folder() -> PathBuf {
+    folder("XDG_CONFIG_HOME", ".config")
+}
+
 /// The library index: `~/.local/share/zenith-clips`, or
 /// `%LOCALAPPDATA%\Zenith`.
 pub fn data_dir() -> PathBuf {

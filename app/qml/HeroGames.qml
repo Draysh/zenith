@@ -40,7 +40,7 @@ Item {
             renderType: Text.NativeRendering
         }
         Text {
-            y: figure.baselineOffset - baselineOffset
+            y: figure.visible ? figure.baselineOffset - baselineOffset : 0
             text: hero.names.length === 0 ? "No games found yet" : hero.names.length === 1 ? "game found" : "games found"
             color: Theme.text
             font.family: Theme.family

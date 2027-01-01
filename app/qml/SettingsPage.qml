@@ -93,6 +93,11 @@ FocusScope {
     // and why there is none when it gave none.
     property string keyHeld: ""
     property string keyMissing: ""
+    // The file of the desktop's own settings that holds the key. Zenith does
+    // not change those, so there is nothing to pick here.
+    property string keySetIn: ""
+    // The desktop may keep the key it gave before, whatever is picked here.
+    readonly property bool keyKept: /^[A-Za-z0-9+]+$/.test(keyHeld) && !!page.cfg.capture.hotkey && keyHeld.toLowerCase() !== page.cfg.capture.hotkey.toLowerCase()
     Timer { id: keyCheck; interval: 1500; onTriggered: Recorder.poll() }
     Connections {
         target: Recorder
@@ -101,6 +106,7 @@ FocusScope {
             page.keyTrouble = s.detail && /hotkey|key/i.test(s.detail) && s.state !== "failed" ? s.detail : ""
             page.keyHeld = s.hotkey || ""
             page.keyMissing = s.hotkeyMissing || ""
+            page.keySetIn = s.hotkeySetIn || ""
         }
     }
     // How things stand with new versions.
@@ -1181,17 +1187,21 @@ FocusScope {
                 SettingRow {
                     label: "Clip key"
                     note: linuxKey.problem !== "" ? linuxKey.problem
+                        : page.keySetIn !== "" ? "Press " + page.keyHeld + " anywhere, in a game too, to save the last moments as a clip. It is set in your desktop’s own settings. To change it, edit " + page.keySetIn + "."
+                        : page.keyKept ? "Press " + page.keyHeld + " to save a clip. You picked " + page.cfg.capture.hotkey + ", but your desktop kept " + page.keyHeld + ". Change it in your desktop’s shortcut settings."
                         : page.keyHeld !== "" ? "Your desktop holds " + page.keyHeld + " for Zenith: press it anywhere, in a game too, to save the last moments as a clip."
                         : page.keyMissing !== "" ? "No key from your desktop: " + page.keyMissing + ". Use the command below instead."
                         : "Zenith asks your desktop for this key. Where the desktop cannot give one, use the command below instead."
                     KeyPicker {
                         id: linuxKey
-                        value: page.cfg.capture.hotkey || "Alt+F9"
+                        visible: page.keySetIn === ""
+                        value: page.keyKept ? page.keyHeld : page.cfg.capture.hotkey || "Alt+F9"
                         onPicked: combination => { if (combination !== page.cfg.capture.hotkey) { page.set("capture", "hotkey", combination); keyCheck.restart() } }
                     }
                 }
                 SettingRow {
                     label: "Clip shortcut"
+                    visible: page.keySetIn === ""
                     note: "To set a shortcut in your desktop’s keyboard settings, bind a key to this command."
                     stacked: true
                     ShortcutCommand { onCopied: page.say("Copied.") }

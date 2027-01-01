@@ -1,8 +1,8 @@
-# Zenith Forma preview
+# Zenith styles
 
-## Moonrise pilot
+## Moonrise
 
-Run the same build with `--moonrise` in place of `--forma-editor` for the solid Moonrise treatment. Add `--forma-still` for reduced motion. The opt-in reuses the Forma layout, editing logic, Rust paint adapter and media playback. The palette comes from the Couture v1 token export in `app/qml/MoonriseTokens.qml`. Saved custom colors take precedence. Launch without `--moonrise` to leave the pilot.
+Moonrise is the style Zenith opens in since 1.0. Settings → Appearance switches to Classic, and `--moonrise` or `--classic` opens one of them once. Add `--forma-still` for reduced motion. Moonrise reuses the Forma layout, editing logic, Rust paint adapter and media playback. The palette comes from the Couture v1 token export in `app/qml/MoonriseTokens.qml`. Saved custom colors take precedence.
 
 The waveform uses quiet ink until a track is soloed. The meter reserves the accent for its final 6 dB. The export action shows a confirmation sweep only when the host reports a result. Running a real export still writes a file.
 
@@ -18,7 +18,7 @@ mapping. Its Rust paint layer positions the marker at the exact value and
 animates the ribbon independently. Check the first and last positions,
 keyboard travel and reduced motion after changing its dimensions.
 
-## Existing preview
+## Forma preview
 
 Build the regular Linux app with `cargo build --locked -p zenith`. Launch
 `target/debug/zenith-clips --forma-editor --system-frame` and open a clip.
@@ -112,7 +112,8 @@ layouts keep the meters inline and scroll through complete channel rows.
 cargo test --locked --workspace
 sh tests/virtual-rows.sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
-sh tests/ui.sh target/debug/zenith-clips
+sh tests/ui.sh target/debug/zenith-clips --classic
+sh tests/ui.sh target/debug/zenith-clips --moonrise
 sh tests/ui.sh target/debug/zenith-clips --forma-track
 sh tests/ui.sh target/debug/zenith-clips --forma-editor
 sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still

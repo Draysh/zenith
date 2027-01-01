@@ -44,7 +44,7 @@ jobs:
           sh tests/interaction.sh
           sh tests/clip-fields.sh
           sh tests/appearance.sh target/debug/zenith-clips
-          sh tests/ui.sh target/debug/zenith-clips
+          sh tests/ui.sh target/debug/zenith-clips --classic
           sh tests/ui.sh target/debug/zenith-clips --forma-editor
           sh tests/ui.sh target/debug/zenith-clips --forma-editor --forma-still
           sh tests/ui.sh target/debug/zenith-clips --moonrise

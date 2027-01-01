@@ -21,12 +21,12 @@ at a size that fits Discord.
   contacts is GitHub, to see whether there is a newer version; that can be
   switched off in the settings.
 
-## Try the Forma preview
+## Two styles
 
-Launch `zenith-clips --forma-editor` on Linux or start `zenith-clips.exe`
-with `--forma-editor` on Windows. The [preview](docs/forma-editor.md)
-shares clips and settings with the classic interface. Omit the switch to
-return to classic. Add `--forma-still` to reduce motion.
+Zenith opens in Moonrise, new in 1.0. The interface from before it is
+still there: choose Classic under Settings → Appearance. Both use the same
+clips, edits and settings, and each keeps its own colours. Motion can be
+reduced in the same place.
 
 ## Install
 

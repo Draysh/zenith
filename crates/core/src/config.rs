@@ -325,13 +325,21 @@ pub struct AddedGame {
     pub program: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Appearance {
     /// Default for a new window. Explicit launch flags never set this.
     pub moonrise: bool,
     /// One interface motion preference across both styles.
     pub reduce_motion: bool,
+}
+
+/// Moonrise since 1.0, also where the settings are from before it and say
+/// nothing of a style. Who chose Classic keeps it.
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { moonrise: true, reduce_motion: false }
+    }
 }
 
 /// The app's colours, where the user wants their own: `#RRGGBB`, or
@@ -683,12 +691,13 @@ mod tests {
     #[test]
     fn classic_and_moonrise_have_separate_palettes() {
         let mut cfg: Config = toml::from_str("[look]\naccent = '#12AB34'").unwrap();
-        assert!(!cfg.appearance.moonrise);
+        assert!(cfg.appearance.moonrise, "settings from before 1.0 open in the new style");
         assert!(!cfg.appearance.reduce_motion);
+        let classic: Config = toml::from_str("[appearance]\nmoonrise = false").unwrap();
+        assert!(!classic.appearance.moonrise, "a chosen Classic stays");
         cfg.appearance.reduce_motion = true;
         assert_eq!(cfg.moonrise, Look::default());
         let original = cfg.look.clone();
-        cfg.appearance.moonrise = true;
         cfg.moonrise.accent = "#aabbcc".into();
         cfg.moonrise.action = "invalid".into();
         cfg.clamp();

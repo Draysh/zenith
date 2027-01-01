@@ -9,6 +9,28 @@ say it. Short and easy to take in: one line a point where that is
 enough, plain words, and only what someone using Zenith will notice. True
 to what the version does. A release is not built without one.
 
+## 1.0.0
+
+**A new look from top to bottom, a recap of your last session, and no more constant writing to your disk.**
+
+### New
+- **Zenith has a new design.** It is called Moonrise and covers the library, editor, settings and first start. Your clips, edits and settings are unchanged. Prefer the old one? Choose Classic under Settings → Appearance and restart Zenith.
+- **Recap.** The library opens on your last session. Press Recap to play its clips in the order they happened, with your edits. Good for a stream or after a long night. Step back to earlier sessions whenever you like.
+- **One library page.** Filter by game, tag or favourites, search and sort, all in one place. Play whatever you filtered or selected as a recap.
+- **Make it yours.** Pick one of ten themes, mix your own colours, or press Surprise me.
+
+### Recording
+- **Windows: easier on your SSD.** The last seconds are now kept in memory. Zenith writes video to your disk only when you save a clip.
+- **Sharper clips in every format.** Each quality level now records at a higher bitrate, measured on fast game footage. Clips are larger and use more memory while you play. Pick a lower quality for smaller files.
+- **Help choosing a format.** Settings explains what each format is good for. New users start on the best one their graphics card records. Zenith also warns you when a clip length would take too much memory from your game.
+- **Windows: smoother AV1 clips.** They no longer hitch for a moment every second.
+- **Pick a monitor by its name.**
+
+### Fixed
+- **Linux: the clip key shown is the one that works.** If your desktop sets or keeps another key than the one you picked, Zenith says so.
+
+**Good to know:** on Windows, this version was tested on a machine without a graphics card. If recording does not work with yours, open Settings → Setup check, choose Review report and send it to us as an issue on GitHub.
+
 ## 0.13.0
 
 **Try the new Forma interface and record sharper AV1 clips.**

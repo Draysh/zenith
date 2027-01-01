@@ -34,7 +34,7 @@ shot() {
     ffmpeg -loglevel error -i "$label.png" -vf crop=220:106:0:0 -f rawvideo "$label.raw"
     test -s "$label.raw"
 }
-shot legacy
+shot legacy --classic
 cat >> "$cfg" <<'CONFIG'
 [moonrise]
 accent = "#B58CFF"

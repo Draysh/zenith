@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "zenith"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "zenith-core"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "zenith-daemon"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "zenith-rec"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "sysinfo",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "zenith-sign"
-version = "0.13.0"
+version = "1.0.0"
 dependencies = [
  "minisign",
  "serde_json",

@@ -7,6 +7,7 @@ binary=$(realpath "${1:?pass the zenith-clips executable}")
 shift
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+export QT_QPA_PLATFORM=offscreen
 mkdir -p "$scratch/bin"
 cat >"$scratch/bin/gpu-screen-recorder" <<'R'
 #!/bin/sh

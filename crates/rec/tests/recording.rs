@@ -438,17 +438,18 @@ fn the_buffer_survives_ffmpeg_dying() {
 fn survives_ffmpeg_dying(codec: &str) {
     let mut rec = Recorder::start_with(codec, 10, &["default_output", "default_input"]);
     rec.wait_for("ffmpeg to start", |r| !r.ffmpeg_pids().is_empty());
-    std::thread::sleep(Duration::from_millis(3500));
+    std::thread::sleep(Duration::from_millis(4500));
     let first = rec.ffmpeg_pids()[0];
     assert!(Command::new("kill").args(["-9", &first.to_string()]).status().unwrap().success());
     rec.wait_for("ffmpeg to be started again", |r| r.ffmpeg_pids().len() == 2);
-    std::thread::sleep(Duration::from_millis(3500));
+    std::thread::sleep(Duration::from_millis(4500));
 
     let clip = rec.save();
     let (kinds, duration) = probe(&clip);
     assert_eq!(kinds, ["video", "audio", "audio"]);
-    // About three seconds from before the kill and three from after.
-    assert!((4.5..=8.5).contains(&duration), "{duration} s:\n{}", rec.log());
+    // More than either recording lasted alone, so it has some of both. Each
+    // may lack what its encoder still held: two seconds on a slow machine.
+    assert!((5.0..=10.5).contains(&duration), "{duration} s:\n{}", rec.log());
     assert!(rec.log().contains("writing pieces from number 0"));
     assert!(!rec.log().lines().filter(|l| l.contains("writing pieces from number")).nth(1).unwrap().ends_with("number 0"), "the numbering goes on");
 

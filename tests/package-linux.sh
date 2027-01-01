@@ -89,4 +89,10 @@ if test -f "$runtime/notices/runtime-packages.txt"; then
 fi
 grep -q 'libQt6Quick' "$scratch/actual"
 echo "Verified $(wc -l < "$scratch/actual") installed runtime files"
-sh tests/ui.sh "$HOME/.local/bin/zenith-clips"
+# Both styles, in the package's own Qt. Only Qt's testing module, which
+# Moonrise is exercised with and no package carries, is lent to it: a whole
+# import path would hide a module the package forgot.
+mkdir "$scratch/lent"
+ln -s "$(qmake6 -query QT_INSTALL_QML)/QtTest" "$scratch/lent/QtTest"
+sh tests/ui.sh "$HOME/.local/bin/zenith-clips" --classic
+QML_IMPORT_PATH="$scratch/lent" sh tests/ui.sh "$HOME/.local/bin/zenith-clips" --moonrise
